@@ -115,7 +115,7 @@ for provider configuration.
 - Budget 250 ms of PCM acknowledgement delay plus 50 ms of jitter and report transport measurements.
 - Apply host-selected relay policy and ICE servers to browser and server preview.
 
-## [0.1.0]
+## [0.1.0] - 2026-11-22
 
 - Record indexed browser PCM as content-addressed WAV evidence.
 - Encode live Opus on a bounded preview branch with replaceable WebRTC peers.
