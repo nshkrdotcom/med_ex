@@ -8,7 +8,7 @@ fabric=$(cd "$sdk/../med_fabric" && pwd -P)
 matrix="$sdk/build_support/release_matrix.json"
 script="$sdk/build_support/prepare_candidates.sh"
 mode=${1:-}
-[[ $# == 2 || ( $# == 3 && $mode == _build ) ]] || { echo 'Usage: prepare_candidates.sh sync|build NEW_OR_EXISTING_EVIDENCE' >&2; exit 2; }
+[[ $# == 2 || ( $# == 3 && $mode == _build ) ]] || { echo 'Usage: prepare_candidates.sh sync|build|verify-locks NEW_OR_EXISTING_EVIDENCE' >&2; exit 2; }
 out=$(realpath -m -- "$2")
 attempt=${3:-}
 case "$out/" in "$sdk/"*|"$fabric/"*) echo 'Keep evidence outside both checkouts' >&2; exit 2;; esac
@@ -46,6 +46,19 @@ entry() {
 }
 upstream=(med_ex med_ex_opus med_ex_rtc)
 projects=(core/domain core/store apps/exam apps/handheld apps/preview)
+check_upstream_locks() {
+  local manifest="$out/upstream-locks.sha256" project
+  [[ -f "$manifest" && ! -L "$manifest" ]] || { echo 'Missing candidate lock manifest' >&2; return 2; }
+  # Require exactly the expected relative paths so a retained manifest cannot
+  # check files from the previous checkout instead of the current worktree.
+  if ! diff -u <(for project in "${projects[@]}"; do printf '%s/mix.lock\n' "$project"; done) \
+       <(sed -nE 's/^[[:xdigit:]]{64}  (.*)$/\1/p' "$manifest") ||
+     [[ $(wc -l < "$manifest") != "${#projects[@]}" ]]; then
+    echo 'Invalid candidate lock manifest; use evidence generated with relative paths.' >&2
+    return 2
+  fi
+  (cd "$fabric"; sha256sum --strict -c -- "$manifest")
+}
 registry_locks=()
 for lock in "$fabric"/apps/*/mix.lock "$fabric"/core/*/mix.lock \
     "$fabric/mix.lock" "$fabric/tools/maintainer/mix.lock" "$sdk/tools/maintainer/mix.lock"; do
@@ -99,7 +112,7 @@ case "$mode" in
     mkdir -- "$out/archives" "$out/before-locks"
     (cd "$sdk"; ./build_support/qualify_ecosystem.sh full --gate medex-prepare --evidence "$out/source-qc")
     run_registry sync
-    sha256sum -c -- "$out/upstream-locks.sha256"
+    check_upstream_locks
     printf 'Review and commit only the genuine Fabric lock changes before build:\n'
     git -C "$fabric" diff --stat
     ;;
@@ -130,7 +143,7 @@ case "$mode" in
       (cd "$fabric/$project"; MIX_ENV=dev mix deps.unlock "${names[@]}"; MIX_ENV=dev mix deps.get; MIX_ENV=dev mix deps.get --check-locked)
       after=$(lock_entries "$lock")
       verify_locks "$project" "$before" "$after"
-      sha256sum -- "$lock" >> "$out/upstream-locks.sha256"
+      (cd "$fabric"; sha256sum -- "$project/mix.lock") >> "$out/upstream-locks.sha256"
     done
     clean "$sdk"
     [[ $(git -C "$sdk" rev-parse HEAD) == "$revision" && $(git -C "$fabric" rev-parse HEAD) == "$fabric_revision" ]]
@@ -139,13 +152,13 @@ case "$mode" in
   build)
     clean "$sdk"; clean "$fabric"
     [[ -f "$out/upstream.json" && -f "$out/upstream-locks.sha256" && ! -e "$out/candidate-inputs.json" ]]
-    [[ $(wc -l < "$out/upstream-locks.sha256") == 5 ]]
-    sha256sum -c -- "$out/upstream-locks.sha256"
+    check_upstream_locks
     attempt=$(mktemp -d "$out/build.XXXXXXXX")
     ln -sfn -- "$attempt/build.log" "$out/build.log"
     run_registry build "$attempt"
     printf 'Exact six-candidate manifest: %s/candidate-inputs.json\n' "$out"
     ;;
+  verify-locks) check_upstream_locks ;;
   _build)
     [[ -d "$attempt" && ! -L "$attempt" && "$attempt" == "$out/build."* ]]
     mkdir -- "$attempt/archives"
