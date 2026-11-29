@@ -267,6 +267,27 @@ defmodule MedEx.StreamWriterTest do
     assert prefix.receipt.durable_sequence == 1
   end
 
+  test "recovery retains the exact imported receipt at every journal boundary", f do
+    {:ok, writer} = F.start(f)
+    {:ok, _} = StreamWriter.push(writer, "f1", F.frame(0), 1000)
+    {:ok, first} = StreamWriter.checkpoint(writer, "f1", F.effect())
+    F.retire(writer)
+    {:ok, prefix} = F.recover(f)
+
+    {last, receipts} =
+      Enum.reduce(["f2", "f3"], {prefix, [first]}, fn fence, {prior, receipts} ->
+        next = %{f | dir: Path.join(f.root, fence)}
+        {:ok, writer} = F.start(next, fence: fence, predecessor: prior)
+        {:ok, receipt} = StreamWriter.receipt(writer, fence, 1000)
+        F.retire(writer, fence)
+        {:ok, recovered} = F.recover(next, fence: fence)
+        {recovered, [receipt | receipts]}
+      end)
+
+    [_current, second, ^first] = receipts
+    assert last.provenance.ancestor_receipts == [second, first]
+  end
+
   test "prepared successor binds immutable receipt, root incarnation and destination", f do
     {:ok, writer} = F.start(f)
     {:ok, _} = StreamWriter.push(writer, "f1", F.frame(0), 1000)
