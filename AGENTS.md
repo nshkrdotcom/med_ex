@@ -17,7 +17,7 @@ scaffolding and test guarantees that can fail.
 - Report checks blocked by missing services or tooling as NOT RUN. Do not
   publish, reset data, delete evidence, or deploy without explicit authorization.
 
-## Revision 4 design / current API 3
+## Current contracts and SDK API 3
 
 - One waveform mechanism: StreamWriter plus immutable objects, journal and index.
 - Receipt is durable-only. Staged is volatile. Closed is terminal-recorded only.

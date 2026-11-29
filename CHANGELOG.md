@@ -9,8 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Current contract and explicit effects
 
-- Implement architectural design revision 4 and SDK API 3 with current-only v3
-  journal/index language. Remove the Fabric RPC codec and all accepted fields
+- Adopt SDK API 3 and support only journal and index format v3. Remove the Fabric RPC codec and all accepted fields
   from durable receipts; retain unchanged MEX1/MEJ1 byte framing/hash domains.
 - Separate pure Staged, nine-field Receipt and terminal-recorded Closed values.
   Remove writer timers, implicit flushes and stage-path durable mutations.

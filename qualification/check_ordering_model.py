@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bounded exhaustive v4 ordering model; qualification only, never runtime.
+"""Bounded exhaustive ordering model; qualification only, never runtime.
 
 Three source operations (frame, sample-only gap, frame), two source fences and
 one terminal-only fence, two physical unknown outcomes, query/admission/wait
