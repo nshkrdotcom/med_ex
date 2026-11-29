@@ -70,6 +70,10 @@ coordinates. `exact_prefix?/2`, identity and authority-context `handoff/3` retai
 exact comparisons. A terminal is one generation even at unchanged coordinates.
 No accepted-coordinate projection or accepted-equals-durable predicate exists.
 
+Full-journal recovery includes `provenance.ancestor_receipts` in immediate-parent
+to oldest order. Each entry is the final receipt of the exact predecessor bytes
+verified during recursive import. A fresh journal has an empty list.
+
 `StreamIndex.predecessor` is nil or exactly the typed atom-key map
 `%{prefix: digest <> ".prefix", size: positive_integer, receipt: Receipt.t()}`.
 Its receipt must match descriptor identity and precede a distinct fence/journal.

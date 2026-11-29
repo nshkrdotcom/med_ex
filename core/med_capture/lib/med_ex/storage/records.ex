@@ -34,6 +34,7 @@ defmodule MedEx.Storage.Records do
       terminal: nil,
       terminal_reason: nil,
       predecessor: nil,
+      ancestor_receipts: [],
       prefixes: %{},
       aggregate_generations: 0,
       aggregate_journal_bytes: 0,

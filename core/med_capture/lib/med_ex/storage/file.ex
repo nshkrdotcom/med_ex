@@ -181,6 +181,8 @@ defmodule MedEx.Storage.File do
   end
 
   defp reset(view, fence, header) do
+    predecessor = typed_predecessor(header["predecessor"])
+
     %{
       view
       | fence: fence,
@@ -189,7 +191,9 @@ defmodule MedEx.Storage.File do
         digest: Journal.zero(),
         terminal: nil,
         terminal_reason: nil,
-        predecessor: typed_predecessor(header["predecessor"])
+        predecessor: predecessor,
+        ancestor_receipts:
+          if(predecessor, do: [predecessor.receipt | view.ancestor_receipts], else: [])
     }
   end
 
@@ -729,6 +733,7 @@ defmodule MedEx.Storage.File do
            root_owner: ownership.owner,
            root_token: ownership.token,
            predecessor: view.predecessor,
+           ancestor_receipts: view.ancestor_receipts,
            prefixes: view.prefixes,
            journal_bytes: view.aggregate_journal_bytes,
            complete_journal_bytes: complete_size,
