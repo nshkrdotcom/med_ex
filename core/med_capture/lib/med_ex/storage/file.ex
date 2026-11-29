@@ -284,7 +284,8 @@ defmodule MedEx.Storage.File do
 
   defp prepared_journal_id(%RecoveredPrefix{
          provenance: %{prepared_successor: %{journal_id: id}}
-       }), do: id
+       }),
+       do: id
 
   defp prepared_journal_id(_), do: nil
 
