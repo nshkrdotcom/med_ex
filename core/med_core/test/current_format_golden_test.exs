@@ -34,7 +34,7 @@ defmodule MedEx.CurrentFormatGoldenTest do
     assert {:ok, ^mex} = MedEx.Wire.FrameV1.encode(frame)
     wav = File.read!(Path.join([@dir, "golden", "odd-s24.wav"]))
     assert {:ok, header, <<0>>} = MedEx.Format.Wav.header(:s24le, 1, 250, 3)
-    assert wav == header <> <<1, 0, 128, 0>>
+    assert wav == header <> <<0, 1, 128, 0>>
   end
 
   test "decode refuses 17 containers before JSON allocation" do

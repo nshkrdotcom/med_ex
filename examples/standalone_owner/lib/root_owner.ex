@@ -21,7 +21,7 @@ defmodule StandaloneOwner.RootOwner do
          :ok <- File.mkdir_p(root),
          :ok <- if(existed, do: :ok, else: File.chmod(root, 0o700)),
          {:ok, identity} <- path_identity(root, :directory, uid),
-         :ok <- trusted_lock(root, uid),
+         :ok <- ensure_lock_file(root, uid),
          {:ok, guardian, monitor, port, tag} <- start_guardian(root),
          {:ok, lock_identity} <- path_identity(lock_path(root), :regular, uid) do
       state = %{
@@ -290,19 +290,18 @@ defmodule StandaloneOwner.RootOwner do
     end
   end
 
-  defp trusted_lock(root, uid) do
-    case File.lstat(lock_path(root)) do
-      {:error, :enoent} ->
-        :ok
+  defp ensure_lock_file(root, uid) do
+    path = lock_path(root)
 
-      {:ok, _} ->
-        case path_identity(lock_path(root), :regular, uid) do
-          {:ok, _} -> :ok
-          error -> error
-        end
+    case File.open(path, [:write, :exclusive], fn _ -> File.chmod(path, 0o600) end) do
+      {:ok, result} ->
+        result
 
-      _ ->
-        {:error, :untrusted_root}
+      {:error, :eexist} ->
+        with {:ok, _} <- path_identity(path, :regular, uid), do: :ok
+
+      error ->
+        error
     end
   end
 

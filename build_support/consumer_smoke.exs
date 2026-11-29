@@ -156,22 +156,24 @@ defmodule ExternalDeviceDriverTest do
 
   defp hash(bytes), do: :sha256 |> :crypto.hash(bytes) |> Base.encode16(case: :lower)
 
-  @tag :tmp_dir
-  test "CLI reference host records against the selected external SDK", %{tmp_dir: dir} do
+  test "CLI reference host records against the selected external SDK" do
     if System.fetch_env!("SDK_PROFILE") in ["base", "both"] do
-      # The standalone host script is copied beside the consumer, never loaded
-      # as product source or from a checkout-relative runtime dependency.
-      script = Path.join(__DIR__, "cli_recorder.exs")
+      script = Path.expand("../tools/cli_recorder.exs", __DIR__)
+      suffix = Base.url_encode64(:crypto.strong_rand_bytes(12), padding: false)
+      output_dir = Path.join(System.tmp_dir!(), "medex-consumer-" <> suffix)
+      on_exit(fn -> File.rm_rf!(output_dir) end)
 
       {output, status} =
-        System.cmd("mix", ["run", "--no-compile", "--no-deps-check", script, dir, "4"],
+        System.cmd(
+          "mix",
+          ["run", "--no-compile", "--no-deps-check", script, output_dir],
           env: [{"MIX_ENV", to_string(Mix.env())}],
           stderr_to_stdout: true
         )
 
       assert status == 0, output
-      assert output =~ "cli_recorder ok frames=4"
-      assert output =~ "sealed=true"
+      assert output =~ "standalone_owner verified native_samples=64"
+      assert File.regular?(Path.join(output_dir, "receipt.mej1"))
     end
   end
 end

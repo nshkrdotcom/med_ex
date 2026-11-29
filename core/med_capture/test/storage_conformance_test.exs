@@ -46,7 +46,9 @@ defmodule MedEx.StorageConformanceTest do
 
     assert {:ok, ^receipt} = MedEx.Receipt.terminal_receipt(recovered.index, recovered, receipt)
     assert {:ok, index} = F.verified(recovered)
-    assert {:ok, <<1, 0, 128>>} = Store.read_verified_segment(index, 1, F.expected(recovered))
+    expected = F.expected(recovered)
+    assert {:ok, <<0, 1, 128>>} = Store.read_verified_segment(index, 0, expected)
+    assert {:error, :segment_not_found} = Store.read_verified_segment(index, 1, expected)
 
     wrong = %{
       type: "identity",

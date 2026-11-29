@@ -3,45 +3,39 @@ defmodule MedEx.CliRecorderTest do
 
   setup do
     suffix = Base.url_encode64(:crypto.strong_rand_bytes(12), padding: false)
-    dir = Path.join(System.tmp_dir!(), "mf-source-test-" <> suffix)
+    dir = Path.join(System.tmp_dir!(), "medex-cli-" <> suffix)
     File.mkdir!(dir)
+    File.chmod!(dir, 0o700)
     on_exit(fn -> File.rm_rf!(dir) end)
     %{tmp_dir: dir}
   end
 
-  test "second reference host (tools/cli_recorder.exs) records, seals, and recovers", %{
-    tmp_dir: dir
-  } do
-    on_exit(fn -> File.rm_rf!(dir) end)
-    script = Path.expand("../../tools/cli_recorder.exs", __DIR__)
-    assert File.regular?(script)
+  test "source CLI records and verifies the bundled stereo trace", %{tmp_dir: dir} do
+    output_dir = Path.join(dir, "capture")
+    {out, status} = run([output_dir])
 
-    {out, 0} =
-      System.cmd("mix", ["run", script, dir, "4"],
-        cd: Path.expand("../..", __DIR__),
-        stderr_to_stdout: true
-      )
-
-    assert out =~ "cli_recorder ok frames=4"
-    assert out =~ "sealed=true"
+    assert status == 0, out
+    assert out =~ "standalone_owner verified native_samples=64"
+    assert File.regular?(Path.join(output_dir, "receipt.mej1"))
   end
 
-  test "invalid frame counts are rejected before creating a recording", %{tmp_dir: dir} do
-    on_exit(fn -> File.rm_rf!(dir) end)
+  test "source CLI preserves an existing output directory", %{tmp_dir: dir} do
+    evidence = Path.join(dir, "evidence")
+    File.write!(evidence, "keep")
+    {out, status} = run([dir])
+
+    assert status != 0
+    assert out =~ "output root must be new"
+    assert File.ls!(dir) == ["evidence"]
+    assert File.read!(evidence) == "keep"
+  end
+
+  defp run(args) do
     script = Path.expand("../../tools/cli_recorder.exs", __DIR__)
 
-    for count <- ["0", "-1", "invalid", "1.5"] do
-      output_dir = Path.join(dir, count)
-
-      {out, status} =
-        System.cmd("mix", ["run", script, output_dir, count],
-          cd: Path.expand("../..", __DIR__),
-          stderr_to_stdout: true
-        )
-
-      assert status != 0
-      assert out =~ "frame_count must be a positive integer"
-      refute File.exists?(output_dir)
-    end
+    System.cmd("mix", ["run", script | args],
+      cd: Path.expand("../..", __DIR__),
+      stderr_to_stdout: true
+    )
   end
 end

@@ -305,6 +305,7 @@ defmodule MedEx.StreamWriterTest do
     moved = changed.dir <> "-original"
     File.rename!(changed.dir, moved)
     File.cp_r!(moved, changed.dir)
+    File.chmod!(changed.dir, 0o700)
 
     assert {:error, {:not_committed, :stale_prepared_successor}} =
              F.start(changed, fence: "f2", predecessor: prepared)

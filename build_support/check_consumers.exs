@@ -1101,7 +1101,19 @@ defmodule MedEx.ConsumerCheck do
       Path.join(tests, "consumer_smoke_test.exs")
     )
 
-    File.cp!(Path.join(@repo, "tools/cli_recorder.exs"), Path.join(tests, "cli_recorder.exs"))
+    if :med_ex in apps do
+      example = "examples/standalone_owner"
+
+      for file <- ["tools/cli_recorder.exs", example <> "/capture.exs"] do
+        destination = Path.join(work, file)
+        File.mkdir_p!(Path.dirname(destination))
+        File.cp!(Path.join(@repo, file), destination)
+      end
+
+      for directory <- [example <> "/lib", example <> "/fixtures"] do
+        File.cp_r!(Path.join(@repo, directory), Path.join(work, directory))
+      end
+    end
 
     helpers =
       for app <- apps -- [:med_ex] do

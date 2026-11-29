@@ -9,7 +9,7 @@ defmodule MedEx.Opus.Operation do
   def admit(@max, false, _), do: {:retire, :operation_id_exhausted}
 
   def admit(last, false, id)
-      when is_integer(last) and last in 0..(@max - 1) and is_integer(id) and id == last + 1,
+      when is_integer(last) and last in 0..(@max - 1)//1 and is_integer(id) and id == last + 1,
       do: {:ok, id}
 
   def admit(_, _, _), do: {:error, :invalid_operation_id}

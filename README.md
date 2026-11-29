@@ -69,8 +69,8 @@ mix test --warnings-as-errors
 mix run capture.exs -- /service-owned/new-recording
 ```
 
-`tools/cli_recorder.exs` is the smaller synthetic owner example. The independent
-Python reader and cross-language vectors live under `qualification/` and
+`tools/cli_recorder.exs` runs the same recorded-input example from the SDK checkout.
+The independent Python reader and cross-language vectors live under `qualification/` and
 `core/med_core/test/fixtures/current_format/`; see the
 [current format specification](guides/current_format.md). They are qualification
 tools, not an additional production recorder or reader for earlier formats.
