@@ -17,7 +17,6 @@ defmodule MedEx.Storage.Preflight do
     else
       false -> {:error, :invalid_writer_options}
       {:error, _} = error -> error
-      _ -> {:error, :invalid_writer_options}
     end
   rescue
     _ in [ArgumentError, KeyError, BadMapError, FunctionClauseError, ArithmeticError] ->
