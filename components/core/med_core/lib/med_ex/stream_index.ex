@@ -13,7 +13,7 @@ defmodule MedEx.StreamIndex do
   ]
   defstruct @enforce_keys ++
               [
-                schema_version: 2,
+                schema_version: 3,
                 journal_id: nil,
                 terminal_reason: nil,
                 next_sequence: 0,
@@ -23,19 +23,28 @@ defmodule MedEx.StreamIndex do
               ]
 
   @type t :: %__MODULE__{
-          schema_version: 2,
+          schema_version: 3,
           stream: MedEx.StreamSpec.t(),
           segments: [MedEx.SegmentRef.t()],
           spans: [MedEx.IntegritySpan.t()],
+          gaps: [map()],
           terminal: :finished | :interrupted | :failed,
+          terminal_reason: String.t(),
           journal_generation: non_neg_integer(),
           journal_digest: String.t(),
-          fence: String.t()
+          journal_id: String.t(),
+          fence: String.t(),
+          next_sequence: non_neg_integer(),
+          next_sample: non_neg_integer(),
+          predecessor:
+            nil | %{prefix: String.t(), size: pos_integer(), receipt: MedEx.Receipt.t()}
         }
-  def validate(%__MODULE__{} = i) do
+  @field_count length(@enforce_keys) + 8
+  def validate(%__MODULE__{} = i) when map_size(i) == @field_count do
     with :ok <- StreamSpec.validate(i.stream) do
       valid =
-        valid_header?(i) and matching_records?(i) and coverage?(i.segments, i.spans) and
+        valid_header?(i) and predecessor?(i) and matching_records?(i) and
+          coverage?(i.segments, i.spans) and
           journal_coverage?(i)
 
       if valid, do: :ok, else: {:error, :invalid_stream_index}
@@ -45,7 +54,7 @@ defmodule MedEx.StreamIndex do
   def validate(_), do: {:error, :invalid_stream_index}
 
   defp valid_header?(i) do
-    i.schema_version == 2 and i.terminal in [:finished, :interrupted, :failed] and
+    i.schema_version == 3 and i.terminal in [:finished, :interrupted, :failed] and
       (i.terminal != :finished or i.segments != []) and
       ContractRules.id?(i.fence) and
       ContractRules.uint?(i.journal_generation, MedEx.RecordingLimits.maximum().generations) and
@@ -68,12 +77,21 @@ defmodule MedEx.StreamIndex do
         i.spans,
         &(&1.stream_id == i.stream.stream_id and &1.source_epoch == i.stream.source_epoch)
       ) and
-      Enum.all?(i.segments, &segment_matches?(&1, i.stream))
+      Enum.all?(i.segments, &segment_matches?(&1, i.stream)) and
+      Enum.sum(Enum.map(i.segments, & &1.byte_size)) <=
+        MedEx.RecordingLimits.maximum().artifact_bytes and
+      Enum.sum(Enum.map(i.segments, &(&1.next_sequence - &1.first_sequence))) <=
+        MedEx.RecordingLimits.maximum().frames
   end
 
   defp journal_coverage?(i) do
     with true <- ContractRules.id?(i.journal_id) and ContractRules.id?(i.terminal_reason),
-         true <- ContractRules.list?(i.gaps, MedEx.RecordingLimits.maximum().spans, &gap?/1),
+         true <-
+           ContractRules.list?(
+             i.gaps,
+             MedEx.RecordingLimits.maximum().spans,
+             &ContractRules.gap?/1
+           ),
          true <- Enum.map(i.gaps, & &1.span) == Enum.filter(i.spans, &(&1.code == :source_gap)),
          true <- Enum.uniq_by(i.gaps, & &1.id) == i.gaps do
       journal_ranges_cover?(i)
@@ -100,19 +118,30 @@ defmodule MedEx.StreamIndex do
     end) == {i.next_sample, i.next_sequence}
   end
 
-  defp gap?(%{
-         id: id,
-         irreversible: true,
-         span: %IntegritySpan{code: :source_gap} = span,
-         first_sequence: first,
-         next_sequence: next
-       }) do
-    ContractRules.id?(id) and IntegritySpan.validate(span) == :ok and
-      ContractRules.uint?(first, 0xFFFFFFFFFFFFFFFF) and
-      ContractRules.uint?(next, 0xFFFFFFFFFFFFFFFF) and next >= first
+  defp predecessor?(%{predecessor: nil}), do: true
+
+  defp predecessor?(
+         %{predecessor: %{prefix: key, size: size, receipt: %MedEx.Receipt{} = receipt} = p} = i
+       )
+       when map_size(p) == 3 do
+    with <<hex::binary-size(64), ".prefix">> <- key,
+         true <- ContractRules.digest?(hex),
+         true <-
+           is_integer(size) and size > 0 and size <= MedEx.RecordingLimits.maximum().journal_bytes,
+         {:ok, ^receipt} <- MedEx.Receipt.parse(receipt),
+         true <- receipt.fence != i.fence and receipt.journal_id != i.journal_id,
+         true <-
+           {receipt.stream_id, receipt.source_epoch, receipt.descriptor_ref} ==
+             {i.stream.stream_id, i.stream.source_epoch, i.stream.descriptor_ref},
+         true <-
+           receipt.durable_sequence <= i.next_sequence and receipt.durable_sample <= i.next_sample do
+      true
+    else
+      _ -> false
+    end
   end
 
-  defp gap?(_), do: false
+  defp predecessor?(_), do: false
 
   defp segment_matches?(s, stream) do
     sample_count = s.end_sample - s.first_sample

@@ -28,4 +28,21 @@ defmodule MedEx.ContractRules do
 
   def scalar?(v),
     do: v in [:unknown, true, false] or id?(v) or (is_integer(v) and abs(v) <= 0xFFFFFFFFFFFFFFFF)
+
+  @doc false
+  def gap?(
+        %{
+          id: id,
+          irreversible: true,
+          span: %MedEx.IntegritySpan{code: :source_gap} = span,
+          first_sequence: first,
+          next_sequence: next
+        } = gap
+      )
+      when map_size(gap) == 5 do
+    id?(id) and MedEx.IntegritySpan.validate(span) == :ok and span.event_ids == [] and
+      uint?(first, 0xFFFFFFFFFFFFFFFF) and uint?(next, 0xFFFFFFFFFFFFFFFF) and next >= first
+  end
+
+  def gap?(_), do: false
 end

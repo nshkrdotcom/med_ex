@@ -1,52 +1,51 @@
 defmodule MedEx.RecordingLimits do
-  @moduledoc "One bounded recording budget shared by admission, journal and recovery."
+  @moduledoc "Structural recording budgets and optional narrower host admission policy. No SDK clock policy."
   defstruct pending_bytes: 262_144,
             pending_frames: 16,
-            checkpoint_ms: 250,
-            duration_seconds: 1_800,
+            max_frame_payload_bytes: 65_536,
+            duration_seconds: nil,
             artifact_bytes: 536_870_912,
             frames: 1_000_000,
             spans: 100_000,
             generations: 100_000,
             journal_bytes: 268_435_456,
+            index_bytes: 268_435_456,
             predecessor_depth: 32
 
   @type t :: %__MODULE__{}
   @max_record 65_424
   @envelope_bytes 112
 
+  def defaults, do: %__MODULE__{}
+  def maximum, do: %{defaults() | pending_frames: 64}
   def new(%__MODULE__{} = limits), do: new(Map.from_struct(limits))
 
   def new(options) when is_list(options) do
     if Keyword.keyword?(options) and
-         length(Keyword.keys(options)) == length(Enum.uniq(Keyword.keys(options))),
+         length(options) == length(Enum.uniq_by(options, &elem(&1, 0))),
        do: new(Map.new(options)),
        else: {:error, :invalid_limits}
   end
 
   def new(options) when is_map(options) do
-    maximum = Map.from_struct(%__MODULE__{})
+    maxima = Map.from_struct(maximum())
 
     valid =
       Enum.all?(options, fn
-        {:checkpoint_ms, :manual} ->
+        {:duration_seconds, nil} ->
           true
 
-        {key, value} ->
-          Map.has_key?(maximum, key) and is_integer(value) and value > 0 and
-            value <= Map.fetch!(maximum, key)
+        {:duration_seconds, n} ->
+          is_integer(n) and n > 0 and n <= 0xFFFFFFFFFFFFFFFF
+
+        {key, n} ->
+          Map.has_key?(maxima, key) and is_integer(n) and n > 0 and n <= Map.fetch!(maxima, key)
       end)
 
-    limits = if valid, do: struct!(__MODULE__, options)
-
-    if valid and limits.generations >= 3 and limits.spans >= 1 and
-         limits.journal_bytes >= terminal_reserve_bytes() + 3 * @envelope_bytes,
-       do: {:ok, limits},
-       else: {:error, :invalid_limits}
+    if valid, do: {:ok, struct!(__MODULE__, options)}, else: {:error, :invalid_limits}
   end
 
   def new(_), do: {:error, :invalid_limits}
-  def maximum, do: %__MODULE__{}
   def max_record_bytes, do: @max_record
   def envelope_bytes, do: @envelope_bytes
 
@@ -54,7 +53,6 @@ defmodule MedEx.RecordingLimits do
     do: byte_size(MedEx.Serialization.bytes(record)) + @envelope_bytes
 
   def terminal_reserve_bytes do
-    # Longest permitted ID in canonical JSON: each NUL occupies six bytes.
     id = String.duplicate(<<0>>, 256)
     digest = String.duplicate("f", 64)
 
@@ -69,32 +67,39 @@ defmodule MedEx.RecordingLimits do
     )
   end
 
-  @doc "Reserve a pending flush and terminal envelope before accepting another source record."
-  def admit(%__MODULE__{} = limits, usage, pending, cursor, extra) do
-    {rate, divisor} = cursor.stream.sample_rate
-
+  @doc false
+  def admit(%__MODULE__{} = limits, usage, pending, cursor, reserve) do
     cond do
-      cursor.next_sample * divisor > limits.duration_seconds * rate ->
+      duration_exceeded?(limits.duration_seconds, cursor) ->
         {:error, :duration_limit}
 
-      usage.raw_bytes + pending.bytes + extra.bytes > limits.artifact_bytes ->
+      usage.raw_bytes + pending.bytes > limits.artifact_bytes ->
         {:error, :artifact_limit}
 
-      usage.frame_count + pending.frames + extra.frames > limits.frames ->
+      usage.frame_count + pending.frames > limits.frames ->
         {:error, :frame_limit}
 
-      usage.span_count + pending.spans + extra.spans >= limits.spans ->
+      usage.span_count + pending.spans + reserve.spans > limits.spans ->
         {:error, :integrity_span_limit}
 
-      usage.journal_generation + pending.commits + extra.commits + 1 > limits.generations ->
+      usage.aggregate_generations + pending.commits + reserve.generations > limits.generations ->
         {:error, :journal_limit}
 
-      usage.journal_bytes + pending.encoded_bytes + extra.encoded_bytes + terminal_reserve_bytes() >
-          limits.journal_bytes ->
+      usage.journal_bytes + pending.encoded_bytes + reserve.bytes > limits.journal_bytes ->
         {:error, :journal_limit}
+
+      usage.index_bytes + pending.index_bytes + reserve.index_bytes > limits.index_bytes ->
+        {:error, :index_limit}
 
       true ->
         :ok
     end
+  end
+
+  defp duration_exceeded?(nil, _cursor), do: false
+
+  defp duration_exceeded?(seconds, cursor) do
+    {rate, divisor} = cursor.stream.sample_rate
+    cursor.next_sample * divisor > seconds * rate
   end
 end

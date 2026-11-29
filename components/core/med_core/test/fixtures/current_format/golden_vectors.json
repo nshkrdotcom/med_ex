@@ -1,0 +1,69 @@
+{
+  "expected": {
+    "descriptor_ref": "a1fa4247e22ed2cb4fcb20344f65ffd9ce01ab8a119ccb3985c64d28070e0957",
+    "frame_fingerprint": "95e40801b2e3a5f8b4a29b75c712ca2242f75fcffd522b098f8827e5198d0662",
+    "journal_generation": 4,
+    "mex1_first_sample": "9007199254741001",
+    "mex1_sequence": "9007199254740993",
+    "pcm_sha256": "c7c029df95ba6baa19602c9581b5b3c18112358e8f3104eaa886944b8aef6a26",
+    "receipt": {
+      "descriptor_ref": "a1fa4247e22ed2cb4fcb20344f65ffd9ce01ab8a119ccb3985c64d28070e0957",
+      "durable_sample": "2",
+      "durable_sequence": "1",
+      "fence": "fence-1",
+      "journal_digest": "dc6df3ee11baefe4e5c5128b48477f592348778a4878d16ec604085f9cf6236d",
+      "journal_generation": "4",
+      "journal_id": "journal-fence-1",
+      "source_epoch": "7",
+      "stream_id": "research"
+    }
+  },
+  "files": {
+    "canonical.mej1": {
+      "bytes": 138,
+      "sha256": "b902842d21ea6332815c1098ed2f5fd4db6a81e2e0548ce69efd59ae900ec455"
+    },
+    "descriptor.mej1": {
+      "bytes": 664,
+      "sha256": "c6f90b10e0c9b0c403b395d7af15b4d66ee527b03c6f4e4b0c613649c99ba41b"
+    },
+    "gap.mej1": {
+      "bytes": 274,
+      "sha256": "c81f959585318433466734a5521bf4a95892f2270e45052ed2ce26e090590788"
+    },
+    "measurement.mej1": {
+      "bytes": 753,
+      "sha256": "153a3acdbde1436b5c9a9e66c46c765248a9b1c9b8ee0d4dd2685491cfe25897"
+    },
+    "mex1-u64.bin": {
+      "bytes": 51,
+      "sha256": "536458afad18cbc0246c5d2374ccc06db6c2b39d8c897110e61d8d4eb7c59c48"
+    },
+    "odd-s24.wav": {
+      "bytes": 48,
+      "sha256": "be72d080a3d94eea01847c5c1ee4c2cd5ce4a1b2647753a521ac779f13bca7a9"
+    },
+    "receipt.mej1": {
+      "bytes": 329,
+      "sha256": "19542b91ab6f8888ff5ef6a712e2f133c3db836913aa0e9dff3d7150c0bcbad4"
+    },
+    "status.mej1": {
+      "bytes": 469,
+      "sha256": "1286a78b30ac2dcc508fdef3c7487690caf8748383681015e6136884961550b6"
+    },
+    "terminal-v3/a442e366814cb93ac505eec8cab5865457401e5d3fecefd5bcde070d9436dbcc.index.mej1": {
+      "bytes": 1819,
+      "sha256": "a442e366814cb93ac505eec8cab5865457401e5d3fecefd5bcde070d9436dbcc"
+    },
+    "terminal-v3/c7c029df95ba6baa19602c9581b5b3c18112358e8f3104eaa886944b8aef6a26.pcm": {
+      "bytes": 3,
+      "sha256": "c7c029df95ba6baa19602c9581b5b3c18112358e8f3104eaa886944b8aef6a26"
+    },
+    "terminal-v3/stream.mejournal": {
+      "bytes": 2206,
+      "sha256": "653f8d90273d0efe63f422e8e9a445619f379b241d197143f0c5c678a849e54c"
+    }
+  },
+  "origin": "Independent Python formulas from the published current byte specification; no Elixir or Fabric output.",
+  "schema": "medex.current_golden.v3"
+}

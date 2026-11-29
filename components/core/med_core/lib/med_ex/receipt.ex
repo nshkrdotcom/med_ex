@@ -7,19 +7,37 @@ defmodule MedEx.Receipt do
   """
   alias MedEx.{ContractRules, RecordingLimits, Serialization, StreamIndex}
   @ids ~w(stream_id source_epoch descriptor_ref fence journal_id)a
-  @counts ~w(source_epoch journal_generation accepted_sequence accepted_sample durable_sequence durable_sample)a
-  @fields ~w(stream_id source_epoch descriptor_ref fence journal_id journal_generation journal_digest accepted_sequence accepted_sample durable_sequence durable_sample)a
+  @counts ~w(source_epoch journal_generation durable_sequence durable_sample)a
+  @fields ~w(stream_id source_epoch descriptor_ref fence journal_id journal_generation journal_digest durable_sequence durable_sample)a
   @enforce_keys @fields
   defstruct @fields
-  @type t :: %__MODULE__{}
+
+  @type t :: %__MODULE__{
+          stream_id: String.t(),
+          source_epoch: non_neg_integer(),
+          descriptor_ref: String.t(),
+          fence: String.t(),
+          journal_id: String.t(),
+          journal_generation: pos_integer(),
+          journal_digest: String.t(),
+          durable_sequence: non_neg_integer(),
+          durable_sample: non_neg_integer()
+        }
   @max 0xFFFFFFFFFFFFFFFF
 
   @spec parse(term()) :: {:ok, t()} | {:error, atom()}
-  def parse(%__MODULE__{} = receipt) do
+  def parse(%__MODULE__{} = receipt) when map_size(receipt) == 10 do
     if valid?(receipt), do: {:ok, receipt}, else: {:error, :invalid_receipt}
   end
 
-  def parse(wire) when is_map(wire) and map_size(wire) == 11 do
+  def parse(bytes) when is_binary(bytes) do
+    case MedEx.CanonicalJSON.decode(bytes) do
+      {:ok, map} -> parse(map)
+      _ -> {:error, :invalid_receipt}
+    end
+  end
+
+  def parse(wire) when is_map(wire) and map_size(wire) == 9 do
     values =
       Map.new(@fields, fn key ->
         value = Map.fetch!(wire, Atom.to_string(key))
@@ -50,8 +68,7 @@ defmodule MedEx.Receipt do
       ContractRules.digest?(r.descriptor_ref) and ContractRules.digest?(r.journal_digest) and
       Enum.all?(@counts, &ContractRules.uint?(Map.fetch!(r, &1), @max)) and
       r.source_epoch <= 0xFFFFFFFF and r.journal_generation >= 1 and
-      r.journal_generation <= RecordingLimits.maximum().generations and
-      r.accepted_sequence >= r.durable_sequence and r.accepted_sample >= r.durable_sample
+      r.journal_generation <= RecordingLimits.maximum().generations
   end
 
   @spec validate_identity(t(), map()) :: :ok | {:error, atom()}
@@ -74,34 +91,17 @@ defmodule MedEx.Receipt do
 
   def validate_identity(_, _), do: {:error, :receipt_identity}
 
-  @spec durable?(term()) :: boolean()
-  def durable?(receipt) do
-    case parse(receipt) do
-      {:ok, r} ->
-        r.accepted_sequence == r.durable_sequence and r.accepted_sample == r.durable_sample
-
-      _ ->
-        false
-    end
-  end
-
-  @doc "Discard speculative accepted progress; this does not prove durability."
-  @spec durable_prefix(t()) :: t()
-  def durable_prefix(%__MODULE__{} = r),
-    do: %{r | accepted_sequence: r.durable_sequence, accepted_sample: r.durable_sample}
-
   @spec observe(t(), t()) :: :ok | {:error, atom()}
   def observe(previous, proposed) do
     with {:ok, last} <- parse(previous),
          {:ok, next} <- parse(proposed),
-         :ok <- validate_identity(next, last),
-         true <- durable?(next) do
+         :ok <- validate_identity(next, last) do
       cond do
         next.durable_sequence < last.durable_sequence or next.durable_sample < last.durable_sample or
             next.journal_generation < last.journal_generation ->
           {:error, :receipt_rollback}
 
-        next.journal_generation == last.journal_generation and durable_prefix(last) != next ->
+        next.journal_generation == last.journal_generation and last != next ->
           {:error, :receipt_conflict}
 
         next.journal_generation > last.journal_generation and
@@ -112,7 +112,6 @@ defmodule MedEx.Receipt do
           :ok
       end
     else
-      false -> {:error, :not_durable_receipt}
       error -> error
     end
   end
@@ -138,7 +137,7 @@ defmodule MedEx.Receipt do
 
   def exact_prefix?(expected, recovered) do
     with {:ok, a} <- parse(expected), {:ok, b} <- parse(recovered) do
-      durable?(a) and durable?(b) and a == b
+      a == b
     else
       _ -> false
     end
@@ -153,7 +152,6 @@ defmodule MedEx.Receipt do
   def handoff(previous, successor, binding) when is_map(binding) do
     with {:ok, old} <- parse(previous),
          {:ok, new} <- parse(successor),
-         true <- durable?(old) and durable?(new),
          true <-
            Enum.all?(
              [:stream_id, :source_epoch, :descriptor_ref],
@@ -216,7 +214,7 @@ defmodule MedEx.Receipt do
     with :ok <- StreamIndex.validate(index),
          {:ok, receipt} <- parse(Map.get(recovered, :receipt)),
          true <-
-           durable?(receipt) and Map.get(recovered, :index) == index and
+           Map.get(recovered, :index) == index and
              Map.get(recovered, :terminal_recorded) == true,
          true <-
            Map.get(recovered, :index_status) == :installed and Map.get(recovered, :sealed) == true,

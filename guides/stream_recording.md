@@ -1,40 +1,56 @@
-# Streams, recording and verified playback
+# Stream recording
 
-A descriptor fixes acquisition, source, boot/epoch, stream, channels, encoding,
-rate, capabilities and canonical descriptor digest. SampleFrame validates raw
-bytes against it. StreamCursor alone plans the next sample/sequence and explicit
-gaps; identical fingerprints replay, conflicting duplicates refuse.
+The recording sequence has four explicit boundaries: construct a verified
+immutable descriptor, stage a bounded group, checkpoint its exact durable
+receipt, then close and independently verify the terminal evidence.
 
-The sole writer API is start_link/1, push/4, record_gap/4, checkpoint/3, finish/3,
-interrupt/4, receipt/3 and stats/3. Every operation has explicit fence and timeout.
-The caller must be the bound owner. A typed Receipt distinguishes volatile
-acceptance from fully durable progress. A Terminal holds verified index,
-receipt and recovered state.
+```elixir
+alias MedEx.{StreamSpec, StreamWriter}
+alias MedEx.Storage.File, as: Store
 
-Manual host checkpoint mode prevents timer writes outside authorization scope.
-Default standalone cadence is 250 ms, with 16 pending frames/262144 bytes,
-30 minutes and 536870912 artifact bytes. Technical ceilings and terminal reserve
-come from RecordingLimits. Admission stops before reserved terminal capacity;
-physical ENOSPC can still make sealing unknown and must never produce a false
-success. Keep raw/object, encoded journal and pending budgets distinct.
+{:ok, stream} = StreamSpec.new(descriptor_fields)
+{:ok, plan} = StreamWriter.preflight(stream: stream, fence: fence, limits: limits)
+now = System.monotonic_time(:millisecond)
+{:ok, writer} = StreamWriter.start_link(owner: self(), stream: stream,
+  fence: fence, artifact_dir: attempt_dir, root_owner: root_guard,
+  limits: plan.limits, admit_by: now + 1_000, wait_until: now + 5_000)
+{:ok, staged} = StreamWriter.push(writer, fence, native_frame, 1_000)
+# staged carries A, pending counts and pressure; it cannot release source data.
+now = System.monotonic_time(:millisecond)
+{:ok, durable} = StreamWriter.checkpoint(writer, fence,
+  %{admit_by: now + 1_000, wait_until: now + 5_000})
+now = System.monotonic_time(:millisecond)
+{:ok, closed} = StreamWriter.finish(writer, fence,
+  %{admit_by: now + 1_000, wait_until: now + 5_000})
+{:ok, verified} = Store.reconcile_terminal(attempt_dir,
+  stream: stream, fence: fence, root_owner: root_guard,
+  known_receipt: closed.receipt, timeout: 300_000)
+```
 
-## Finalization
+`root_guard` must already hold the actual OS `flock` and answer the documented
+root-ownership proof. An application name or BEAM lock alone is insufficient.
+The complete runnable guard and serial owner are in the standalone owner example.
 
-Stop source production; account for exact final coordinates and any partial tail.
-Send the final short batch, checkpoint it before waiting for durable coverage,
-then seal. No padding, silent discard or circular wait for finish versus ACK.
-Owner death in host manual mode cannot authorize a late flush. After seal, writes,
-gaps and checkpoints are refused. Exact terminal recovery is idempotent.
+The writer never flushes because a stage filled the buffer, changed configuration,
+reported a gap, found a conflict or outlived a timer. Source callers checkpoint
+before configuration/gap boundaries. Gaps are staged alone, cost one operation,
+and are committed explicitly. Repeated identical frames return a classified
+Staged value; conflicting content latches the attempt. `fail_conflict` is an
+explicit effect and never flushes ambiguous volatile bytes first.
 
-## Bounded reads
+`CheckpointSchedule` gives the owner a fixed oldest-group deadline and fresh
+local token. The owner keeps one timer, settles pressure synchronously before
+reading a fresh suffix, and ignores stale messages after settlement or discard.
+There is no SDK timer. The same host may instead checkpoint after every record.
 
-Recover/verify an acquisition as required, then bind a verified immutable index
-to the promoted manifest, descriptor, fence and journal identity using
-`Storage.File.read_verified_index/3`. Serve a requested coordinate with
-`read_verified_segment/3`, which verifies the actual bounded bytes returned.
-Changed provenance, unsafe paths/symlinks, wrong digest/length or missing data
-refuse. Do not replay an entire journal for every segment.
+`finish` and `interrupt` require empty staging. `discard` resets A to D and
+requires source replay, exact declared missing span or truthful unknown-tail
+accounting by the owner. A finished terminal requires actual waveform evidence;
+an event-only application persists typed measurements/status with its own
+transaction and does not allocate a waveform writer.
 
-`MedEx.Format.Wav.header(encoding, channels, integer_rate, byte_length)` creates
-a validated playback header. It is a pure projection of a verified segment;
-there is no separate WAV evidence model. Preserve gaps as segmented evidence.
+Every source-writable attempt reserves both ordinary and terminal-only closure
+paths, including five aggregate generations at admission and a future predecessor
+link. Durations are optional host policy, not part of the recording format.
+See [technical_contract.md](technical_contract.md) for complete budgets and
+[current_format.md](current_format.md) for independent byte verification.

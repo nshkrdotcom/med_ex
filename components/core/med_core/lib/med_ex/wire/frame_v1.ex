@@ -27,7 +27,7 @@ defmodule MedEx.Wire.FrameV1 do
   @max_payload 65_536
 
   @spec encode(t()) :: {:ok, binary()} | {:error, :invalid_wire_frame}
-  def encode(%__MODULE__{} = f) do
+  def encode(%__MODULE__{} = f) when map_size(f) == 8 do
     if valid?(f) do
       config = if f.config_epoch == :unknown, do: @unknown, else: f.config_epoch
 

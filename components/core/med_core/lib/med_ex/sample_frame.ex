@@ -14,6 +14,8 @@ defmodule MedEx.SampleFrame do
   ]
   defstruct @enforce_keys
 
+  @field_count length(@enforce_keys) + 1
+
   @type t :: %__MODULE__{
           stream_id: String.t(),
           source_epoch: non_neg_integer(),
@@ -27,12 +29,18 @@ defmodule MedEx.SampleFrame do
   @u64 0xFFFFFFFFFFFFFFFF
   @spec validate(term(), StreamSpec.t()) :: :ok | {:error, atom()}
   def validate(%__MODULE__{} = f, %StreamSpec{} = s) do
-    with :ok <- StreamSpec.validate(s),
-         :ok <- validate_position(f, s),
-         do: validate_payload(f, s)
+    with :ok <- StreamSpec.validate(s), do: validate_bound(f, s)
   end
 
   def validate(_, _), do: {:error, :invalid_frame}
+
+  @doc false
+  def validate_bound(%__MODULE__{} = frame, %StreamSpec{} = stream)
+      when map_size(frame) == @field_count do
+    with :ok <- validate_position(frame, stream), do: validate_payload(frame, stream)
+  end
+
+  def validate_bound(_, _), do: {:error, :invalid_frame}
 
   defp validate_position(f, s) do
     cond do

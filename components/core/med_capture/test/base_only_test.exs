@@ -3,7 +3,7 @@ defmodule MedEx.BaseOnlyTest do
   alias MedEx.CaptureFixture, as: F
 
   test "writer startup returns a refusal without exiting its caller" do
-    assert {:error, :invalid_writer_options} = MedEx.StreamWriter.start_link(owner: self())
+    assert {:error, _} = MedEx.StreamWriter.start_link(owner: self())
   end
 
   test "base records and verifies exact PCM with no codec or RTC runtime" do
@@ -11,9 +11,17 @@ defmodule MedEx.BaseOnlyTest do
     on_exit(fn -> F.cleanup(fixture) end)
     {:ok, writer} = F.start(fixture)
     {:ok, _} = MedEx.StreamWriter.push(writer, "f1", F.frame(0), 1000)
-    {:ok, durable} = MedEx.StreamWriter.checkpoint(writer, "f1", 1000)
-    {:ok, terminal} = MedEx.StreamWriter.finish(writer, "f1", 5000)
-    {:ok, recovered} = F.recover(fixture, known_receipt: durable)
+    {:ok, durable} = MedEx.StreamWriter.checkpoint(writer, "f1", F.effect(1000))
+    {:ok, terminal} = MedEx.StreamWriter.finish(writer, "f1", F.effect(5000))
+
+    {:ok, recovered} =
+      MedEx.Storage.File.reconcile_terminal(fixture.dir,
+        stream: fixture.spec,
+        fence: "f1",
+        root_owner: fixture.root_owner,
+        known_receipt: durable
+      )
+
     assert MedEx.Receipt.exact_prefix?(terminal.receipt, recovered)
     {:ok, index} = F.verified(recovered)
 

@@ -3,12 +3,12 @@ defmodule MedEx.Storage do
   alias MedEx.Storage.{Transfer, Usage}
 
   @callback open(keyword()) ::
-              Transfer.t() | {:error, {:not_committed | :outcome_unknown, term()}}
-  @callback commit_batch(term(), {:frames, [MedEx.SampleFrame.t()]} | {:gap, map()}) ::
+              Transfer.t() | {:error, {:not_committed | :unknown, term()}}
+  @callback commit_batch(term(), {:group, map()} | {:gap, map()}, integer()) ::
               Transfer.t()
   @callback usage(term()) :: Usage.t()
   @callback lookup(term(), :frame | :gap, term()) :: {:ok, binary()} | :missing
-  @callback seal(term(), :finished | :interrupted | :failed, term()) :: Transfer.t()
+  @callback seal(term(), :finished | :interrupted | :failed, term(), integer()) :: Transfer.t()
   @callback close(term()) :: :ok | {:error, term()}
 end
 
@@ -21,7 +21,16 @@ end
 
 defmodule MedEx.Storage.Usage do
   @moduledoc false
-  @enforce_keys [:raw_bytes, :frame_count, :span_count, :journal_bytes, :journal_generation]
+  @enforce_keys [
+    :raw_bytes,
+    :frame_count,
+    :span_count,
+    :journal_bytes,
+    :journal_generation,
+    :aggregate_generations,
+    :index_bytes,
+    :predecessor_depth
+  ]
   defstruct @enforce_keys
   @type t :: %__MODULE__{}
 end
@@ -46,16 +55,9 @@ defmodule MedEx.Storage.RecoveredPrefix do
   @type t :: %__MODULE__{}
 end
 
-defmodule MedEx.Storage.Terminal do
-  @moduledoc "An installed immutable terminal index and its exact verified journal receipt."
-  @enforce_keys [:index, :receipt, :recovered]
-  defstruct @enforce_keys
-  @type t :: %__MODULE__{}
-end
-
 defmodule MedEx.Storage.VerifiedIndex do
-  @moduledoc "An immutable index bound to an authorized manifest and exclusive root provenance."
-  @enforce_keys [:artifact_dir, :index, :index_digest, :manifest_digest, :provenance, :segments]
+  @moduledoc "An immutable index bound to expected technical identity and exclusive root provenance."
+  @enforce_keys [:artifact_dir, :index, :index_digest, :provenance, :segments]
   defstruct @enforce_keys
   @type t :: %__MODULE__{}
 end

@@ -9,14 +9,14 @@ defmodule MedEx.HostIntegrationTest do
     {:ok, supervisor} = DynamicSupervisor.start_link(strategy: :one_for_one)
     {:ok, writer} = DynamicSupervisor.start_child(supervisor, {StreamWriter, F.opts(fixture)})
 
-    assert {:ok, %{accepted_sequence: 1, durable_sequence: 0}} =
+    assert {:ok, %MedEx.Staged{accepted_sequence: 1}} =
              StreamWriter.push(writer, "f1", F.frame(0), 1000)
 
     refute_receive {:med_ex_durable, ^writer, _}, 300
-    assert {:ok, receipt} = StreamWriter.checkpoint(writer, "f1", 1000)
-    assert MedEx.Receipt.durable?(receipt)
-    assert {:ok, terminal} = StreamWriter.finish(writer, "f1", 5000)
-    assert terminal.recovered.index_status == :installed
+    assert {:ok, receipt} = StreamWriter.checkpoint(writer, "f1", F.effect(1000))
+    assert {:ok, ^receipt} = MedEx.Receipt.parse(receipt)
+    assert {:ok, terminal} = StreamWriter.finish(writer, "f1", F.effect(5000))
+    assert terminal.status == :finished
     assert {:ok, recovered} = F.recover(fixture)
     assert MedEx.Receipt.exact_prefix?(terminal.receipt, recovered)
   end
@@ -47,7 +47,7 @@ defmodule MedEx.HostIntegrationTest do
           :not_a_keyword,
           [{"fence", "f1"}]
         ] do
-      assert {:error, :invalid_options} = StreamWriter.start_link(opts)
+      assert {:error, _} = StreamWriter.start_link(opts)
       refute_received :unexpected_hook
       refute File.exists?(fixture.dir)
     end

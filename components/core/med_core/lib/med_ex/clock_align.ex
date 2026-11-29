@@ -1,9 +1,25 @@
+defmodule MedEx.ClockAlign.Estimate do
+  @moduledoc false
+  @enforce_keys [
+    :algorithm,
+    :generation,
+    :valid_device_us,
+    :probe_span_us,
+    :holdover_rate,
+    :vertices,
+    :probes,
+    :policy
+  ]
+  defstruct @enforce_keys
+  @opaque t :: %__MODULE__{}
+end
+
 defmodule MedEx.ClockAlign do
   @moduledoc """
   Exact affine clock bounds from supplied rate and timestamp-error qualifications.
 
   Times are already normalized to microseconds. A rational is an integer or
-  `{numerator, nonzero_denominator}`. Policy supplies positive `a_min/a_max`,
+  `{numerator, positive_denominator}`. Policy supplies positive `a_min/a_max`,
   combined timestamp/model `epsilon_us`, explicit host/device `generation`,
   `host_now_us`, `max_probe_age_us`, inclusive `valid_device_us`, and nonnegative
   `holdover_rate` (extra host microseconds per device microsecond outside the
@@ -12,8 +28,7 @@ defmodule MedEx.ClockAlign do
   These bounds/validity assumptions must come from caller qualification; this
   solver cannot establish them. Epsilon must already cover device timestamp
   error in host units. Probes contain `generation, h1, d2, d3, h4` with integer
-  timestamps. Foreign, malformed or stale input fails; only the newest 64
-  otherwise valid probes constrain the polygon. Retained inputs preserve provenance.
+  timestamps. Foreign, malformed or stale input fails; the caller supplies at most 64 probes; the 65th is refused before sorting. Retained inputs preserve provenance.
 
   An anchor supplies generation, sample_index, device_us, period_min_us,
   period_max_us and error_us. Its error covers acquisition/quantization in device
@@ -21,15 +36,18 @@ defmodule MedEx.ClockAlign do
   ownership and hardware evidence are caller contracts, never inferred here.
   """
 
-  def fit([], _policy), do: {:unavailable, :no_probes}
+  import Bitwise
+  @max_input 0xFFFFFFFFFFFFFFFF
+  @max_arithmetic (1 <<< 4096) - 1
 
-  def fit(probes, policy) when is_list(probes) and is_map(policy) do
-    with :ok <- check_policy(policy), :ok <- check_probes(probes, policy) do
-      probes =
-        probes
-        |> Enum.reduce(:gb_sets.empty(), &retain_probe/2)
-        |> :gb_sets.to_list()
-        |> Enum.map(&elem(&1, 4))
+  def fit(probes, policy), do: guarded(fn -> fit_bounded(probes, policy) end)
+  defp fit_bounded([], _policy), do: {:unavailable, :no_probes}
+
+  defp fit_bounded(probes, policy) when is_list(probes) and is_map(policy) do
+    with :ok <- bounded_probes(probes, 64),
+         :ok <- check_policy(policy),
+         :ok <- check_probes(probes, policy) do
+      probes = Enum.sort_by(probes, &{&1.h4, &1.h1, &1.d2, &1.d3})
 
       first = hd(probes)
       amin = q(policy.a_min)
@@ -56,7 +74,7 @@ defmodule MedEx.ClockAlign do
         {:unavailable, :contradictory_probes}
       else
         {:ok,
-         %{
+         %MedEx.ClockAlign.Estimate{
            algorithm: "affine_polytope_v1",
            generation: policy.generation,
            valid_device_us: policy.valid_device_us,
@@ -71,12 +89,15 @@ defmodule MedEx.ClockAlign do
     end
   end
 
-  def fit(_probes, _policy), do: {:unavailable, :invalid_input}
+  defp fit_bounded(_probes, _policy), do: {:unavailable, :invalid_input}
 
-  def at_device_time(
-        %{generation: generation} = estimate,
-        %{generation: requested, device_us: time}
-      ) do
+  def at_device_time(estimate, query), do: guarded(fn -> device_query(estimate, query) end)
+
+  defp device_query(
+         %MedEx.ClockAlign.Estimate{generation: generation} = estimate,
+         %{generation: requested, device_us: time} = query
+       )
+       when map_size(query) == 2 do
     cond do
       requested != generation -> {:unavailable, :generation_mismatch}
       not rational?(time) -> {:unavailable, :invalid_device_time}
@@ -84,9 +105,16 @@ defmodule MedEx.ClockAlign do
     end
   end
 
-  def at_device_time(_estimate, _query), do: {:unavailable, :invalid_query}
+  defp device_query(_estimate, _query), do: {:unavailable, :invalid_query}
 
-  def interval(%{generation: generation} = estimate, %{generation: requested} = anchor, index) do
+  def interval(estimate, anchor, index),
+    do: guarded(fn -> anchor_query(estimate, anchor, index) end)
+
+  defp anchor_query(
+         %MedEx.ClockAlign.Estimate{generation: generation} = estimate,
+         %{generation: requested} = anchor,
+         index
+       ) do
     cond do
       requested != generation ->
         {:unavailable, :generation_mismatch}
@@ -104,7 +132,7 @@ defmodule MedEx.ClockAlign do
     end
   end
 
-  def interval(_estimate, _anchor, _index), do: {:unavailable, :invalid_anchor}
+  defp anchor_query(_estimate, _anchor, _index), do: {:unavailable, :invalid_anchor}
 
   defp bounds(estimate, low, high) do
     {valid_low, valid_high} = estimate.valid_device_us
@@ -146,26 +174,29 @@ defmodule MedEx.ClockAlign do
     {add(a, mul(t, sub(c, a))), add(b, mul(t, sub(d, b)))}
   end
 
-  defp retain_probe(probe, retained) do
-    next = :gb_sets.add({probe.h4, probe.h1, probe.d2, probe.d3, probe}, retained)
-    if :gb_sets.size(next) > 64, do: elem(:gb_sets.take_smallest(next), 1), else: next
-  end
+  defp bounded_probes([], _), do: :ok
+  defp bounded_probes([_ | _], 0), do: {:unavailable, :probe_limit}
+  defp bounded_probes([_ | tail], count), do: bounded_probes(tail, count - 1)
+  defp bounded_probes(_, _), do: {:unavailable, :invalid_probe}
 
   defp check_policy(policy) do
     if valid_policy?(policy), do: :ok, else: {:unavailable, :invalid_policy}
   end
 
-  defp valid_policy?(%{
-         generation: generation,
-         a_min: amin,
-         a_max: amax,
-         epsilon_us: eps,
-         host_now_us: now,
-         max_probe_age_us: age,
-         valid_device_us: {low, high},
-         holdover_rate: wander
-       }) do
-    not is_nil(generation) and valid_host_time?(now, age) and
+  defp valid_policy?(
+         %{
+           generation: generation,
+           a_min: amin,
+           a_max: amax,
+           epsilon_us: eps,
+           host_now_us: now,
+           max_probe_age_us: age,
+           valid_device_us: {low, high},
+           holdover_rate: wander
+         } = policy
+       )
+       when map_size(policy) == 8 do
+    generation?(generation) and valid_host_time?(now, age) and
       valid_device_range?(low, high) and
       Enum.all?([amin, amax, eps, wander], &rational?/1) and
       positive?(amin) and le?(q(amin), q(amax)) and nonnegative?(eps) and nonnegative?(wander)
@@ -173,9 +204,9 @@ defmodule MedEx.ClockAlign do
 
   defp valid_policy?(_policy), do: false
 
-  defp valid_host_time?(now, age), do: is_integer(now) and is_integer(age) and age >= 0
+  defp valid_host_time?(now, age), do: signed?(now) and unsigned?(age)
 
-  defp valid_device_range?(low, high), do: is_integer(low) and is_integer(high) and low <= high
+  defp valid_device_range?(low, high), do: signed?(low) and signed?(high) and low <= high
 
   defp check_probes(probes, policy) do
     {low, high} = policy.valid_device_us
@@ -201,8 +232,9 @@ defmodule MedEx.ClockAlign do
     end
   end
 
-  defp valid_probe?(%{generation: _, h1: h1, d2: d2, d3: d3, h4: h4}) do
-    Enum.all?([h1, d2, d3, h4], &is_integer/1) and h1 <= h4 and d2 <= d3
+  defp valid_probe?(%{generation: generation, h1: h1, d2: d2, d3: d3, h4: h4} = probe)
+       when map_size(probe) == 5 do
+    generation?(generation) and Enum.all?([h1, d2, d3, h4], &signed?/1) and h1 <= h4 and d2 <= d3
   end
 
   defp valid_probe?(_probe), do: false
@@ -213,37 +245,55 @@ defmodule MedEx.ClockAlign do
            device_us: time,
            period_min_us: low,
            period_max_us: high,
-           error_us: error
-         },
+           error_us: error,
+           generation: generation
+         } = anchor,
          index
-       ) do
-    is_integer(origin) and origin >= 0 and is_integer(index) and index >= 0 and
+       )
+       when map_size(anchor) == 6 do
+    generation?(generation) and unsigned?(origin) and unsigned?(index) and
       Enum.all?([time, low, high, error], &rational?/1) and
       positive?(low) and le?(q(low), q(high)) and nonnegative?(error)
   end
 
   defp valid_anchor?(_anchor, _index), do: false
-  defp rational?(value) when is_integer(value), do: true
-  defp rational?({n, d}) when is_integer(n) and is_integer(d) and d != 0, do: true
+  defp rational?(value) when is_integer(value), do: signed?(value)
+  defp rational?({n, d}), do: signed?(n) and unsigned?(d) and d > 0
   defp rational?(_value), do: false
   defp positive?(value), do: not le?(q(value), q(0))
   defp nonnegative?(value), do: le?(q(0), q(value))
-  defp q(n) when is_integer(n), do: {n, 1}
+  defp q(n) when is_integer(n), do: {bounded(n), 1}
   defp q({n, d}) when d < 0, do: q({-n, -d})
 
   defp q({n, d}) do
+    bounded(n)
+    bounded(d)
     gcd = Integer.gcd(abs(n), d)
     {div(n, gcd), div(d, gcd)}
   end
 
-  defp add({a, b}, {c, d}), do: q({a * d + c * b, b * d})
-  defp sub({a, b}, {c, d}), do: q({a * d - c * b, b * d})
-  defp mul({a, b}, {c, d}), do: q({a * c, b * d})
-  defp divide({a, b}, {c, d}), do: q({a * d, b * c})
-  defp le?({a, b}, {c, d}), do: a * d <= c * b
+  defp add({a, b}, {c, d}), do: q({bounded(product(a, d) + product(c, b)), product(b, d)})
+  defp sub({a, b}, {c, d}), do: q({bounded(product(a, d) - product(c, b)), product(b, d)})
+  defp mul({a, b}, {c, d}), do: q({product(a, c), product(b, d)})
+  defp divide({a, b}, {c, d}), do: q({product(a, d), product(b, c)})
+  defp le?({a, b}, {c, d}), do: product(a, d) <= product(c, b)
   defp minq(a, b), do: if(le?(a, b), do: a, else: b)
   defp maxq(a, b), do: if(le?(a, b), do: b, else: a)
   defp value({a, b}, device_time), do: add(mul(a, device_time), b)
   defp floorq({n, d}), do: Integer.floor_div(n, d)
   defp ceilq({n, d}), do: -Integer.floor_div(-n, d)
+  defp unsigned?(n), do: is_integer(n) and n >= 0 and n <= @max_input
+  defp signed?(n), do: is_integer(n) and abs(n) <= @max_input
+  defp generation?({a, b}), do: generation_atom?(a) and generation_atom?(b)
+  defp generation?(value), do: generation_atom?(value)
+  defp generation_atom?(value), do: unsigned?(value) or MedEx.ContractRules.id?(value)
+  defp bounded(n) when is_integer(n) and abs(n) <= @max_arithmetic, do: n
+  defp bounded(_), do: throw(:arithmetic_limit)
+  defp product(a, b), do: bounded(a * b)
+
+  defp guarded(operation) do
+    operation.()
+  catch
+    :arithmetic_limit -> {:unavailable, :arithmetic_limit}
+  end
 end

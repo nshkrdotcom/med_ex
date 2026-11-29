@@ -9,7 +9,7 @@
   <a href="https://github.com/nshkrdotcom/med_ex/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-458f8b" alt="MIT license" /></a>
 </p>
 
-MedEx 0.4.0 is an Elixir SDK for source-preserving waveform and measurement
+MedEx 0.5.0 is an Elixir SDK for source-preserving waveform and measurement
 acquisition. It provides pure stream/frame/event contracts, a single fenced
 StreamWriter and immutable journal/index verification. The host supplies
 identity, authorization, exclusive root ownership and clinical interpretation.
@@ -18,47 +18,66 @@ identity, authorization, exclusive root ownership and clinical interpretation.
 
 | Package | Version | Build | Runtime purpose |
 |---|---|---|---|
-| med_ex | 0.4.0 | Weld package projection | Technical contracts and durable streams |
-| med_ex_opus | 0.3.0 | Direct Mix | One owner-bound encoder and native Port |
+| med_ex | 0.5.0 | Weld package projection | Technical contracts and durable streams |
+| med_ex_opus | 0.4.0 | Direct Mix | One owner-bound encoder and native Port |
 | med_ex_rtc | 0.3.0 | Direct Mix | Concrete owner-bound WebRTC/RTP peer |
 
 The optional providers have no dependency on this base package or on each other.
 The base starts no recording or media service and contains no browser assets.
 
 ```elixir
-def deps, do: [{:med_ex, "~> 0.4.0"}]
+def deps, do: [{:med_ex, "~> 0.5.0"}]
 ```
 
 Use Elixir ~> 1.20; the checked-in toolchain pins Elixir 1.20.5 and OTP 29.1.2.
-See `.tool-versions` for exact development tooling. Protocol/API revision is 2;
-the current control schema is `medex.acquisition.v2`. MEX1 and MEJ1 bytes retain
-their defined encoding. Unsupported namespace/protocol identities are refused.
+See `.tool-versions` for exact development tooling. SDK API revision is 3.
+Journal and index identity are current v3; MEX1 and MEJ1 retain their binary
+encoding and hash domains. Fabric owns its acquisition protocol; no RPC codec
+or Fabric message vocabulary is part of this SDK. RTC stays at 0.3.0 unchanged.
 
 ## Recording
 
-1. Establish exclusive OS ownership of a trusted artifact root. Bind source
-   identity and reserve a unique fence before opening a writable attempt.
-2. Validate a `MedEx.StreamSpec`; start `MedEx.StreamWriter` with explicit owner,
-   fence, artifact directory, root owner and recording limits.
-3. Push frames or explicit gaps under that fence. Accepted bytes may be volatile.
-4. Checkpoint and validate a fully durable `MedEx.Receipt` before persistence or
-   acknowledgment. Clients retain source until their durable ACK is persisted.
-5. Drain the exact final source cursor, checkpoint, then finish. Verify the actual
-   terminal index and receipt. Recover read-only; reconcile a missing terminal
-   index only after authorized positive effect quiescence.
+1. Establish exclusive OS ownership of a trusted artifact root, source identity
+   and a unique fence. Call pure `StreamWriter.preflight/1` before allocation.
+2. Open one writer with an explicit owner, root owner and absolute monotonic
+   `admit_by` and `wait_until` deadlines. Admission and waiting are distinct.
+3. Stage frames or gaps. `MedEx.Staged` reports a volatile cursor, group pressure
+   and oldest pending time. Staging, duplicate checks and discard perform no
+   durable mutation. There is no autonomous writer timer or implicit flush.
+4. Let the owner use pure `MedEx.CheckpointSchedule` to arrange a single deadline
+   and commit one bounded group. Only the nine-field durable `MedEx.Receipt`
+   supports acknowledgment and source reclamation.
+5. Drain the exact final cursor and close with `finish/3` or `interrupt/4`.
+   `MedEx.Closed` proves a terminal record, not independent verification. After
+   actual quiescence, use `Storage.File.reconcile_terminal/2` to verify and
+   install the exact current index. An open recovered prefix has no index.
 
-`tools/cli_recorder.exs` is a complete standalone host using an OS `flock`,
-explicit fenced operations and verified recovery. Copy it into a fresh Mix
-consumer to test the installed SDK independently:
+A submitted timeout makes that writer unusable for further recording. Retire
+without flushing, prove actual resource quiescence, confirm the surviving prefix
+and import it into a distinct successor. No timer, caller kill, guessed truncate
+or unverified file can stand in for that proof.
+
+The complete [standalone owner](examples/standalone_owner/README.md) is shipped
+with the base package. It has one ordinary Hex dependency, no Fabric code,
+multichannel recorded-input capture, event-only values, explicit timer ownership,
+pressure handling, unknown-outcome recovery and verified WAV export:
 
 ```sh
-mix run tools/cli_recorder.exs /service-owned/private-recording 4
+cd examples/standalone_owner
+mix deps.get
+mix test --warnings-as-errors
+mix run capture.exs -- /service-owned/new-recording
 ```
 
-No automatic data reset or historical reader exists. Use fresh revision-2
-artifact namespaces; preserve existing evidence in verified offline archives.
-Synthetic/reference tests establish software behavior, not physical calibration
-or clinical readiness.
+`tools/cli_recorder.exs` runs the same recorded-input example from the SDK checkout.
+The independent Python reader and cross-language vectors live under `qualification/` and
+`core/med_core/test/fixtures/current_format/`; see the
+[current format specification](guides/current_format.md). They are qualification
+tools, not an additional production recorder or reader for earlier formats.
+
+Use fresh current namespaces. No historical reader, compatibility layer or
+automatic data reset exists. Software qualification, physical durability and
+clinical readiness are separate claims.
 
 ## Development and qualification
 

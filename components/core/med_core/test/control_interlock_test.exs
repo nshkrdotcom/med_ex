@@ -75,13 +75,17 @@ defmodule MedEx.ControlInterlockTest do
       }
     }
 
-    assert {:cached, _} = C.device_decide(cache, %{cmd | expired: true}, 1)
-    assert {:error, :command_id_conflict} = C.device_decide(cache, %{cmd | generation: 3}, 1)
-    assert {:error, :expired} = C.device_decide(%{}, %{cmd | expired: true}, 0)
-    assert {:execute_and_persist_result, ^cmd} = C.device_decide(%{}, cmd, 0)
+    assert {:cached, _} =
+             C.device_decide({:cached, cache[cmd.id]}, %{cmd | expired: true}, 1, false)
+
+    assert {:error, :command_id_conflict} =
+             C.device_decide({:cached, cache[cmd.id]}, %{cmd | generation: 3}, 1, true)
+
+    assert {:error, :expired} = C.device_decide(:missing, %{cmd | expired: true}, 0, true)
+    assert {:execute_and_persist_result, ^cmd} = C.device_decide(:missing, cmd, 0, true)
 
     for ledger <- [nil, [], 2, "bad"],
-        do: assert({:error, :invalid_command} = C.device_decide(ledger, cmd, 0))
+        do: assert({:error, :invalid_command_ledger} = C.device_decide(ledger, cmd, 0, true))
   end
 
   test "reported unknown and reboot preserve one exact historical fact without duplicate growth" do
@@ -102,7 +106,6 @@ defmodule MedEx.ControlInterlockTest do
   test "history and device-ledger bounds refuse new commands without losing previous facts" do
     full = %{state() | historical_unknown: List.duplicate(%{historical: :unknown}, 256)}
     assert {:error, :command_limit} = C.request(full, command(), %{})
-    ledger = Map.new(1..256, &{"old_#{&1}", %{}})
-    assert {:error, :command_limit} = C.device_decide(ledger, command(), 0)
+    assert {:error, :command_limit} = C.device_decide(:missing, command(), 0, false)
   end
 end

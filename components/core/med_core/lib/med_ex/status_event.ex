@@ -11,7 +11,26 @@ defmodule MedEx.StatusEvent do
                 acknowledgement: :unknown
               ]
 
-  def validate(%__MODULE__{} = e) do
+  @type t :: %__MODULE__{
+          schema_version: 1,
+          event_id: binary(),
+          acquisition_id: binary(),
+          source_ref: binary(),
+          boot_id: binary(),
+          stream_id: binary(),
+          source_epoch: non_neg_integer(),
+          descriptor_ref: binary(),
+          sequence: non_neg_integer(),
+          code: binary(),
+          observed_interval:
+            :unknown | %{clock_id: binary(), earliest: integer(), latest: integer()},
+          source_alarm_id: binary() | nil,
+          state: :unknown | boolean() | integer() | binary(),
+          acknowledgement: :unknown | boolean() | integer() | binary()
+        }
+
+  @field_count length(@enforce_keys) + 5
+  def validate(%__MODULE__{} = e) when map_size(e) == @field_count do
     valid = valid_identity?(e) and valid_observation?(e)
 
     if valid, do: :ok, else: {:error, :invalid_status}

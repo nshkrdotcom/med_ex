@@ -1,6 +1,6 @@
 {
-  "schema": "medex.planning-vectors.v1",
-  "status": "Independent Python byte vectors for contract revision 1.",
+  "schema": "medex.wire-vectors.v1",
+  "status": "Independent Python vectors for the unchanged current MEX1 v1, frame fingerprint v1 and canonical metadata bytes.",
   "mex1": {
     "file": "mex1_waveform.bin",
     "header_bytes": 48,

@@ -1,8 +1,8 @@
 defmodule MedEx.StreamWriterTest do
   use ExUnit.Case, async: true
   alias MedEx.CaptureFixture, as: F
-  alias MedEx.{IntegritySpan, Receipt, Serialization, StreamWriter}
-  alias MedEx.Storage.{File, Terminal}
+  alias MedEx.{Closed, IntegritySpan, Receipt, Staged, StreamWriter}
+  alias MedEx.Storage.File, as: Store
 
   setup do
     fixture = F.root()
@@ -10,43 +10,67 @@ defmodule MedEx.StreamWriterTest do
     fixture
   end
 
-  test "owner and explicit fence precede every effect; durable vs volatile and replay", f do
-    {:ok, writer} = F.start(f)
-    assert writer in elem(Process.info(self(), :links), 1)
+  test "staging, duplicate, full buffer and conflict are filesystem-pure", f do
+    {:ok, writer} = F.start(f, limits: %{pending_frames: 2})
+    {:ok, initial} = StreamWriter.receipt(writer, "f1", 1000)
+    before = inventory(f.dir)
 
     assert {:error, :not_owner} =
              Task.async(fn -> StreamWriter.push(writer, "f1", F.frame(0), 1000) end)
              |> Task.await()
 
-    for op <- [:checkpoint, :finish, :receipt, :stats] do
-      assert {:error, :stale_fence} = apply(StreamWriter, op, [writer, "stale", 1000])
-    end
+    assert {:error, :stale_fence} = StreamWriter.checkpoint(writer, "stale", F.effect())
 
-    assert {:error, :writer_active} = F.recover(f)
-    assert {:ok, accepted} = StreamWriter.push(writer, "f1", F.frame(0), 1000)
-    refute Receipt.durable?(accepted)
-    assert accepted.durable_sample == 0 and accepted.accepted_sample == 960
-    assert {:ok, ^accepted} = StreamWriter.push(writer, "f1", F.frame(0), 1000)
-    assert {:ok, durable} = StreamWriter.checkpoint(writer, "f1", 1000)
-    assert Receipt.durable?(durable)
-    assert {:ok, ^durable} = StreamWriter.push(writer, "f1", F.frame(0), 1000)
-    assert {:ok, %Terminal{} = terminal} = StreamWriter.finish(writer, "f1", 5000)
-    assert terminal.receipt.journal_generation == durable.journal_generation + 1
-    assert {:ok, ^terminal} = StreamWriter.finish(writer, "f1", 1000)
+    assert {:ok, %Staged{classification: :fresh, accepted_sequence: 1}} =
+             StreamWriter.push(writer, "f1", F.frame(0), 1000)
 
-    for op <- [{:push, [F.frame(1)]}, {:record_gap, [%{}]}, {:checkpoint, []}] do
-      {name, args} = op
-      assert {:error, :sealed} = apply(StreamWriter, name, [writer, "f1"] ++ args ++ [1000])
-    end
+    assert {:ok, %Staged{classification: :staged_duplicate}} =
+             StreamWriter.push(writer, "f1", F.frame(0), 1000)
 
-    assert {:ok, prefix} = F.recover(f, known_receipt: durable)
-    assert Receipt.exact_prefix?(terminal.receipt, prefix)
-    assert {:ok, index} = F.verified(prefix)
-    assert {:ok, bytes} = File.read_verified_segment(index, 0, F.expected(prefix))
-    assert bytes == F.frame(0).payload
+    assert {:ok, %Staged{pressure?: true}} = StreamWriter.push(writer, "f1", F.frame(1), 1000)
+    assert {:error, :checkpoint_required} = StreamWriter.push(writer, "f1", F.frame(2), 1000)
+    assert {:error, :checkpoint_required} = StreamWriter.finish(writer, "f1", F.effect())
+    assert {:ok, ^initial} = StreamWriter.receipt(writer, "f1", 1000)
+    assert inventory(f.dir) == before
+    assert {:ok, committed} = StreamWriter.checkpoint(writer, "f1", F.effect())
+    assert committed.journal_generation == initial.journal_generation + 1
+    assert {committed.durable_sequence, committed.durable_sample} == {2, 1920}
+
+    assert {:ok, %Staged{classification: :committed_duplicate, pending_operations: 0}} =
+             StreamWriter.push(writer, "f1", F.frame(0), 1000)
+
+    after_commit = inventory(f.dir)
+    assert {:ok, ^committed} = StreamWriter.checkpoint(writer, "f1", F.effect())
+    assert inventory(f.dir) == after_commit
+
+    assert {:ok, %{oldest_pending_mono: nil, oldest_pending_age_ms: nil}} =
+             StreamWriter.stats(writer, "f1", 1000)
+
+    assert {:ok, %Closed{} = closed} = StreamWriter.finish(writer, "f1", F.effect())
+    assert closed.receipt.journal_generation == committed.journal_generation + 1
+    assert {:ok, ^closed} = StreamWriter.finish(writer, "f1", F.effect())
+
+    assert {:error, :terminal_conflict} =
+             StreamWriter.interrupt(writer, "f1", "other_reason", F.effect())
+
+    assert {:ok, prefix} = F.recover(f)
+    assert prefix.terminal_recorded and not prefix.sealed and prefix.index_status == :absent
+
+    assert {:ok, verified} =
+             Store.reconcile_terminal(f.dir,
+               stream: f.spec,
+               fence: "f1",
+               root_owner: f.root_owner,
+               known_receipt: closed.receipt
+             )
+
+    assert verified.sealed
+    assert {:ok, index} = F.verified(verified)
+    assert {:ok, bytes} = Store.read_verified_segment(index, 0, F.expected(verified))
+    assert bytes == F.frame(0).payload <> F.frame(1).payload
   end
 
-  test "sample-only gap is explicit and does not consume a frame sequence", f do
+  test "sample-only gap stages alone; discard resets A and never D", f do
     {:ok, writer} = F.start(f)
 
     gap = %{
@@ -64,34 +88,57 @@ defmodule MedEx.StreamWriterTest do
       }
     }
 
-    assert {:ok, r} = StreamWriter.record_gap(writer, "f1", gap, 1000)
-    assert {r.durable_sequence, r.durable_sample} == {0, 20}
-    assert {:ok, ^r} = StreamWriter.record_gap(writer, "f1", gap, 1000)
+    assert {:ok, %Staged{accepted_sequence: 0, accepted_sample: 20, pressure?: true}} =
+             StreamWriter.record_gap(writer, "f1", gap, 1000)
+
+    assert {:ok, %Staged{classification: :staged_duplicate}} =
+             StreamWriter.record_gap(writer, "f1", gap, 1000)
+
+    assert {:error, :checkpoint_required} = StreamWriter.push(writer, "f1", F.frame(0, 20), 1000)
+    assert {:ok, %{durable_sample: 0}} = StreamWriter.discard(writer, "f1", 1000)
+    assert {:ok, %Staged{accepted_sample: 20}} = StreamWriter.record_gap(writer, "f1", gap, 1000)
+
+    assert {:ok, %{durable_sequence: 0, durable_sample: 20}} =
+             StreamWriter.checkpoint(writer, "f1", F.effect())
+
+    assert {:ok, %Staged{classification: :committed_duplicate}} =
+             StreamWriter.record_gap(writer, "f1", gap, 1000)
+
     assert {:ok, _} = StreamWriter.push(writer, "f1", F.frame(0, 20), 1000)
-    assert {:ok, terminal} = StreamWriter.finish(writer, "f1", 5000)
+    terminal = F.finish_and_verify(writer, f)
     assert terminal.index.gaps == [gap]
   end
 
-  test "unknown outcome retires instead of reusing state; verified recovery retains commit", f do
-    counter = :atomics.new(1, [])
+  test "volatile conflict never flushes an invented stored comparison; durable conflict has witness",
+       f do
+    for durable? <- [false, true] do
+      local = %{f | dir: Path.join(f.root, "conflict-#{durable?}")}
+      {:ok, writer} = F.start(local)
+      {:ok, _} = StreamWriter.push(writer, "f1", F.frame(0), 1000)
+      if durable?, do: assert({:ok, _} = StreamWriter.checkpoint(writer, "f1", F.effect()))
+      before = inventory(local.dir)
+      bad = %{F.frame(0) | payload: :binary.copy(<<1, 0>>, 960)}
+      assert {:error, :duplicate_conflict} = StreamWriter.push(writer, "f1", bad, 1000)
+      assert inventory(local.dir) == before
+      assert {:error, :duplicate_conflict} = StreamWriter.checkpoint(writer, "f1", F.effect())
+      assert {:ok, _} = StreamWriter.discard(writer, "f1", 1000)
+      assert {:error, :duplicate_conflict} = StreamWriter.push(writer, "f1", F.frame(1), 1000)
 
-    Process.put({StreamWriter, :fault_hook}, fn stage ->
-      if stage == :after_journal_sync and :atomics.get(counter, 1) == 1,
-        do: {:error, :cut},
-        else: :ok
-    end)
+      assert {:ok, %Closed{status: :failed} = closed} =
+               StreamWriter.fail_conflict(writer, "f1", F.effect())
 
-    {:ok, writer} = F.start(f)
-    {:ok, _} = StreamWriter.push(writer, "f1", F.frame(0), 1000)
-    :atomics.put(counter, 1, 1)
-    ref = Process.monitor(writer)
-    assert {:error, {:outcome_unknown, _}} = StreamWriter.checkpoint(writer, "f1", 1000)
-    assert_receive {:DOWN, ^ref, :process, ^writer, :normal}
-    assert {:ok, prefix} = F.recover(f)
-    assert prefix.receipt.durable_sample == 960
+      assert {:ok, ^closed} = StreamWriter.fail_conflict(writer, "f1", F.effect())
+      assert closed.receipt.durable_sequence == if(durable?, do: 1, else: 0)
+
+      assert closed.reason ==
+               if(durable?, do: "duplicate_conflict", else: "volatile_duplicate_conflict")
+
+      assert {:ok, prefix} = F.recover(local)
+      assert length(prefix.index.spans) == if(durable?, do: 1, else: 0)
+    end
   end
 
-  test "manual owner loss does not flush accepted backlog", f do
+  test "owner death discards stage; closed resources precede successor recovery", f do
     test = self()
 
     owner =
@@ -106,80 +153,239 @@ defmodule MedEx.StreamWriterTest do
       end)
 
     assert_receive {:writer, writer}
-    ref = Process.monitor(writer)
+    monitor = Process.monitor(writer)
     send(owner, :exit)
-    assert_receive {:DOWN, ^ref, :process, ^writer, :normal}
+    assert_receive {:DOWN, ^monitor, :process, ^writer, :normal}
     assert {:ok, prefix} = F.recover(f)
-    assert prefix.receipt.durable_sequence == 0
+    assert prefix.receipt.durable_sequence == 0 and prefix.index == nil
     refute prefix.terminal_recorded
   end
 
-  test "verified quiescent predecessor imports exactly and keeps old bytes immutable", f do
-    {:ok, writer} = F.start(f)
+  test "known nonadmission leaves PID usable; expired admitted wait retires without caller kill",
+       f do
+    test = self()
+    barrier = :atomics.new(1, [])
+
+    hook = fn
+      :before_journal_append ->
+        if :atomics.get(barrier, 1) == 1 do
+          send(test, {:admitted, self()})
+
+          receive do
+            :release -> :ok
+          end
+        else
+          :ok
+        end
+
+      _ ->
+        :ok
+    end
+
+    {:ok, writer} = StreamWriter.start_link_internal(F.opts(f), Store, hook)
     {:ok, _} = StreamWriter.push(writer, "f1", F.frame(0), 1000)
-    {:ok, durable} = StreamWriter.checkpoint(writer, "f1", 1000)
-    F.retire(writer)
-    assert {:ok, prefix} = F.recover(f, known_receipt: durable)
-    original = Elixir.File.read!(Path.join(f.dir, "stream.mejournal"))
-    new = Path.join(f.root, "successor")
-    assert {:ok, successor} = F.start(f, artifact_dir: new, fence: "f2", predecessor: prefix)
-    assert {:ok, r} = StreamWriter.receipt(successor, "f2", 1000)
-    assert r.durable_sample == durable.durable_sample and r.journal_generation == 1
-    assert r.fence == "f2" and r.journal_id != durable.journal_id
-    assert Elixir.File.read!(Path.join(f.dir, "stream.mejournal")) == original
-    assert {:ok, _} = StreamWriter.push(successor, "f2", F.frame(1), 1000)
-    assert {:ok, terminal} = StreamWriter.finish(successor, "f2", 5000)
-    assert terminal.receipt.durable_sample == 1920
-  end
-
-  test "small frame budget reserves a terminal and refuses N+1 without data loss", f do
-    {:ok, writer} = F.start(f, limits: %{frames: 2, checkpoint_ms: :manual})
-    for seq <- 0..1, do: assert({:ok, _} = StreamWriter.push(writer, "f1", F.frame(seq), 1000))
-
-    assert {:error, {:not_committed, {:capacity, :frame_limit}}} =
-             StreamWriter.push(writer, "f1", F.frame(2), 1000)
-
-    assert {:ok, terminal} = StreamWriter.finish(writer, "f1", 5000)
-    assert terminal.receipt.durable_sequence == 2
-  end
-
-  test "unanswered authorization cannot retire or later mutate a suspended writer", f do
-    {:ok, writer} = F.start(f)
-    :ok = :sys.suspend(writer)
-
-    assert {:error, {:not_committed, :writer_authorization_unavailable}} =
-             Task.async(fn -> StreamWriter.push(writer, "f1", F.frame(0), 30) end) |> Task.await()
-
-    assert {:error, {:not_committed, :writer_authorization_unavailable}} =
-             StreamWriter.checkpoint(writer, "stale", 30)
-
-    assert Process.alive?(writer)
-    :ok = :sys.resume(writer)
-
-    assert {:ok, %{accepted_sequence: 0, durable_sequence: 0}} =
-             StreamWriter.receipt(writer, "f1", 1000)
-
-    assert {:ok, _} = StreamWriter.push(writer, "f1", F.frame(0), 1000)
-    expired = System.monotonic_time(:millisecond) - 1
+    past = System.monotonic_time(:millisecond) - 1
 
     assert {:error, {:not_committed, :expired}} =
-             GenServer.call(writer, {"f1", :checkpoint, expired})
+             StreamWriter.checkpoint(writer, "f1", %{admit_by: past, wait_until: past})
 
-    assert {:ok, %{accepted_sequence: 1, durable_sequence: 0}} =
-             StreamWriter.receipt(writer, "f1", 1000)
+    assert Process.alive?(writer)
+    :atomics.put(barrier, 1, 1)
+    monitor = Process.monitor(writer)
 
-    F.retire(writer)
-    assert {:ok, %{receipt: %{durable_sequence: 0}}} = F.recover(f)
+    assert {:error, {:unknown, :writer_call_failed}} =
+             StreamWriter.checkpoint(writer, "f1", F.effect(20))
+
+    assert_receive {:admitted, ^writer}
+    assert Process.alive?(writer)
+    assert {:error, :writer_active} = F.recover(f)
+    send(writer, :release)
+    assert_receive {:DOWN, ^monitor, :process, ^writer, :normal}, 2000
+    assert {:ok, prefix} = F.recover(f)
+    assert prefix.receipt.durable_sequence == 1
   end
 
-  test "conflicting replay records a truthful failed terminal", f do
+  test "effect admitted before cutoff may succeed during the separate outcome wait", f do
+    counter = :atomics.new(1, [])
+
+    hook = fn stage ->
+      if stage == :before_journal_append and :atomics.get(counter, 1) == 1, do: Process.sleep(30)
+      :ok
+    end
+
+    {:ok, writer} = StreamWriter.start_link_internal(F.opts(f), Store, hook)
+    {:ok, _} = StreamWriter.push(writer, "f1", F.frame(0), 1000)
+    :atomics.put(counter, 1, 1)
+    now = System.monotonic_time(:millisecond)
+
+    assert {:ok, receipt} =
+             StreamWriter.checkpoint(writer, "f1", %{admit_by: now + 20, wait_until: now + 1000})
+
+    assert receipt.durable_sequence == 1
+    assert Process.alive?(writer)
+    F.retire(writer)
+  end
+
+  test "abnormal owner death cannot interrupt an admitted effect's resource lifetime", f do
+    test = self()
+    armed = :atomics.new(1, [])
+
+    hook = fn
+      :before_journal_append ->
+        if :atomics.get(armed, 1) == 1 do
+          send(test, {:admitted_owner_effect, self()})
+
+          receive do
+            :release -> :ok
+          end
+        else
+          :ok
+        end
+
+      _ ->
+        :ok
+    end
+
+    owner =
+      spawn(fn ->
+        {:ok, writer} = StreamWriter.start_link_internal(F.opts(f), Store, hook)
+        {:ok, _} = StreamWriter.push(writer, "f1", F.frame(0), 1000)
+        send(test, {:owned_writer, writer})
+        :atomics.put(armed, 1, 1)
+        StreamWriter.checkpoint(writer, "f1", F.effect(2000))
+      end)
+
+    assert_receive {:owned_writer, writer}
+    assert_receive {:admitted_owner_effect, ^writer}
+    monitor = Process.monitor(writer)
+    Process.exit(owner, :kill)
+    assert {:error, :writer_active} = F.recover(f)
+    assert Process.alive?(writer)
+    send(writer, :release)
+    assert_receive {:DOWN, ^monitor, :process, ^writer, _}, 2000
+    assert {:ok, prefix} = F.recover(f)
+    assert prefix.receipt.durable_sequence == 1
+  end
+
+  test "prepared successor binds immutable receipt, root incarnation and destination", f do
     {:ok, writer} = F.start(f)
     {:ok, _} = StreamWriter.push(writer, "f1", F.frame(0), 1000)
-    bad = %{F.frame(0) | payload: :binary.copy(<<1, 0>>, 960)}
-    assert {:error, :duplicate_conflict} = StreamWriter.push(writer, "f1", bad, 1000)
-    assert {:ok, prefix} = F.recover(f)
-    assert prefix.index.terminal == :failed
-    assert prefix.index.terminal_reason == "duplicate_conflict"
-    assert Serialization.digest(prefix.index) == prefix.index_digest
+    {:ok, durable} = StreamWriter.checkpoint(writer, "f1", F.effect())
+    F.retire(writer)
+    {:ok, prefix} = F.recover(f, known_receipt: durable)
+    next = %{f | dir: Path.join(f.root, "successor")}
+
+    {:ok, prepared} =
+      Store.prepare_successor(next.dir, F.opts(next, fence: "f2", predecessor: prefix))
+
+    refute File.exists?(Path.join(next.dir, "stream.mejournal"))
+    assert {:error, _} = F.start(next, fence: "wrong", predecessor: prepared)
+    assert {:ok, successor} = F.start(next, fence: "f2", predecessor: prepared)
+    assert {:ok, receipt} = StreamWriter.receipt(successor, "f2", 1000)
+    assert receipt.durable_sample == durable.durable_sample and receipt.journal_generation == 1
+    assert receipt.journal_id != durable.journal_id
+    assert {:ok, _} = StreamWriter.push(successor, "f2", F.frame(1), 1000)
+    terminal = F.finish_and_verify(successor, next, "f2")
+    assert terminal.receipt.durable_sample == 1920
+    assert {:ok, ^durable} = Receipt.parse(durable)
   end
+
+  test "prepared successor invalidates on destination replacement or root incarnation change",
+       f do
+    {:ok, writer} = F.start(f)
+    {:ok, _} = StreamWriter.push(writer, "f1", F.frame(0), 1000)
+    {:ok, durable} = StreamWriter.checkpoint(writer, "f1", F.effect())
+    F.retire(writer)
+    {:ok, prefix} = F.recover(f, known_receipt: durable)
+    changed = %{f | dir: Path.join(f.root, "changed-destination")}
+
+    {:ok, prepared} =
+      Store.prepare_successor(changed.dir, F.opts(changed, fence: "f2", predecessor: prefix))
+
+    moved = changed.dir <> "-original"
+    File.rename!(changed.dir, moved)
+    File.cp_r!(moved, changed.dir)
+    File.chmod!(changed.dir, 0o700)
+
+    assert {:error, {:not_committed, :stale_prepared_successor}} =
+             F.start(changed, fence: "f2", predecessor: prepared)
+
+    refute File.exists?(Path.join(changed.dir, "stream.mejournal"))
+
+    renewed = %{f | dir: Path.join(f.root, "new-incarnation")}
+
+    {:ok, prepared} =
+      Store.prepare_successor(renewed.dir, F.opts(renewed, fence: "f3", predecessor: prefix))
+
+    :sys.replace_state(f.root_owner, &%{&1 | token: make_ref()})
+
+    assert {:error, {:not_committed, :stale_prepared_successor}} =
+             F.start(renewed, fence: "f3", predecessor: prepared)
+
+    refute File.exists?(Path.join(renewed.dir, "stream.mejournal"))
+  end
+
+  test "lost admission after preparation publishes no identity and preserves unreachable files",
+       f do
+    {:ok, writer} = F.start(f)
+    {:ok, _} = StreamWriter.push(writer, "f1", F.frame(0), 1000)
+    {:ok, _} = StreamWriter.checkpoint(writer, "f1", F.effect())
+    F.retire(writer)
+    {:ok, prefix} = F.recover(f)
+    next = %{f | dir: Path.join(f.root, "unpublished")}
+
+    {:ok, prepared} =
+      Store.prepare_successor(next.dir, F.opts(next, fence: "f2", predecessor: prefix))
+
+    before = inventory(next.dir)
+    assert map_size(before) > 0
+    past = System.monotonic_time(:millisecond) - 1
+
+    assert {:error, {:not_committed, _}} =
+             F.start(next,
+               fence: "f2",
+               predecessor: prepared,
+               admit_by: past,
+               wait_until: past + 1000
+             )
+
+    assert inventory(next.dir) == before
+    refute File.exists?(Path.join(next.dir, "stream.mejournal"))
+  end
+
+  test "source admission reserves five generations and terminal-only consumes final two", f do
+    assert {:error, :insufficient_budget} =
+             StreamWriter.preflight(F.opts(f, limits: %{generations: 4}))
+
+    refute File.exists?(f.dir)
+    {:ok, writer} = F.start(f, limits: %{generations: 5})
+    {:ok, _} = StreamWriter.push(writer, "f1", F.frame(0), 1000)
+    {:ok, _} = StreamWriter.checkpoint(writer, "f1", F.effect())
+    F.retire(writer)
+    {:ok, prefix} = F.recover(f)
+    next = %{f | dir: Path.join(f.root, "terminal-only")}
+
+    assert {:error, :insufficient_budget} =
+             F.start(next, fence: "f2", predecessor: prefix, limits: %{generations: 5})
+
+    assert {:ok, successor} =
+             F.start(next,
+               fence: "f2",
+               predecessor: prefix,
+               terminal_only: true,
+               limits: %{generations: 5}
+             )
+
+    assert {:error, :terminal_only} = StreamWriter.push(successor, "f2", F.frame(1), 1000)
+    assert {:error, :terminal_only} = StreamWriter.finish(successor, "f2", F.effect())
+    assert {:ok, closed} = StreamWriter.interrupt(successor, "f2", "unknown_tail", F.effect())
+    assert closed.receipt.durable_sequence == 1
+    assert {:ok, ^closed} = StreamWriter.interrupt(successor, "f2", "unknown_tail", F.effect())
+
+    assert {:error, :terminal_conflict} =
+             StreamWriter.interrupt(successor, "f2", "different", F.effect())
+  end
+
+  defp inventory(dir),
+    do: Map.new(File.ls!(dir), fn name -> {name, File.read!(Path.join(dir, name))} end)
 end

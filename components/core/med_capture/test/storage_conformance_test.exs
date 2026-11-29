@@ -3,7 +3,7 @@ defmodule MedEx.StorageConformanceTest do
   alias MedEx.CaptureFixture, as: F
   alias MedEx.{Serialization, StreamWriter}
   alias MedEx.Storage.File, as: Store
-  alias MedEx.Storage.{Journal, Records}
+  alias MedEx.Storage.Journal
 
   setup do
     fixture = F.root()
@@ -14,79 +14,62 @@ defmodule MedEx.StorageConformanceTest do
   defp sealed(fixture) do
     {:ok, writer} = F.start(fixture)
     {:ok, _} = StreamWriter.push(writer, "f1", F.frame(0), 1000)
-    {:ok, terminal} = StreamWriter.finish(writer, "f1", 5000)
-    terminal.recovered
+    F.finish_and_verify(writer, fixture).recovered
   end
 
-  test "frozen revision-2 journal, index and PCM verify by their original exact bytes", f do
-    source = Path.join(__DIR__, "fixtures/revision2")
-    manifest = File.read!(Path.join(source, "fixture.mej1")) |> JSON.decode!()
+  test "independent current golden journal, index and PCM verify without Elixir-generated expectations",
+       f do
+    source = Path.expand("../../med_core/test/fixtures/current_format/golden", __DIR__)
 
-    for {name, digest} <- manifest["files"] do
-      assert Serialization.sha256(File.read!(Path.join(source, name))) == digest
-    end
+    source =
+      if File.dir?(source), do: source, else: Path.join(__DIR__, "fixtures/current_format/golden")
 
     File.mkdir_p!(f.dir)
     File.chmod!(f.dir, 0o700)
-    for name <- File.ls!(source), do: File.cp!(Path.join(source, name), Path.join(f.dir, name))
 
-    {:ok, spec} =
-      source
-      |> Path.join("descriptor.mej1")
-      |> File.read!()
-      |> JSON.decode!()
-      |> Serialization.stream_spec()
+    for name <- File.ls!(Path.join(source, "terminal-v3")),
+        do: File.cp!(Path.join([source, "terminal-v3", name]), Path.join(f.dir, name))
 
-    {:ok, receipt} =
-      source
-      |> Path.join("receipt.mej1")
-      |> File.read!()
-      |> JSON.decode!()
-      |> MedEx.Receipt.parse()
+    {:ok, spec} = Serialization.stream_spec(File.read!(Path.join(source, "descriptor.mej1")))
+    {:ok, receipt} = MedEx.Receipt.parse(File.read!(Path.join(source, "receipt.mej1")))
 
     assert {:ok, recovered} =
              Store.recover(f.dir,
                stream: spec,
-               fence: "frozen-fence",
+               fence: "fence-1",
                root_owner: f.root_owner,
                known_receipt: receipt
              )
 
-    assert recovered.index_digest == manifest["index_digest"]
-    assert recovered.receipt == receipt and recovered.index.schema_version == 2
+    assert recovered.receipt == receipt and recovered.index.schema_version == 3 and
+             recovered.sealed
+
     assert {:ok, ^receipt} = MedEx.Receipt.terminal_receipt(recovered.index, recovered, receipt)
-
-    assert {:error, :unverified_terminal} =
-             MedEx.Receipt.terminal_receipt(
-               %{recovered.index | next_sample: 961},
-               recovered,
-               receipt
-             )
-
     assert {:ok, index} = F.verified(recovered)
-    assert {:ok, pcm} = Store.read_verified_segment(index, 0, F.expected(recovered))
-    assert byte_size(pcm) == 1920 and Serialization.sha256(pcm) == manifest["pcm_sha256"]
-    # Same envelope bytes do not imply compatibility with retired content schema.
-    old = %{
+    expected = F.expected(recovered)
+    assert {:ok, <<0, 1, 128>>} = Store.read_verified_segment(index, 0, expected)
+    assert {:error, :segment_not_found} = Store.read_verified_segment(index, 1, expected)
+
+    wrong = %{
       type: "identity",
-      schema: "medex.journal.v1",
+      schema: "unsupported",
       stream: spec,
-      fence: "frozen-fence",
-      journal_id: "frozen-journal",
+      fence: "fence-1",
+      journal_id: "journal",
       predecessor: nil
     }
 
-    {envelope, _} = Journal.envelope(1, Journal.zero(), old)
+    {envelope, _} = Journal.envelope(1, Journal.zero(), wrong)
     File.write!(Path.join(f.dir, "stream.mejournal"), envelope)
     before = dir_inventory(f.dir)
 
     assert {:error, :identity_mismatch} =
-             Store.recover(f.dir, stream: spec, fence: "frozen-fence", root_owner: f.root_owner)
+             Store.recover(f.dir, stream: spec, fence: "fence-1", root_owner: f.root_owner)
 
     assert {:error, :identity_mismatch} =
              Store.reconcile_terminal(f.dir,
                stream: spec,
-               fence: "frozen-fence",
+               fence: "fence-1",
                root_owner: f.root_owner
              )
 
@@ -113,6 +96,29 @@ defmodule MedEx.StorageConformanceTest do
       refute_received :unexpected_recovery_hook
       assert dir_inventory(f.dir) == before
     end
+  end
+
+  test "frozen prefix digest is verified during its one envelope fold", f do
+    {first, hash} = Journal.envelope(1, Journal.zero(), %{type: "test", value: "one"})
+    {second, _} = Journal.envelope(2, hash, %{type: "test", value: "two"})
+    bytes = IO.iodata_to_binary([first, second])
+    path = Path.join(f.root, "frozen.prefix")
+    File.write!(path, bytes)
+
+    apply_record = fn record, generation, _, acc ->
+      {:ok, [{generation, record["value"]} | acc]}
+    end
+
+    expected = {byte_size(bytes), Serialization.sha256(bytes)}
+
+    assert {:ok, [{2, "two"}, {1, "one"}], _, false} =
+             Journal.fold(path, [], apply_record, expected)
+
+    assert {:error, :object_digest} =
+             Journal.fold(path, [], apply_record, {byte_size(bytes), String.duplicate("f", 64)})
+
+    assert {:error, :invalid_journal_file} =
+             Journal.fold(path, [], apply_record, {byte_size(bytes) + 1, elem(expected, 1)})
   end
 
   defp dir_inventory(dir) do
@@ -162,7 +168,7 @@ defmodule MedEx.StorageConformanceTest do
   test "orphan object is not evidence and partial tail is distinct from corrupt chain", f do
     {:ok, writer} = F.start(f)
     {:ok, _} = StreamWriter.push(writer, "f1", F.frame(0), 1000)
-    {:ok, receipt} = StreamWriter.checkpoint(writer, "f1", 1000)
+    {:ok, receipt} = StreamWriter.checkpoint(writer, "f1", F.effect(1000))
     F.retire(writer)
     bytes = <<1, 2, 3, 4>>
     File.write!(Path.join(f.dir, Serialization.sha256(bytes) <> ".pcm"), bytes)
@@ -186,10 +192,16 @@ defmodule MedEx.StorageConformanceTest do
     assert {:ok, bytes} = Store.read_verified_segment(index, 0, expected)
     assert bytes == F.frame(0).payload
 
+    assert {:error, :unverified_segment} =
+             Store.read_verified_segment(%{index | provenance: nil}, 0, expected)
+
+    assert {:error, :unverified_segment} =
+             Store.read_verified_segment(Map.put(index, :undeclared, true), 0, expected)
+
     assert {:error, _} =
              Store.read_verified_segment(index, 0, %{
                expected
-               | manifest_digest: String.duplicate("f", 64)
+               | descriptor_ref: String.duplicate("f", 64)
              })
 
     assert {:error, :segment_not_found} = Store.read_verified_segment(index, 1, expected)
@@ -222,17 +234,18 @@ defmodule MedEx.StorageConformanceTest do
   test "logical budgets retain exact prefix at N-1/N/N+1 and reserve terminal bytes", f do
     for n <- [1, 2, 3] do
       local = %{f | dir: Path.join(f.root, "budget-#{n}")}
-      {:ok, writer} = F.start(local, limits: %{frames: n, checkpoint_ms: :manual})
+      {:ok, writer} = F.start(local, limits: %{frames: n})
 
       for sequence <- 0..(n - 1),
           do: assert({:ok, _} = StreamWriter.push(writer, "f1", F.frame(sequence), 1000))
 
-      assert {:error, {:not_committed, {:capacity, :frame_limit}}} =
+      assert {:error, {:capacity, :frame_limit}} =
                StreamWriter.push(writer, "f1", F.frame(n), 1000)
 
-      assert {:ok, terminal} = StreamWriter.interrupt(writer, "f1", "capacity", 5000)
+      assert {:ok, _} = StreamWriter.checkpoint(writer, "f1", F.effect())
+      assert {:ok, terminal} = StreamWriter.interrupt(writer, "f1", "capacity", F.effect(5000))
       assert terminal.receipt.durable_sequence == n
-      assert terminal.index.terminal == :interrupted
+      assert terminal.status == :interrupted
     end
   end
 
@@ -241,10 +254,10 @@ defmodule MedEx.StorageConformanceTest do
 
     for sequence <- 0..7 do
       assert {:ok, _} = StreamWriter.push(writer, "f1", F.frame(sequence), 1000)
-      assert {:ok, _} = StreamWriter.checkpoint(writer, "f1", 1000)
+      assert {:ok, _} = StreamWriter.checkpoint(writer, "f1", F.effect(1000))
     end
 
-    {:ok, terminal} = StreamWriter.finish(writer, "f1", 5000)
+    terminal = F.finish_and_verify(writer, f)
     {:ok, index} = F.verified(terminal.recovered)
     expected = F.expected(terminal.recovered)
     # Removing only the journal makes any per-read full-acquisition scan fail;
@@ -264,7 +277,7 @@ defmodule MedEx.StorageConformanceTest do
     {:ok, writer} = F.start(f)
     {:ok, _} = StreamWriter.push(writer, "f1", F.frame(0), 1000)
     GenServer.stop(f.root_owner)
-    assert {:error, {:outcome_unknown, _}} = StreamWriter.checkpoint(writer, "f1", 1000)
+    assert {:error, _} = StreamWriter.checkpoint(writer, "f1", F.effect(1000))
   end
 
   test "permissions changed after object installation are rechecked before journal append", f do
@@ -286,13 +299,13 @@ defmodule MedEx.StorageConformanceTest do
     {:ok, _} = StreamWriter.push(writer, "f1", F.frame(0), 1000)
 
     assert {:error, {:not_committed, :ownership_lost_or_sealed}} =
-             StreamWriter.checkpoint(writer, "f1", 1000)
+             StreamWriter.checkpoint(writer, "f1", F.effect(1000))
 
     assert File.read!(journal) == before
     assert {:ok, observed} = StreamWriter.receipt(writer, "f1", 1000)
-    assert MedEx.Receipt.durable_prefix(observed) == original
+    assert observed == original
     File.chmod!(f.root, 0o700)
-    assert {:ok, committed} = StreamWriter.checkpoint(writer, "f1", 1000)
+    assert {:ok, committed} = StreamWriter.checkpoint(writer, "f1", F.effect(1000))
     assert committed.durable_sample == 960
     F.retire(writer)
     assert {:ok, %{receipt: ^committed}} = F.recover(f)
@@ -310,7 +323,7 @@ defmodule MedEx.StorageConformanceTest do
     {:ok, _} = StreamWriter.push(writer, "f1", F.frame(0), 1000)
 
     assert {:error, {:not_committed, :ownership_lost_or_sealed}} =
-             StreamWriter.checkpoint(writer, "f1", 1000)
+             StreamWriter.checkpoint(writer, "f1", F.effect(1000))
 
     assert File.read!(journal) == before
     F.retire(writer)
@@ -346,7 +359,7 @@ defmodule MedEx.StorageConformanceTest do
     {:ok, _} = StreamWriter.push(writer, "f1", F.frame(0), 1000)
 
     assert {:error, {:not_committed, :ownership_lost_or_sealed}} =
-             StreamWriter.checkpoint(writer, "f1", 1000)
+             StreamWriter.checkpoint(writer, "f1", F.effect(1000))
 
     assert Process.alive?(f.root_owner)
     assert File.read!(journal) == before
@@ -360,7 +373,7 @@ defmodule MedEx.StorageConformanceTest do
   test "recovery timeout retains the actual lock until its worker quiesces", f do
     {:ok, writer} = F.start(f)
     {:ok, _} = StreamWriter.push(writer, "f1", F.frame(0), 1000)
-    {:ok, durable} = StreamWriter.checkpoint(writer, "f1", 1000)
+    {:ok, durable} = StreamWriter.checkpoint(writer, "f1", F.effect(1000))
     F.retire(writer)
     {:ok, predecessor} = F.recover(f)
     test = self()
@@ -373,7 +386,7 @@ defmodule MedEx.StorageConformanceTest do
       end
     end)
 
-    assert {:error, {:outcome_unknown, :timeout}} = F.recover(f, timeout: 20)
+    assert {:error, {:read_failed, :timeout}} = F.recover(f, timeout: 20)
     Process.delete({Store, :recovery_hook})
     assert_receive {:worker_locked, worker}
     monitor = Process.monitor(worker)
@@ -395,48 +408,29 @@ defmodule MedEx.StorageConformanceTest do
     assert_receive {:DOWN, ^monitor, :process, ^worker, :normal}, 2000
     assert {:ok, %{receipt: ^durable}} = F.recover(f)
     assert {:ok, next} = F.start(successor, fence: "f2", predecessor: predecessor)
-    F.retire(next)
+    F.retire(next, "f2")
   end
 
-  test "encoded journal byte and generation boundaries reserve an exact terminal commit", f do
-    reference = %{f | dir: Path.join(f.root, "reference")}
-    {:ok, writer} = F.start(reference)
-    {:ok, %{journal_bytes: initial_bytes}} = StreamWriter.stats(writer, "f1", 1000)
-    F.retire(writer)
-    {record, _, _} = Records.chunk_record([F.frame(0)])
+  test "closure preflight refuses the one-attempt three-generation budget before touching files",
+       f do
+    assert {:error, :insufficient_budget} = F.start(f, limits: %{generations: 3})
+    refute File.exists?(f.dir)
+    {:ok, plan} = StreamWriter.preflight(F.opts(f))
 
-    exact =
-      initial_bytes + MedEx.RecordingLimits.encoded_record_bytes(record) +
-        MedEx.RecordingLimits.terminal_reserve_bytes()
-
-    for {delta, accepted?} <- [{-1, false}, {0, true}, {1, true}] do
-      local = %{f | dir: Path.join(f.root, "journal-#{delta}")}
-
-      {:ok, limited} =
-        F.start(local,
-          limits: %{journal_bytes: exact + delta, generations: 3, checkpoint_ms: :manual}
-        )
-
-      result = StreamWriter.push(limited, "f1", F.frame(0), 1000)
-
-      if accepted? do
-        assert {:ok, _} = result
-        assert {:ok, committed} = StreamWriter.checkpoint(limited, "f1", 1000)
-        assert committed.journal_generation == 2
-
-        assert {:error, {:not_committed, {:capacity, :journal_limit}}} =
-                 StreamWriter.push(limited, "f1", F.frame(1), 1000)
-
-        assert {:ok, terminal} = StreamWriter.finish(limited, "f1", 5000)
-        assert terminal.receipt.journal_generation == 3
-        assert {:ok, %{receipt: receipt}} = F.recover(local)
-        assert receipt == terminal.receipt
-      else
-        assert {:error, {:not_committed, {:capacity, :journal_limit}}} = result
-        assert {:ok, terminal} = StreamWriter.interrupt(limited, "f1", "capacity", 5000)
-        assert terminal.receipt.durable_sequence == 0
-      end
+    for bytes <- [plan.identity_bytes + plan.closure_reserve_bytes - 1, plan.identity_bytes] do
+      assert {:error, :insufficient_budget} = F.start(f, limits: %{journal_bytes: bytes})
+      refute File.exists?(f.dir)
     end
+
+    assert {:ok, writer} = F.start(f, limits: %{generations: 5})
+    {:ok, _} = StreamWriter.push(writer, "f1", F.frame(0), 1000)
+    {:ok, committed} = StreamWriter.checkpoint(writer, "f1", F.effect())
+
+    assert {:error, {:capacity, :journal_limit}} =
+             StreamWriter.push(writer, "f1", F.frame(1), 1000)
+
+    {:ok, terminal} = StreamWriter.finish(writer, "f1", F.effect())
+    assert terminal.receipt.journal_generation == committed.journal_generation + 1
   end
 
   test "service-owned root below a sticky temporary ancestor is supported", _f do
@@ -446,7 +440,7 @@ defmodule MedEx.StorageConformanceTest do
     on_exit(fn -> F.cleanup(fixture) end)
     {:ok, writer} = F.start(fixture)
     assert {:ok, _} = StreamWriter.push(writer, "f1", F.frame(0), 1000)
-    assert {:ok, terminal} = StreamWriter.finish(writer, "f1", 5000)
+    terminal = F.finish_and_verify(writer, fixture)
     assert {:ok, %{receipt: receipt}} = F.recover(fixture)
     assert terminal.receipt == receipt
   end

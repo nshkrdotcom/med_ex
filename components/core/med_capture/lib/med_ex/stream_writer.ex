@@ -1,578 +1,564 @@
 defmodule MedEx.StreamWriter do
   @moduledoc """
-  One owner and explicit fence per stream attempt. Every operation has one fenced
-  signature and an explicit positive timeout. Accepted receipts are volatile;
-  only a fully durable receipt authorizes a host to persist a durable observation.
-  The default limits use a 250 ms checkpoint; protected hosts select `:manual`.
-  Owner loss never flushes source bytes. Timeout/unknown retires the writer and
-  requires quiescent File recovery before a new attempt. Terminal results retain
-  the installed index and verified receipt; sealed operations cannot mutate.
+  One temporary process, owner, immutable descriptor and volatile staging group.
+  Staging never performs storage effects. Owners explicitly checkpoint, discard,
+  close and verify. Effect admission and outcome waiting have separate absolute
+  monotonic deadlines. A submitted timeout permanently retires this PID; only
+  retirement/monitoring and quiescent recovery may follow it.
   """
   use GenServer, restart: :temporary
 
   alias MedEx.{
+    Closed,
     ContractRules,
-    FrameFingerprint,
     Receipt,
     RecordingLimits,
     Serialization,
+    Staged,
     StreamCursor
   }
 
-  alias MedEx.Storage.{File, Records, RecoveredPrefix, Terminal, Transfer, Usage}
-  @options [:owner, :fence, :stream, :artifact_dir, :limits, :predecessor, :root_owner]
-  @open_timeout 30_000
+  alias MedEx.Storage.{File, Preflight, Records, RecoveredPrefix, Transfer, Usage}
 
-  def start_link(opts) when is_list(opts) do
-    if Keyword.keyword?(opts) and Enum.all?(Keyword.keys(opts), &(&1 in @options)) and
-         length(Keyword.keys(opts)) == length(Enum.uniq(Keyword.keys(opts))) do
-      # Private conformance seam; no production backend option or global selection.
-      storage =
-        if Code.ensure_loaded?(ExUnit),
-          do: Process.get({__MODULE__, :test_storage}, File),
-          else: File
+  @options [
+    :owner,
+    :fence,
+    :stream,
+    :artifact_dir,
+    :limits,
+    :predecessor,
+    :root_owner,
+    :terminal_only,
+    :admit_by,
+    :wait_until
+  ]
 
-      hook = if Code.ensure_loaded?(ExUnit), do: Process.get({__MODULE__, :fault_hook}), else: nil
+  @doc "Pure composition validation; no process, ownership query or filesystem allocation."
+  def preflight(opts) when is_list(opts) do
+    if Keyword.keyword?(opts) and length(opts) == length(Enum.uniq_by(opts, &elem(&1, 0))) and
+         Enum.all?(Keyword.keys(opts), &(&1 in @options)),
+       do: Preflight.run(opts),
+       else: {:error, :invalid_options}
+  end
 
-      case GenServer.start_link(__MODULE__, {opts, storage, hook, self()}, timeout: @open_timeout) do
-        {:error, {:shutdown, reason}} -> {:error, reason}
-        result -> result
+  def preflight(_), do: {:error, :invalid_options}
+  def start_link(opts), do: start_link_internal(opts, File, nil)
+
+  @doc false
+  def start_link_internal(opts, storage, hook) when is_list(opts) do
+    with true <-
+           Keyword.keyword?(opts) and length(opts) == length(Enum.uniq_by(opts, &elem(&1, 0))) and
+             Enum.all?(Keyword.keys(opts), &(&1 in @options)),
+         {:ok, deadline} <- effect_options(Keyword.take(opts, [:admit_by, :wait_until])),
+         true <- now() < deadline.admit_by,
+         true <-
+           local_owner?(opts[:owner]) and local_owner?(opts[:root_owner]) and
+             is_binary(opts[:artifact_dir]),
+         {:ok, plan} <- preflight(opts),
+         {:ok, pid} <- GenServer.start_link(__MODULE__, {opts, storage, hook, plan, self()}) do
+      case submitted(pid, opts[:fence], :open, Map.put(deadline, :kind, :effect)) do
+        {:ok, _receipt} -> {:ok, pid}
+        {:error, {:unknown, reason}} -> {:error, {:unknown, {:open, pid, reason}}}
+        error -> error
       end
     else
-      {:error, :invalid_options}
+      false -> {:error, {:not_committed, :invalid_or_expired_writer_options}}
+      {:error, _} = error -> error
     end
   end
 
-  def start_link(_), do: {:error, :invalid_options}
+  def start_link_internal(_, _, _), do: {:error, :invalid_options}
 
-  def push(pid, fence, frame, timeout), do: call(pid, fence, {:push, frame}, timeout)
-  def record_gap(pid, fence, gap, timeout), do: call(pid, fence, {:gap, gap}, timeout)
-  def checkpoint(pid, fence, timeout), do: call(pid, fence, :checkpoint, timeout)
-  def finish(pid, fence, timeout), do: call(pid, fence, :finish, timeout)
-  def interrupt(pid, fence, reason, timeout), do: call(pid, fence, {:interrupt, reason}, timeout)
-  def receipt(pid, fence, timeout), do: call(pid, fence, :receipt, timeout)
-  def stats(pid, fence, timeout), do: call(pid, fence, :stats, timeout)
+  def push(pid, fence, frame, timeout),
+    do: local_call(pid, fence, {:push, frame}, timeout, :stage)
 
-  defp call(pid, fence, request, timeout)
+  def record_gap(pid, fence, gap, timeout),
+    do: local_call(pid, fence, {:gap, gap}, timeout, :stage)
+
+  def discard(pid, fence, timeout), do: local_call(pid, fence, :discard, timeout, :stage)
+  def receipt(pid, fence, timeout), do: local_call(pid, fence, :receipt, timeout, :read)
+  def stats(pid, fence, timeout), do: local_call(pid, fence, :stats, timeout, :read)
+  def checkpoint(pid, fence, opts), do: effect_call(pid, fence, :checkpoint, opts)
+  def finish(pid, fence, opts), do: effect_call(pid, fence, :finish, opts)
+  def interrupt(pid, fence, reason, opts), do: effect_call(pid, fence, {:interrupt, reason}, opts)
+  def fail_conflict(pid, fence, opts), do: effect_call(pid, fence, :fail_conflict, opts)
+
+  def retire(pid, fence, timeout) when is_pid(pid) and is_integer(timeout) and timeout > 0 do
+    GenServer.call(pid, {fence, :retire}, timeout)
+  catch
+    :exit, _ -> {:error, {:unknown, :retirement_unavailable}}
+  end
+
+  def retire(_, _, _), do: {:error, :invalid_call}
+
+  defp local_call(pid, fence, request, timeout, kind)
        when is_pid(pid) and is_integer(timeout) and timeout > 0 do
-    deadline = System.monotonic_time(:millisecond) + timeout
+    cutoff = now() + timeout
+    authorize_and_submit(pid, fence, request, %{admit_by: cutoff, wait_until: cutoff, kind: kind})
+  end
 
-    case authorize(pid, fence, timeout) do
-      :ok ->
-        remaining = deadline - System.monotonic_time(:millisecond)
+  defp local_call(_, _, _, _, _), do: {:error, :invalid_call}
 
-        if remaining > 0,
-          do: submitted_call(pid, fence, request, deadline, remaining),
-          else: {:error, {:not_committed, :expired}}
+  defp effect_call(pid, fence, request, opts) when is_pid(pid) do
+    with {:ok, deadlines} <- effect_options(opts),
+         do: authorize_and_submit(pid, fence, request, Map.put(deadlines, :kind, :effect))
+  end
 
-      {:error, _} = error ->
-        error
+  defp effect_call(_, _, _, _), do: {:error, :invalid_call}
 
-      _ ->
-        {:error, {:not_committed, :invalid_writer_authorization}}
+  defp effect_options(opts) when is_list(opts) do
+    if Keyword.keyword?(opts) and length(opts) == 2,
+      do: effect_options(Map.new(opts)),
+      else: {:error, :invalid_effect_options}
+  end
+
+  defp effect_options(%{admit_by: admission, wait_until: outcome} = opts)
+       when map_size(opts) == 2 and is_integer(admission) and is_integer(outcome) and
+              outcome >= admission,
+       do: {:ok, opts}
+
+  defp effect_options(_), do: {:error, :invalid_effect_options}
+
+  defp authorize_and_submit(pid, fence, request, deadlines) do
+    remaining = deadlines.admit_by - now()
+
+    if remaining > 0 do
+      case authorize(pid, fence, deadlines.admit_by, remaining) do
+        :ok -> submitted(pid, fence, request, deadlines)
+        error -> error
+      end
+    else
+      {:error, {:not_committed, :expired}}
     end
   end
 
-  defp call(_, _, _, _), do: {:error, :invalid_call}
-
-  defp authorize(pid, fence, timeout) do
-    GenServer.call(pid, {fence, :authorize}, timeout)
+  defp authorize(pid, fence, cutoff, timeout) do
+    GenServer.call(pid, {fence, :authorize, cutoff}, timeout)
   catch
     :exit, _ -> {:error, {:not_committed, :writer_authorization_unavailable}}
   end
 
-  defp submitted_call(pid, fence, request, deadline, timeout) do
-    GenServer.call(pid, {fence, request, deadline}, timeout)
+  defp submitted(pid, fence, request, deadlines) do
+    remaining = deadlines.wait_until - now()
+
+    if remaining > 0 do
+      GenServer.call(pid, {fence, request, deadlines}, remaining)
+    else
+      {:error, {:not_committed, :expired}}
+    end
   catch
     :exit, _ ->
-      Process.unlink(pid)
-      Process.exit(pid, :kill)
-      {:error, {:outcome_unknown, :writer_call_failed}}
+      # This message queues behind any admitted physical effect. No caller kills
+      # the writer or assumes that an OS operation was cancelled by its timeout.
+      GenServer.cast(pid, {:invalidate, self(), fence})
+      unknown(deadlines.kind, :writer_call_failed)
+  end
+
+  defp unknown(:stage, reason), do: {:error, {:staging_unknown, reason}}
+  defp unknown(:read, reason), do: {:error, {:read_failed, reason}}
+  defp unknown(_, reason), do: {:error, {:unknown, reason}}
+  defp now, do: System.monotonic_time(:millisecond)
+  defp local_owner?(pid), do: is_pid(pid) and node(pid) == node() and Process.alive?(pid)
+
+  @impl true
+  def init({opts, storage, hook, plan, starter}) do
+    # Linked owner/supervisor exits must queue behind an admitted effect, then
+    # run terminate/2. A link signal is never cancellation of an OS operation.
+    Process.flag(:trap_exit, true)
+    {:ok, cursor} = StreamCursor.new(opts[:stream])
+
+    {:ok,
+     %{
+       owner: opts[:owner],
+       starter: starter,
+       monitor: Process.monitor(opts[:owner]),
+       root_owner: opts[:root_owner],
+       root_monitor: Process.monitor(opts[:root_owner]),
+       fence: opts[:fence],
+       opts: opts,
+       hook: hook,
+       storage: storage,
+       adapter: nil,
+       durable: nil,
+       cursor: cursor,
+       limits: plan.limits,
+       reserve: plan.reserve,
+       terminal_only: plan.terminal_only,
+       group: Records.empty_group(),
+       oldest: nil,
+       conflict: nil,
+       closed: nil,
+       lifecycle: :opening,
+       peak_count: 0,
+       peak_bytes: 0,
+       usage: nil
+     }}
   end
 
   @impl true
-  def init({opts, storage, hook, caller}) do
-    case initialize(opts, storage, hook) do
-      {:stop, reason} ->
-        Process.unlink(caller)
-        {:stop, {:shutdown, reason}}
-
-      success ->
-        success
-    end
-  end
-
-  defp initialize(opts, storage, hook) do
-    owner = opts[:owner]
-    stream = opts[:stream]
-    fence = opts[:fence]
-
-    with true <- local_owner?(owner),
-         true <- ContractRules.id?(fence) and is_binary(opts[:artifact_dir]),
-         {:ok, limits} <- RecordingLimits.new(opts[:limits] || %{}),
-         {:ok, cursor} <- StreamCursor.new(stream),
-         true <- stream.descriptor_ref == Serialization.descriptor_ref(stream),
-         true <- predecessor?(opts[:predecessor]) do
-      monitor = Process.monitor(owner)
-      storage_opts = opts |> Keyword.put(:limits, limits)
-
-      storage_opts =
-        if is_function(hook, 1),
-          do: Keyword.put(storage_opts, :_fault_hook, hook),
-          else: storage_opts
-
-      open_result = safely(fn -> storage.open(storage_opts) end)
-      initialize_open(open_result, storage, opts, cursor, monitor, limits)
+  def handle_call(
+        {fence, :open, deadlines},
+        {starter, _},
+        %{starter: starter, fence: fence, lifecycle: :opening} = s
+      ) do
+    if now() < deadlines.admit_by and local_owner?(s.owner) and local_owner?(s.root_owner) do
+      opts = Keyword.put(s.opts, :limits, s.limits)
+      opts = if is_function(s.hook, 1), do: Keyword.put(opts, :_fault_hook, s.hook), else: opts
+      result = safely(fn -> s.storage.open(opts) end)
+      answer = adopt_open(s, result)
+      complete(answer, deadlines)
     else
-      {:error, reason} -> {:stop, reason}
-      false -> {:stop, :invalid_writer_options}
+      {:stop, :normal, {:error, {:not_committed, :expired}}, s}
     end
   end
 
-  defp local_owner?(owner), do: is_pid(owner) and node(owner) == node() and Process.alive?(owner)
-  defp predecessor?(prefix), do: is_nil(prefix) or is_struct(prefix, RecoveredPrefix)
-
-  defp initialize_open(
-         %Transfer{handle: handle, result: {:ok, raw}},
-         storage,
-         opts,
-         cursor,
-         monitor,
-         limits
-       ) do
-    owner = opts[:owner]
-    stream = opts[:stream]
-    fence = opts[:fence]
-
-    with {:ok, r} <- Receipt.parse(raw),
-         :ok <-
-           Receipt.validate_identity(r, %{
-             stream_id: stream.stream_id,
-             source_epoch: stream.source_epoch,
-             descriptor_ref: stream.descriptor_ref,
-             fence: fence
-           }),
-         true <- Receipt.durable?(r),
-         :ok <- initial_prefix(r, opts[:predecessor]),
-         true <- Process.alive?(owner) do
-      {:ok,
-       %{
-         owner: owner,
-         monitor: monitor,
-         fence: fence,
-         cursor: %{
-           cursor
-           | next_sequence: r.durable_sequence,
-             next_sample: r.durable_sample
-         },
-         limits: limits,
-         storage: storage,
-         adapter: handle,
-         durable: r,
-         pending: [],
-         bytes: 0,
-         count: 0,
-         peak_count: 0,
-         peak_bytes: 0,
-         timer: nil,
-         terminal: nil
-       }}
-    else
-      _ ->
-        safely(fn -> storage.close(handle) end)
-        {:stop, :invalid_storage_open}
-    end
-  end
-
-  defp initialize_open(%Transfer{handle: handle}, storage, _, _, _, _) do
-    safely(fn -> storage.close(handle) end)
-    {:stop, :invalid_storage_open}
-  end
-
-  defp initialize_open({:error, reason}, _, _, _, _, _), do: {:stop, reason}
-
-  defp initialize_open(_, _, _, _, _, _), do: {:stop, {:outcome_unknown, :invalid_storage_open}}
-
-  defp initial_prefix(r, nil) do
-    if r.journal_generation == 1 and r.durable_sequence == 0 and r.durable_sample == 0,
-      do: :ok,
-      else: {:error, :invalid_initial_receipt}
-  end
-
-  defp initial_prefix(r, %RecoveredPrefix{} = prefix) do
-    Receipt.handoff(prefix.receipt, r, %{
-      previous: prefix.receipt,
-      successor: r,
-      authority: :verified_storage,
-      authenticated: true,
-      quiescent: true,
-      imported: prefix
-    })
-  end
-
-  @impl true
   def handle_call(_, {caller, _}, s) when caller != s.owner, do: {:reply, {:error, :not_owner}, s}
 
   def handle_call({fence, _, _}, _, s) when fence != s.fence,
     do: {:reply, {:error, :stale_fence}, s}
 
-  def handle_call({fence, request, deadline}, from, s) do
-    if is_integer(deadline) and System.monotonic_time(:millisecond) < deadline,
-      do: handle_call({fence, request}, from, s),
-      else: {:reply, {:error, {:not_committed, :expired}}, s}
-  end
-
   def handle_call({fence, _}, _, s) when fence != s.fence, do: {:reply, {:error, :stale_fence}, s}
-  def handle_call({_, :authorize}, _, s), do: {:reply, :ok, s}
-  def handle_call({_, :receipt}, _, s), do: reply_receipt(s)
 
-  def handle_call({_, :finish}, _, %{terminal: %Terminal{} = terminal} = s),
-    do: {:reply, {:ok, terminal}, s}
-
-  def handle_call({_, {:interrupt, _}}, _, %{terminal: %Terminal{}} = s),
-    do: {:reply, {:error, :sealed}, s}
-
-  def handle_call({_, operation}, _, %{terminal: %Terminal{}} = s) when operation != :stats,
-    do: {:reply, {:error, :sealed}, s}
-
-  def handle_call({_, :stats}, _, s) do
-    case usage(s) do
-      {:ok, usage} ->
-        {:reply,
-         {:ok,
-          Map.merge(Map.from_struct(usage), %{
-            pending_frames: s.count,
-            pending_bytes: s.bytes,
-            peak_pending_frames: s.peak_count,
-            peak_pending_bytes: s.peak_bytes,
-            limits: s.limits
-          })}, s}
-
-      {:error, reason} ->
-        {:stop, :normal, {:error, reason}, s}
+  def handle_call({_, :retire}, _, s) do
+    case close_adapter(s) do
+      {:ok, next} -> {:stop, :normal, :ok, next}
+      {:error, next} -> {:stop, :normal, {:error, {:unknown, :close_failed}}, next}
     end
   end
 
-  def handle_call({_, :checkpoint}, _, s), do: answer_flush(flush(s))
+  def handle_call({_, :authorize, cutoff}, _, s) when is_integer(cutoff) do
+    result =
+      cond do
+        now() >= cutoff -> {:error, {:not_committed, :expired}}
+        s.lifecycle not in [:live, :closed] -> {:error, :retired}
+        not local_owner?(s.root_owner) -> {:error, :ownership_lost}
+        true -> :ok
+      end
 
-  def handle_call({_, {:push, frame}}, _, s) do
-    case StreamCursor.plan(s.cursor, {:frame, frame}) do
-      {:ok, cursor, _} -> accept_frame(s, frame, cursor)
-      {:reconcile, old} -> reconcile_frame(s, old)
+    {:reply, result, s}
+  end
+
+  def handle_call(
+        {_, request, %{admit_by: admission, wait_until: wait, kind: _} = deadlines},
+        _,
+        s
+      )
+      when is_integer(admission) and is_integer(wait) and wait >= admission do
+    cond do
+      s.lifecycle not in [:live, :closed] ->
+        {:reply, {:error, :retired}, s}
+
+      now() >= admission ->
+        {:reply, {:error, {:not_committed, :expired}}, s}
+
+      not local_owner?(s.owner) or not local_owner?(s.root_owner) ->
+        {:stop, :normal, {:error, :ownership_lost}, s}
+
+      true ->
+        complete(dispatch(request, Map.put(s, :effect_admit_by, admission)), deadlines)
+    end
+  end
+
+  def handle_call(_, _, s), do: {:reply, {:error, :invalid_operation}, s}
+
+  defp adopt_open(s, %Transfer{handle: handle, result: result}) do
+    adopted = %{s | adapter: handle}
+
+    with {:ok, raw} <- result,
+         {:ok, receipt} <- Receipt.parse(raw),
+         :ok <-
+           Receipt.validate_identity(receipt, %{
+             stream_id: s.cursor.stream.stream_id,
+             source_epoch: s.cursor.stream.source_epoch,
+             descriptor_ref: s.cursor.stream.descriptor_ref,
+             fence: s.fence
+           }),
+         :ok <- initial_prefix(receipt, s.opts[:predecessor]),
+         %Usage{} = usage <- safely(fn -> s.storage.usage(handle) end) do
+      next = %{
+        adopted
+        | durable: receipt,
+          lifecycle: :live,
+          usage: usage,
+          cursor: %{
+            s.cursor
+            | next_sequence: receipt.durable_sequence,
+              next_sample: receipt.durable_sample
+          }
+      }
+
+      {:reply, {:ok, receipt}, next}
+    else
+      _ -> {:stop, :normal, {:error, {:unknown, :invalid_storage_open}}, adopted}
+    end
+  end
+
+  defp adopt_open(s, {:error, reason}), do: {:stop, :normal, {:error, reason}, s}
+  defp adopt_open(s, _), do: {:stop, :normal, {:error, {:unknown, :invalid_storage_open}}, s}
+
+  defp initial_prefix(%{journal_generation: 1, durable_sequence: 0, durable_sample: 0}, nil),
+    do: :ok
+
+  defp initial_prefix(receipt, %RecoveredPrefix{} = prefix),
+    do:
+      Receipt.handoff(prefix.receipt, receipt, %{
+        previous: prefix.receipt,
+        successor: receipt,
+        authority: :verified_storage,
+        authenticated: true,
+        quiescent: true,
+        imported: prefix
+      })
+
+  defp initial_prefix(_, _), do: {:error, :invalid_initial_receipt}
+
+  defp complete({:reply, result, s}, deadlines) do
+    if now() >= deadlines.wait_until,
+      do: {:stop, :normal, unknown(deadlines.kind, :outcome_deadline), s},
+      else: {:reply, result, s}
+  end
+
+  defp complete({:stop, _, _, _} = result, _), do: result
+
+  defp dispatch(:receipt, s), do: {:reply, {:ok, s.durable}, s}
+
+  defp dispatch(:stats, s) do
+    stage = staged(s, :fresh)
+
+    snapshot =
+      Map.merge(Map.from_struct(s.usage), Map.from_struct(stage))
+      |> Map.merge(%{
+        pending_frames: if(s.group.kind == :frames, do: s.group.count, else: 0),
+        oldest_pending_age_ms: if(is_nil(s.oldest), do: nil, else: max(0, now() - s.oldest)),
+        peak_pending_frames: s.peak_count,
+        peak_pending_bytes: s.peak_bytes,
+        limits: s.limits,
+        lifecycle: s.lifecycle,
+        conflict?: not is_nil(s.conflict)
+      })
+
+    {:reply, {:ok, snapshot}, s}
+  end
+
+  defp dispatch(:finish, %{closed: %Closed{status: :finished} = closed} = s),
+    do: {:reply, {:ok, closed}, s}
+
+  defp dispatch(
+         {:interrupt, reason},
+         %{closed: %Closed{status: :interrupted, reason: reason} = closed} = s
+       ),
+       do: {:reply, {:ok, closed}, s}
+
+  defp dispatch(:fail_conflict, %{closed: %Closed{status: :failed} = closed} = s),
+    do: {:reply, {:ok, closed}, s}
+
+  defp dispatch(request, %{lifecycle: :closed} = s) when request in [:finish, :fail_conflict],
+    do: {:reply, {:error, :terminal_conflict}, s}
+
+  defp dispatch({:interrupt, _}, %{lifecycle: :closed} = s),
+    do: {:reply, {:error, :terminal_conflict}, s}
+
+  defp dispatch(_, %{lifecycle: :closed} = s), do: {:reply, {:error, :closed}, s}
+  defp dispatch(:discard, s), do: {:reply, {:ok, s.durable}, reset_stage(s)}
+  defp dispatch(:fail_conflict, %{conflict: nil} = s), do: {:reply, {:error, :no_conflict}, s}
+
+  defp dispatch(:fail_conflict, s) do
+    reason =
+      if s.conflict.durable,
+        do: %{conflict: Map.drop(s.conflict, [:durable])},
+        else: "volatile_duplicate_conflict"
+
+    seal(reset_stage(s), :failed, reason)
+  end
+
+  defp dispatch(_, %{conflict: conflict} = s) when not is_nil(conflict),
+    do: {:reply, {:error, :duplicate_conflict}, s}
+
+  defp dispatch({:push, _}, %{terminal_only: true} = s), do: {:reply, {:error, :terminal_only}, s}
+  defp dispatch({:gap, _}, %{terminal_only: true} = s), do: {:reply, {:error, :terminal_only}, s}
+  defp dispatch(:finish, %{terminal_only: true} = s), do: {:reply, {:error, :terminal_only}, s}
+  defp dispatch(:checkpoint, %{group: %{kind: nil}} = s), do: {:reply, {:ok, s.durable}, s}
+  defp dispatch(:checkpoint, s), do: checkpoint_group(s)
+
+  defp dispatch({:push, frame}, s) do
+    case StreamCursor.plan_bound(s.cursor, {:frame, frame}) do
+      {:ok, cursor, _} -> stage_frame(s, frame, cursor)
+      {:reconcile, frame} -> replay_frame(s, frame)
       {:replay, {sequence, sample}} -> {:reply, {:error, {:replay, sequence, sample}}, s}
       {:error, reason} -> {:reply, {:error, reason}, s}
     end
   end
 
-  def handle_call({_, {:gap, %{id: id} = gap}}, _, s) do
-    case lookup(s, :gap, id) do
-      {:ok, fingerprint} ->
-        case StreamCursor.plan(s.cursor, {:gap_replay, gap, fingerprint}) do
-          :duplicate ->
-            reply_receipt(s)
-
-          {:error, :duplicate_conflict} ->
-            quarantine(s, "gap", id, Serialization.digest(gap), fingerprint)
-
-          {:error, reason} ->
-            {:reply, {:error, reason}, s}
-        end
-
-      :missing ->
-        case StreamCursor.plan(s.cursor, {:gap, gap}) do
-          {:ok, cursor, _} -> accept_gap(s, gap, cursor)
-          {:error, reason} -> {:reply, {:error, reason}, s}
-        end
-
-      {:error, reason} ->
-        {:stop, :normal, {:error, reason}, s}
+  defp dispatch({:gap, gap}, s) do
+    if ContractRules.gap?(gap) do
+      replay_gap_or_stage(s, gap)
+    else
+      {:reply, {:error, :invalid_gap}, s}
     end
   end
 
-  def handle_call({_, {:gap, _}}, _, s), do: {:reply, {:error, :invalid_gap}, s}
-  def handle_call({_, :finish}, _, s), do: end_recording(s, :finished, "source_finished")
-  def handle_call({_, {:interrupt, reason}}, _, s), do: end_recording(s, :interrupted, reason)
-  def handle_call(_, _, s), do: {:reply, {:error, :invalid_operation}, s}
+  defp dispatch(:finish, s), do: end_recording(s, :finished, "source_finished")
+  defp dispatch({:interrupt, reason}, s), do: end_recording(s, :interrupted, reason)
+  defp dispatch(_, s), do: {:reply, {:error, :invalid_operation}, s}
 
-  defp reconcile_frame(s, frame) do
-    found =
-      case Enum.find(s.pending, &(&1.sequence == frame.sequence)) do
-        nil -> lookup(s, :frame, frame.sequence)
-        pending -> {:ok, FrameFingerprint.of(pending)}
-      end
-
-    reconcile_found(s, frame, found)
-  end
-
-  defp reconcile_found(s, _, {:error, reason}), do: {:stop, :normal, {:error, reason}, s}
-
-  defp reconcile_found(s, frame, found) do
-    case StreamCursor.plan(s.cursor, {:frame_replay, frame, found}) do
-      :duplicate ->
-        reply_receipt(s)
-
-      {:error, :duplicate_conflict} ->
-        previous =
-          case found do
-            {:ok, fp} -> fp
-            :missing -> nil
-          end
-
-        quarantine(
-          s,
-          "frame",
-          Integer.to_string(frame.sequence),
-          FrameFingerprint.of(frame),
-          previous
-        )
-
-      {:error, reason} ->
-        {:reply, {:error, reason}, s}
-    end
-  end
-
-  defp accept_frame(s, frame, cursor) do
+  defp stage_frame(s, frame, cursor) do
     size = byte_size(frame.payload)
 
     cond do
-      size > s.limits.pending_bytes ->
-        {:reply, {:error, {:not_committed, :credit_limit}}, s}
+      size > s.limits.max_frame_payload_bytes ->
+        {:reply, {:error, :profile_message_limit}, s}
 
-      flush_before_frame?(s, frame, size) ->
-        case flush(s) do
-          {:ok, ready} -> accept_frame(ready, frame, cursor)
-          failure -> answer_flush(failure)
-        end
+      s.group.kind == :gap ->
+        {:reply, {:error, :checkpoint_required}, s}
+
+      group_full?(s, frame, size) ->
+        {:reply, {:error, :checkpoint_required}, s}
 
       true ->
-        admit_frame(s, frame, cursor, size)
+        candidate = Records.stage_frame(s.group, frame, Records.frame_metadata(frame))
+        stage_frame_candidate(s, candidate, cursor)
     end
   end
 
-  defp flush_before_frame?(s, frame, size) do
-    s.count > 0 and
-      (s.bytes + size > s.limits.pending_bytes or s.count >= s.limits.pending_frames or
-         hd(s.pending).config_epoch != frame.config_epoch)
+  defp group_full?(s, frame, size) do
+    s.group.count > 0 and
+      (s.group.first.config_epoch != frame.config_epoch or
+         s.group.count >= s.limits.pending_frames or
+         s.group.bytes + size > s.limits.pending_bytes)
   end
 
-  defp admit_frame(s, frame, cursor, size) do
-    {record, _, _} = Records.chunk_record(Enum.reverse([frame | s.pending]))
+  defp stage_frame_candidate(s, candidate, cursor) do
+    if candidate.encoded_bytes > RecordingLimits.max_record_bytes() do
+      reason = if s.group.count > 0, do: :checkpoint_required, else: :profile_message_limit
+      {:reply, {:error, reason}, s}
+    else
+      admit_stage(s, candidate, cursor)
+    end
+  end
 
-    extra = %{
-      bytes: size,
-      frames: 1,
-      spans: if(frame.config_epoch == :unknown, do: 1, else: 0),
-      commits: 1,
-      encoded_bytes: RecordingLimits.encoded_record_bytes(record)
-    }
+  defp admit_stage(s, %{encoded_bytes: bytes}, _) when bytes > 65_424,
+    do: {:reply, {:error, :profile_message_limit}, s}
 
-    case capacity(s, cursor, extra, false) do
+  defp admit_stage(s, group, cursor) do
+    case RecordingLimits.admit(s.limits, s.usage, Records.pending_usage(group), cursor, s.reserve) do
       :ok ->
-        stage_frame(s, frame, cursor, size)
+        next = %{
+          s
+          | group: group,
+            cursor: cursor,
+            oldest: s.oldest || now(),
+            peak_count: max(s.peak_count, group.count),
+            peak_bytes: max(s.peak_bytes, group.bytes)
+        }
 
-      {:error, {:outcome_unknown, _} = reason} ->
-        {:stop, :normal, {:error, reason}, s}
+        {:reply, {:ok, staged(next, :fresh)}, next}
 
       {:error, reason} ->
-        {:reply, {:error, {:not_committed, {:capacity, reason}}}, s}
+        {:reply, {:error, {:capacity, reason}}, s}
     end
   end
 
-  defp stage_frame(s, frame, cursor, size) do
-    next = %{
-      s
-      | cursor: cursor,
-        pending: [frame | s.pending],
-        count: s.count + 1,
-        bytes: s.bytes + size,
-        peak_count: max(s.peak_count, s.count + 1),
-        peak_bytes: max(s.peak_bytes, s.bytes + size)
-    }
+  defp replay_frame(s, frame) do
+    metadata = Records.frame_metadata(frame)
 
-    if next.count == s.limits.pending_frames or next.bytes == s.limits.pending_bytes,
-      do: answer_flush(flush(next)),
-      else: reply_receipt(arm_timer(next))
-  end
+    case Enum.find(s.group.metadata, &(&1.sequence == frame.sequence)) do
+      nil ->
+        compare(
+          s,
+          "frame",
+          Integer.to_string(frame.sequence),
+          metadata.fingerprint,
+          safely(fn -> s.storage.lookup(s.adapter, :frame, frame.sequence) end),
+          true
+        )
 
-  defp accept_gap(s, gap, cursor) do
-    extra = %{
-      bytes: 0,
-      frames: 0,
-      spans: 1,
-      commits: 1,
-      encoded_bytes: RecordingLimits.encoded_record_bytes(%{type: "gap", gap: gap})
-    }
-
-    case capacity(s, cursor, extra, true) do
-      :ok ->
-        case flush(s) do
-          {:ok, ready} -> answer_flush(commit(ready, {:gap, gap}, cursor))
-          failure -> answer_flush(failure)
-        end
-
-      {:error, {:outcome_unknown, _} = reason} ->
-        {:stop, :normal, {:error, reason}, s}
-
-      {:error, reason} ->
-        {:reply, {:error, {:not_committed, {:capacity, reason}}}, s}
+      prior ->
+        compare(
+          s,
+          "frame",
+          Integer.to_string(frame.sequence),
+          metadata.fingerprint,
+          {:ok, prior.fingerprint},
+          false
+        )
     end
   end
 
-  defp capacity(s, cursor, extra, separate) do
-    with {:ok, used} <- usage(s) do
-      pending = %{
-        bytes: s.bytes,
-        frames: s.count,
-        spans:
-          if(separate and s.count > 0 and hd(s.pending).config_epoch == :unknown, do: 1, else: 0),
-        commits: if(separate and s.count > 0, do: 1, else: 0),
-        encoded_bytes:
-          if separate and s.count > 0 do
-            {record, _bytes, _segment} = Records.chunk_record(Enum.reverse(s.pending))
-            RecordingLimits.encoded_record_bytes(record)
-          else
-            0
-          end
-      }
+  defp replay_gap_or_stage(s, gap) do
+    fingerprint = Serialization.digest(gap)
 
-      RecordingLimits.admit(s.limits, used, pending, cursor, extra)
-    end
-  end
+    found =
+      if s.group.kind == :gap and s.group.gap.id == gap.id,
+        do: {:staged, Serialization.digest(s.group.gap)},
+        else: safely(fn -> s.storage.lookup(s.adapter, :gap, gap.id) end)
 
-  defp usage(%{adapter: nil, terminal: %Terminal{recovered: recovered}}) do
-    i = recovered.index
+    case found do
+      {:staged, prior} ->
+        compare(s, "gap", gap.id, fingerprint, {:ok, prior}, false)
 
-    {:ok,
-     %Usage{
-       raw_bytes: Enum.sum(Enum.map(i.segments, & &1.byte_size)),
-       frame_count: Enum.sum(Enum.map(i.segments, &(&1.next_sequence - &1.first_sequence))),
-       span_count: length(i.spans),
-       journal_bytes: recovered.provenance.journal_bytes,
-       journal_generation: i.journal_generation
-     }}
-  end
-
-  defp usage(s) do
-    case safely(fn -> s.storage.usage(s.adapter) end) do
-      %Usage{} = usage ->
-        values = Map.from_struct(usage)
-
-        if Enum.all?(values, &nonnegative_usage_value?/1) and
-             usage.journal_generation == s.durable.journal_generation and
-             within_limits?(usage, s.limits),
-           do: {:ok, usage},
-           else: {:error, {:outcome_unknown, :invalid_storage_usage}}
-
-      _ ->
-        {:error, {:outcome_unknown, :invalid_storage_usage}}
-    end
-  end
-
-  defp nonnegative_usage_value?({_, n}), do: is_integer(n) and n >= 0
-
-  defp within_limits?(usage, limits) do
-    usage.raw_bytes <= limits.artifact_bytes and usage.frame_count <= limits.frames and
-      usage.span_count <= limits.spans and usage.journal_bytes <= limits.journal_bytes
-  end
-
-  defp lookup(s, family, key) do
-    case safely(fn -> s.storage.lookup(s.adapter, family, key) end) do
-      {:ok, digest} ->
-        if ContractRules.digest?(digest),
-          do: {:ok, digest},
-          else: {:error, {:outcome_unknown, :invalid_storage_lookup}}
+      {:ok, _} ->
+        compare(s, "gap", gap.id, fingerprint, found, true)
 
       :missing ->
-        :missing
+        stage_gap(s, gap)
 
       _ ->
-        {:error, {:outcome_unknown, :invalid_storage_lookup}}
+        {:stop, :normal, {:error, {:staging_unknown, :invalid_storage_lookup}}, s}
     end
   end
 
-  defp flush(%{pending: []} = s), do: {:ok, s}
-  defp flush(s), do: commit(s, {:frames, Enum.reverse(s.pending)}, s.cursor)
+  defp stage_gap(%{group: %{count: count}} = s, _gap) when count > 0,
+    do: {:reply, {:error, :checkpoint_required}, s}
 
-  defp commit(s, event, cursor) do
-    case transfer(s, fn -> s.storage.commit_batch(s.adapter, event) end) do
-      {:ok, value, adopted} ->
-        with {:ok, receipt} <- Receipt.parse(value),
-             :ok <- Receipt.committed_successor(s.durable, receipt, cursor) do
-          {:ok,
-           disarm(%{adopted | durable: receipt, cursor: cursor, pending: [], count: 0, bytes: 0})}
+  defp stage_gap(s, gap) do
+    case StreamCursor.plan_bound(s.cursor, {:gap, gap}) do
+      {:ok, cursor, _} -> admit_stage(s, Records.stage_gap(gap), cursor)
+      {:error, reason} -> {:reply, {:error, reason}, s}
+    end
+  end
+
+  defp compare(s, family, id, attempted, {:ok, stored}, durable) do
+    cond do
+      not ContractRules.digest?(stored) ->
+        {:stop, :normal, {:error, {:staging_unknown, :invalid_storage_lookup}}, s}
+
+      attempted == stored ->
+        {:reply, {:ok, staged(s, if(durable, do: :committed_duplicate, else: :staged_duplicate))},
+         s}
+
+      true ->
+        {:reply, {:error, :duplicate_conflict},
+         %{
+           s
+           | conflict: %{
+               family: family,
+               id: id,
+               attempted: attempted,
+               stored: stored,
+               durable: durable
+             }
+         }}
+    end
+  end
+
+  defp compare(s, _, _, _, :missing, _), do: {:reply, {:error, :unverifiable_replay}, s}
+
+  defp compare(s, _, _, _, _, _),
+    do: {:stop, :normal, {:error, {:staging_unknown, :invalid_storage_lookup}}, s}
+
+  defp checkpoint_group(s) do
+    event = if s.group.kind == :gap, do: {:gap, s.group.gap}, else: {:group, s.group}
+
+    case transfer(s, fn -> s.storage.commit_batch(s.adapter, event, s.effect_admit_by) end) do
+      {:ok, raw, adopted} ->
+        with {:ok, receipt} <- Receipt.parse(raw),
+             :ok <- Receipt.committed_successor(s.durable, receipt, s.cursor),
+             %Usage{} = usage <- safely(fn -> adopted.storage.usage(adopted.adapter) end) do
+          next = reset_stage(%{adopted | durable: receipt, usage: usage})
+          {:reply, {:ok, receipt}, next}
         else
-          _ -> {:error, {:outcome_unknown, :invalid_storage_receipt}, adopted}
+          _ -> {:stop, :normal, {:error, {:unknown, :invalid_storage_receipt}}, adopted}
         end
-
-      {:error, reason, adopted} ->
-        {:error, reason, adopted}
-    end
-  end
-
-  defp transfer(s, operation) do
-    case safely(operation) do
-      %Transfer{handle: handle, result: result} ->
-        adopted = %{s | adapter: handle}
-
-        case result do
-          {:ok, value} ->
-            {:ok, value, adopted}
-
-          {:error, {kind, _} = reason} when kind in [:not_committed, :outcome_unknown] ->
-            {:error, reason, adopted}
-
-          _ ->
-            {:error, {:outcome_unknown, :invalid_storage_result}, adopted}
-        end
-
-      _ ->
-        {:error, {:outcome_unknown, :invalid_storage_transfer}, s}
-    end
-  end
-
-  defp reply_receipt(s) do
-    receipt = %{
-      s.durable
-      | accepted_sequence: s.cursor.next_sequence,
-        accepted_sample: s.cursor.next_sample
-    }
-
-    {:reply, {:ok, receipt}, s}
-  end
-
-  defp answer_flush({:ok, s}), do: reply_receipt(s)
-  defp answer_flush({:error, {:not_committed, _} = reason, s}), do: {:reply, {:error, reason}, s}
-  defp answer_flush({:error, reason, s}), do: {:stop, :normal, {:error, reason}, s}
-
-  defp end_recording(s, disposition, reason) do
-    valid = ContractRules.id?(reason) or (disposition == :failed and is_map(reason))
-
-    if valid do
-      case flush(s) do
-        {:ok, ready} -> seal(ready, disposition, reason)
-        failure -> answer_flush(failure)
-      end
-    else
-      {:reply, {:error, :invalid_terminal_reason}, s}
-    end
-  end
-
-  defp seal(s, disposition, reason) do
-    case transfer(s, fn -> s.storage.seal(s.adapter, disposition, reason) end) do
-      {:ok, %Terminal{} = terminal, adopted} ->
-        with true <- terminal.index.terminal == disposition,
-             {:ok, receipt} <-
-               Receipt.terminal_receipt(terminal.index, terminal.recovered, s.durable),
-             true <- receipt == terminal.receipt,
-             :ok <- safely(fn -> adopted.storage.close(adopted.adapter) end) do
-          {:reply, {:ok, terminal},
-           disarm(%{adopted | adapter: nil, terminal: terminal, durable: receipt})}
-        else
-          _ -> {:stop, :normal, {:error, {:outcome_unknown, :invalid_storage_terminal}}, adopted}
-        end
-
-      {:ok, _, adopted} ->
-        {:stop, :normal, {:error, {:outcome_unknown, :invalid_storage_terminal}}, adopted}
 
       {:error, {:not_committed, _} = reason, adopted} ->
         {:reply, {:error, reason}, adopted}
@@ -582,56 +568,107 @@ defmodule MedEx.StreamWriter do
     end
   end
 
-  defp quarantine(s, family, id, attempted, stored) do
-    conflict = %{conflict: %{family: family, id: id, attempted: attempted, stored: stored}}
+  defp end_recording(%{group: %{count: count}} = s, _, _) when count > 0,
+    do: {:reply, {:error, :checkpoint_required}, s}
 
-    case end_recording(s, :failed, conflict) do
-      {:reply, {:ok, _}, next} -> {:reply, {:error, :duplicate_conflict}, next}
-      {_, _, next} -> {:stop, :normal, {:error, {:outcome_unknown, :duplicate_conflict}}, next}
-      {_, _, _, next} -> {:stop, :normal, {:error, {:outcome_unknown, :duplicate_conflict}}, next}
+  defp end_recording(s, status, reason) do
+    if ContractRules.id?(reason),
+      do: seal(s, status, reason),
+      else: {:reply, {:error, :invalid_terminal_reason}, s}
+  end
+
+  defp seal(s, status, reason) do
+    case transfer(s, fn -> s.storage.seal(s.adapter, status, reason, s.effect_admit_by) end) do
+      {:ok, %Closed{} = closed, adopted} ->
+        accept_terminal(s, adopted, closed, status, reason)
+
+      {:error, {:not_committed, _} = failure, adopted} ->
+        {:reply, {:error, failure}, adopted}
+
+      {:error, failure, adopted} ->
+        {:stop, :normal, {:error, failure}, adopted}
+
+      _ ->
+        {:stop, :normal, {:error, {:unknown, :invalid_storage_terminal}}, s}
     end
   end
 
-  defp arm_timer(%{limits: %{checkpoint_ms: :manual}} = s), do: s
+  defp accept_terminal(s, adopted, closed, status, reason) do
+    expected_reason = if is_map(reason), do: "duplicate_conflict", else: reason
 
-  defp arm_timer(%{timer: nil} = s) do
-    token = make_ref()
-
-    %{
-      s
-      | timer: {Process.send_after(self(), {:checkpoint, token}, s.limits.checkpoint_ms), token}
-    }
+    with true <- map_size(closed) == 4 and closed.status == status,
+         true <- closed.reason == expected_reason,
+         {:ok, receipt} <- Receipt.parse(closed.receipt),
+         true <- receipt == closed.receipt,
+         :ok <- Receipt.committed_successor(s.durable, closed.receipt, s.cursor),
+         %Usage{} = usage <- safely(fn -> adopted.storage.usage(adopted.adapter) end),
+         {:ok, next} <- close_adapter(adopted) do
+      {:reply, {:ok, closed},
+       %{next | durable: closed.receipt, closed: closed, usage: usage, lifecycle: :closed}}
+    else
+      _ -> {:stop, :normal, {:error, {:unknown, :invalid_storage_terminal}}, adopted}
+    end
   end
 
-  defp arm_timer(s), do: s
-  defp disarm(%{timer: nil} = s), do: s
+  defp transfer(s, operation) do
+    case safely(operation) do
+      %Transfer{handle: handle, result: {:ok, value}} ->
+        {:ok, value, %{s | adapter: handle}}
 
-  defp disarm(%{timer: {timer, _}} = s) do
-    Process.cancel_timer(timer)
-    %{s | timer: nil}
+      %Transfer{handle: handle, result: {:error, {kind, _} = reason}}
+      when kind in [:not_committed, :unknown] ->
+        {:error, reason, %{s | adapter: handle}}
+
+      %Transfer{handle: handle} ->
+        {:error, {:unknown, :invalid_storage_result}, %{s | adapter: handle}}
+
+      _ ->
+        {:error, {:unknown, :invalid_storage_transfer}, s}
+    end
+  end
+
+  defp staged(s, classification),
+    do: %Staged{
+      accepted_sequence: s.cursor.next_sequence,
+      accepted_sample: s.cursor.next_sample,
+      pending_operations: s.group.count,
+      pending_bytes: s.group.bytes,
+      pending_encoded_bytes: s.group.encoded_bytes,
+      pressure?: Records.pressure?(s.group, s.limits),
+      oldest_pending_mono: s.oldest,
+      classification: classification
+    }
+
+  defp reset_stage(s),
+    do: %{
+      s
+      | group: Records.empty_group(),
+        oldest: nil,
+        cursor: %{
+          s.cursor
+          | next_sequence: s.durable.durable_sequence,
+            next_sample: s.durable.durable_sample
+        }
+    }
+
+  defp close_adapter(%{adapter: nil} = s), do: {:ok, s}
+
+  defp close_adapter(s) do
+    case safely(fn -> s.storage.close(s.adapter) end) do
+      :ok -> {:ok, %{s | adapter: nil}}
+      _ -> {:error, s}
+    end
   end
 
   @impl true
-  def handle_info({:checkpoint, token}, %{timer: {_, token}, terminal: nil} = s) do
-    if Process.alive?(s.owner) do
-      case flush(%{s | timer: nil}) do
-        {:ok, next} ->
-          send(s.owner, {:med_ex_durable, self(), next.durable})
-          {:noreply, next}
+  def handle_cast({:invalidate, owner, fence}, %{owner: owner, fence: fence} = s),
+    do: {:stop, :normal, s}
 
-        {:error, reason, next} ->
-          send(s.owner, {:med_ex_storage_failed, self(), reason})
-          {:stop, :normal, next}
-      end
-    else
-      {:stop, :normal, s}
-    end
-  end
-
-  def handle_info({:checkpoint, _}, s), do: {:noreply, s}
+  def handle_cast(_, s), do: {:noreply, s}
+  @impl true
   def handle_info({:DOWN, ref, :process, _, _}, %{monitor: ref} = s), do: {:stop, :normal, s}
+  def handle_info({:DOWN, ref, :process, _, _}, %{root_monitor: ref} = s), do: {:stop, :normal, s}
   def handle_info(_, s), do: {:noreply, s}
-
   @impl true
   def terminate(_, %{adapter: nil}), do: :ok
   def terminate(_, s), do: safely(fn -> s.storage.close(s.adapter) end)
@@ -639,8 +676,8 @@ defmodule MedEx.StreamWriter do
   defp safely(operation) do
     operation.()
   rescue
-    _ -> {:error, {:outcome_unknown, :storage_exception}}
+    _ -> {:error, {:unknown, :storage_exception}}
   catch
-    _, _ -> {:error, {:outcome_unknown, :storage_exception}}
+    _, _ -> {:error, {:unknown, :storage_exception}}
   end
 end

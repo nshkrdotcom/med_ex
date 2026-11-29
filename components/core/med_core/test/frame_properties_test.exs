@@ -30,6 +30,8 @@ defmodule MedEx.FramePropertiesTest do
         }
       }
 
+      spec = %{spec | descriptor_ref: MedEx.Serialization.descriptor_ref(spec)}
+
       {:ok, start} = StreamCursor.new(spec)
 
       final =

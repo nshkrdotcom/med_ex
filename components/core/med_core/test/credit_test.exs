@@ -1,12 +1,31 @@
 defmodule MedEx.Wire.CreditTest do
   use ExUnit.Case, async: true
+  alias MedEx.Receipt
   alias MedEx.Wire.Credit
 
-  @binding %{"acquisition" => "a", "generation" => "1", "connection" => "c"}
+  @binding %{
+    acquisition: "a",
+    generation: 1,
+    connection: "c",
+    stream_id: "audio",
+    source_epoch: 1,
+    descriptor_ref: String.duplicate("a", 64),
+    fence: "f",
+    journal_id: "j"
+  }
   @fingerprint String.duplicate("a", 64)
 
   defp operation(id, sequence, sample, bytes \\ 100),
-    do: %{id: id, fingerprint: @fingerprint, sequence: sequence, sample: sample, bytes: bytes}
+    do: %{
+      id: id,
+      fingerprint: @fingerprint,
+      sequence: sequence,
+      sample: sample,
+      bytes: bytes,
+      kind: if(sequence == 0, do: :gap, else: :frame),
+      first_sequence: max(0, sequence - 1),
+      first_sample: if(sequence == 0, do: 0, else: sample - div(sample, sequence))
+    }
 
   test "slot and encoded byte bounds are independent and duplicate is not charged twice" do
     assert {:ok, ledger} = Credit.new(@binding, 2, 150)
@@ -34,20 +53,22 @@ defmodule MedEx.Wire.CreditTest do
       journal_id: "j",
       journal_generation: 1,
       journal_digest: @fingerprint,
-      accepted_sequence: 0,
-      accepted_sample: 50,
       durable_sequence: 0,
       durable_sample: 50
     }
 
-    assert {:ok, ^ledger, []} = Credit.acknowledge(ledger, @binding, receipt)
-    receipt = %{receipt | accepted_sample: 100, durable_sample: 100}
+    assert {:error, :unproven_local_coverage} = Credit.acknowledge(ledger, @binding, receipt)
+    receipt = %{receipt | durable_sample: 100}
     assert {:ok, empty, ["gap-1"]} = Credit.acknowledge(ledger, @binding, receipt)
     assert {:ok, ^empty, []} = Credit.acknowledge(empty, @binding, receipt)
     assert %{outstanding_frames: 0, outstanding_bytes: 0} = Credit.stats(empty)
 
-    assert {:error, :volatile_receipt} =
-             Credit.acknowledge(ledger, @binding, %{receipt | accepted_sample: 101})
+    assert {:error, :invalid_receipt} =
+             Credit.acknowledge(
+               ledger,
+               @binding,
+               Map.put(Receipt.to_map(receipt), "accepted_sample", "101")
+             )
   end
 
   test "known refusal returns credit once without claiming durability" do
@@ -59,7 +80,61 @@ defmodule MedEx.Wire.CreditTest do
 
     assert {:ok, empty} = Credit.refuse(ledger, @binding, "frame-1", @fingerprint)
     assert {:ok, ^empty} = Credit.refuse(empty, @binding, "frame-1", @fingerprint)
-    assert %{available_frames: 15, available_bytes: 262_144} = Credit.stats(empty)
+    assert %{available_frames: 32, available_bytes: 262_144} = Credit.stats(empty)
+  end
+
+  test "owner establishes a proven nonzero handoff base, never an arbitrary incoming ACK" do
+    {:ok, ledger} = Credit.new(@binding)
+
+    initial = %Receipt{
+      stream_id: "audio",
+      source_epoch: 1,
+      descriptor_ref: @fingerprint,
+      fence: "f",
+      journal_id: "j",
+      journal_generation: 1,
+      journal_digest: @fingerprint,
+      durable_sequence: 2,
+      durable_sample: 1920
+    }
+
+    assert {:error, :unproven_local_coverage} = Credit.acknowledge(ledger, @binding, initial)
+    # The owner has separately authenticated/reconciled the initial handoff and
+    # retained local coverage. It initializes the public pure ledger value.
+    ledger = %{
+      ledger
+      | cursor: {initial.durable_sequence, initial.durable_sample},
+        receipt: initial
+    }
+
+    assert {:ok, ^ledger, []} = Credit.acknowledge(ledger, @binding, initial)
+
+    assert {:ok, outstanding, :new} =
+             Credit.reserve(ledger, @binding, operation("frame-3", 3, 2880))
+
+    proposed = %{
+      initial
+      | journal_generation: 2,
+        journal_digest: String.duplicate("b", 64),
+        durable_sequence: 3,
+        durable_sample: 2880
+    }
+
+    assert {:ok, empty, ["frame-3"]} = Credit.acknowledge(outstanding, @binding, proposed)
+    assert empty.cursor == {3, 2880}
+  end
+
+  test "refusal cannot break a dependent suffix and gaps remain alone" do
+    {:ok, ledger} = Credit.new(@binding)
+    {:ok, one, :new} = Credit.reserve(ledger, @binding, operation("frame-1", 1, 960))
+    {:ok, two, :new} = Credit.reserve(one, @binding, operation("frame-2", 2, 1920))
+    assert {:error, :dependent_operation} = Credit.refuse(two, @binding, "frame-1", @fingerprint)
+
+    assert {:error, :gap_requires_empty_credit} =
+             Credit.reserve(two, @binding, operation("gap", 0, 1))
+
+    {:ok, gap, :new} = Credit.reserve(ledger, @binding, operation("gap", 0, 100))
+    assert {:error, :gap_pending} = Credit.reserve(gap, @binding, operation("frame-1", 1, 960))
   end
 
   test "operation context lookup is exact, bounded and invalidated with its binding" do
@@ -68,7 +143,7 @@ defmodule MedEx.Wire.CreditTest do
     {:ok, ledger, :new} = Credit.reserve(ledger, @binding, op)
     assert {:ok, ^op} = Credit.lookup(ledger, @binding, "frame-1")
     assert {:error, :unknown_operation} = Credit.lookup(ledger, @binding, "absent")
-    assert {:error, :unknown_operation} = Credit.lookup(ledger, @binding, nil)
+    assert {:error, :stale_binding} = Credit.lookup(ledger, @binding, nil)
 
     assert {:error, :stale_binding} =
              Credit.lookup(ledger, Map.put(@binding, "connection", "old"), "frame-1")
@@ -91,8 +166,8 @@ defmodule MedEx.Wire.CreditTest do
     assert {:error, :stale_binding} = Credit.refuse(retired, @binding, "frame-1", @fingerprint)
   end
 
-  test "all boundary shapes are total and fifteen maximum-size requests cannot exceed byte budget" do
-    for slots <- [0, 16, nil, "15"],
+  test "all boundary shapes are total and four maximum-size requests cannot exceed byte budget" do
+    for slots <- [0, 65, nil, "15"],
         do: assert({:error, :invalid_credit} = Credit.new(@binding, slots, 100))
 
     for bytes <- [0, 262_145, nil, "100"],
