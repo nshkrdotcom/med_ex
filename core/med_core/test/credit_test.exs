@@ -1,7 +1,7 @@
 defmodule MedEx.Wire.CreditTest do
   use ExUnit.Case, async: true
-  alias MedEx.Wire.Credit
   alias MedEx.Receipt
+  alias MedEx.Wire.Credit
 
   @binding %{
     acquisition: "a",

@@ -20,9 +20,9 @@ defmodule MedEx.Storage.File do
     EffectiveUID,
     Journal,
     Objects,
+    Preflight,
     Records,
     RecoveredPrefix,
-    Preflight,
     Transfer,
     Usage,
     VerifiedIndex
@@ -213,53 +213,60 @@ defmodule MedEx.Storage.File do
     if is_integer(timeout) and timeout in 1..300_000 and
          is_struct(opts[:predecessor], RecoveredPrefix) do
       bounded([timeout: timeout, _mode: :effect], fn ->
-        with {:ok, ownership} <- root_ownership(dir, opts[:root_owner]),
-             {:ok, plan} <- Preflight.run(opts),
-             true <- acquire(dir) do
-          try do
-            with :ok <- create_dir(dir),
-                 false <- File.exists?(Path.join(dir, @journal)),
-                 {:ok, view, imported} <-
-                   prepare_import(
-                     dir,
-                     opts[:stream],
-                     opts[:fence],
-                     opts[:predecessor],
-                     plan.limits
-                   ),
-                 :ok <- Objects.sync_directory(dir),
-                 {:ok, ^ownership} <- root_ownership(dir, opts[:root_owner]),
-                 {:ok, stamp} <- directory_stamp(dir) do
-              prepared = %{
-                dir: Path.expand(dir),
-                fence: opts[:fence],
-                stream: opts[:stream],
-                root: ownership,
-                stamp: stamp,
-                view: view,
-                imported: imported,
-                journal_id: Objects.nonce(),
-                token: make_ref()
-              }
-
-              prior = opts[:predecessor]
-
-              {:ok,
-               %{prior | provenance: Map.put(prior.provenance, :prepared_successor, prepared)}}
-            else
-              true -> {:error, :attempt_exists}
-              error -> error
-            end
-          after
-            release(dir)
-          end
-        else
-          false -> {:error, :writer_active}
-          error -> error
-        end
+        prepare_successor_quiescent(dir, opts)
       end)
     else
       {:error, :invalid_preparation_options}
+    end
+  end
+
+  defp prepare_successor_quiescent(dir, opts) do
+    with {:ok, ownership} <- root_ownership(dir, opts[:root_owner]),
+         {:ok, plan} <- Preflight.run(opts),
+         true <- acquire(dir) do
+      try do
+        prepare_successor_locked(dir, opts, ownership, plan.limits)
+      after
+        release(dir)
+      end
+    else
+      false -> {:error, :writer_active}
+      error -> error
+    end
+  end
+
+  defp prepare_successor_locked(dir, opts, ownership, limits) do
+    with :ok <- create_dir(dir),
+         false <- File.exists?(Path.join(dir, @journal)),
+         {:ok, view, imported} <-
+           prepare_import(
+             dir,
+             opts[:stream],
+             opts[:fence],
+             opts[:predecessor],
+             limits
+           ),
+         :ok <- Objects.sync_directory(dir),
+         {:ok, ^ownership} <- root_ownership(dir, opts[:root_owner]),
+         {:ok, stamp} <- directory_stamp(dir) do
+      prepared = %{
+        dir: Path.expand(dir),
+        fence: opts[:fence],
+        stream: opts[:stream],
+        root: ownership,
+        stamp: stamp,
+        view: view,
+        imported: imported,
+        journal_id: Objects.nonce(),
+        token: make_ref()
+      }
+
+      prior = opts[:predecessor]
+
+      {:ok, %{prior | provenance: Map.put(prior.provenance, :prepared_successor, prepared)}}
+    else
+      true -> {:error, :attempt_exists}
+      error -> error
     end
   end
 
@@ -544,19 +551,22 @@ defmodule MedEx.Storage.File do
          true <- result.terminal_recorded,
          :ok <- confirm_barriers(dir, result, opts),
          {:ok, _} <- root_ownership(dir, opts[:root_owner]) do
-      # Once installation starts a failed/late result cannot assert that no
-      # immutable index was published. Retain the gate until actual quiescence.
-      with :ok <- install_index(dir, result.index, fn _ -> :ok end),
-           {:ok, verified} <- verify_installed_index(dir, opts, result),
-           true <- verified.index_status == :installed do
-        {:ok, verified}
-      else
-        {:error, reason} -> {:error, {:unknown, reason}}
-        _ -> {:error, {:unknown, :index_not_verified}}
-      end
+      install_reconciled_index(dir, opts, result)
     else
       false -> {:error, :missing_terminal}
       error -> error
+    end
+  end
+
+  defp install_reconciled_index(dir, opts, result) do
+    # A failed or late result after installation starts cannot rule out publication.
+    with :ok <- install_index(dir, result.index, fn _ -> :ok end),
+         {:ok, verified} <- verify_installed_index(dir, opts, result),
+         true <- verified.index_status == :installed do
+      {:ok, verified}
+    else
+      {:error, reason} -> {:error, {:unknown, reason}}
+      _ -> {:error, {:unknown, :index_not_verified}}
     end
   end
 
@@ -618,12 +628,12 @@ defmodule MedEx.Storage.File do
   @doc false
   def recover_internal(dir, opts, acquired_hook) when is_function(acquired_hook, 1) do
     if recovery_options?(opts) do
-      bounded(Keyword.put(opts, :_mode, :read), fn ->
-        with_quiescence(dir, fn ->
-          acquired_hook.(:quiescence_acquired)
-          recover_locked(dir, opts)
-        end)
-      end)
+      operation = fn dir, opts ->
+        acquired_hook.(:quiescence_acquired)
+        recover_locked(dir, opts)
+      end
+
+      bounded(Keyword.put(opts, :_mode, :read), fn -> recover_quiescent(dir, opts, operation) end)
     else
       {:error, :invalid_recovery_options}
     end
@@ -793,31 +803,8 @@ defmodule MedEx.Storage.File do
 
     with {:ok, %{type: :regular, size: file_size}} <- File.lstat(path),
          true <- file_size + charged <= RecordingLimits.maximum().journal_bytes do
-      step = fn record, gen, digest, {view, seen} ->
-        with {:ok, next} <-
-               interpret(dir, spec, fence, record, gen, view, depth, charged + file_size),
-             bytes = RecordingLimits.encoded_record_bytes(record),
-             growth = Records.index_growth(record, spec),
-             true <- next.aggregate_generations + 1 <= RecordingLimits.maximum().generations,
-             true <-
-               next.aggregate_journal_bytes + bytes <= RecordingLimits.maximum().journal_bytes,
-             true <- next.index_bytes + growth <= RecordingLimits.maximum().index_bytes do
-          next = %{
-            next
-            | generation: gen,
-              digest: digest,
-              aggregate_generations: next.aggregate_generations + 1,
-              aggregate_journal_bytes: next.aggregate_journal_bytes + bytes,
-              index_bytes: next.index_bytes + growth
-          }
-
-          matches = seen or Receipt.exact_prefix?(known, Records.receipt(next))
-          {:ok, {next, matches}}
-        else
-          false -> {:error, :aggregate_limit}
-          error -> error
-        end
-      end
+      source = {dir, spec, fence, depth, charged + file_size, known}
+      step = &replay_journal_record(source, &1, &2, &3, &4)
 
       case Journal.fold(path, {nil, is_nil(known)}, step, expected) do
         {:ok, {nil, _}, _, _} -> {:error, :missing_identity}
@@ -839,6 +826,38 @@ defmodule MedEx.Storage.File do
       ArithmeticError
     ] ->
       {:error, :invalid_journal_record}
+  end
+
+  defp replay_journal_record(
+         {dir, spec, fence, depth, charged, known},
+         record,
+         gen,
+         digest,
+         {view, seen}
+       ) do
+    with {:ok, next} <-
+           interpret(dir, spec, fence, record, gen, view, depth, charged),
+         bytes = RecordingLimits.encoded_record_bytes(record),
+         growth = Records.index_growth(record, spec),
+         true <- next.aggregate_generations + 1 <= RecordingLimits.maximum().generations,
+         true <-
+           next.aggregate_journal_bytes + bytes <= RecordingLimits.maximum().journal_bytes,
+         true <- next.index_bytes + growth <= RecordingLimits.maximum().index_bytes do
+      next = %{
+        next
+        | generation: gen,
+          digest: digest,
+          aggregate_generations: next.aggregate_generations + 1,
+          aggregate_journal_bytes: next.aggregate_journal_bytes + bytes,
+          index_bytes: next.index_bytes + growth
+      }
+
+      matches = seen or Receipt.exact_prefix?(known, Records.receipt(next))
+      {:ok, {next, matches}}
+    else
+      false -> {:error, :aggregate_limit}
+      error -> error
+    end
   end
 
   defp interpret(
@@ -969,6 +988,15 @@ defmodule MedEx.Storage.File do
              is_struct(verified.index, StreamIndex) and is_integer(first_sample) and
              first_sample >= 0 and
              first_sample <= 0xFFFFFFFFFFFFFFFF and is_map(expected) and map_size(expected) == 7 do
+    verified_segment(verified, first_sample, expected)
+  rescue
+    _ in [ArgumentError, FunctionClauseError, KeyError, BadMapError] ->
+      {:error, :unverified_segment}
+  end
+
+  def read_verified_segment(_, _, _), do: {:error, :unverified_segment}
+
+  defp verified_segment(verified, first_sample, expected) do
     with true <-
            verified.index_digest == expected[:index_digest],
          true <-
@@ -990,12 +1018,7 @@ defmodule MedEx.Storage.File do
       :error -> {:error, :segment_not_found}
       error -> error
     end
-  rescue
-    _ in [ArgumentError, FunctionClauseError, KeyError, BadMapError] ->
-      {:error, :unverified_segment}
   end
-
-  def read_verified_segment(_, _, _), do: {:error, :unverified_segment}
 
   defp index_identity(index, expected) do
     required = [:stream_id, :source_epoch, :descriptor_ref, :fence, :journal_id]

@@ -69,11 +69,8 @@ defmodule MedEx.RecordingLimits do
 
   @doc false
   def admit(%__MODULE__{} = limits, usage, pending, cursor, reserve) do
-    {rate, divisor} = cursor.stream.sample_rate
-
     cond do
-      not is_nil(limits.duration_seconds) and
-          cursor.next_sample * divisor > limits.duration_seconds * rate ->
+      duration_exceeded?(limits.duration_seconds, cursor) ->
         {:error, :duration_limit}
 
       usage.raw_bytes + pending.bytes > limits.artifact_bytes ->
@@ -97,5 +94,12 @@ defmodule MedEx.RecordingLimits do
       true ->
         :ok
     end
+  end
+
+  defp duration_exceeded?(nil, _cursor), do: false
+
+  defp duration_exceeded?(seconds, cursor) do
+    {rate, divisor} = cursor.stream.sample_rate
+    cursor.next_sample * divisor > seconds * rate
   end
 end

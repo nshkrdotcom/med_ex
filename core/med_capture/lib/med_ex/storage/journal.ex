@@ -76,7 +76,7 @@ defmodule MedEx.Storage.Journal do
 
         with true <- Base.encode16(previous, case: :lower) == prev,
              true <- :crypto.hash(:sha256, ["medex.header.v1", 0, fields]) == check do
-          scan_payload(fd, gen, pos, acc, apply_record, header, length, hash, expected)
+          scan_payload(fd, gen, pos, acc, apply_record, {header, length}, hash, expected)
         else
           false -> {:error, :journal_chain}
         end
@@ -89,7 +89,7 @@ defmodule MedEx.Storage.Journal do
     end
   end
 
-  defp scan_payload(fd, gen, pos, acc, apply_record, header, length, hash, expected) do
+  defp scan_payload(fd, gen, pos, acc, apply_record, {header, length}, hash, expected) do
     case :file.read(fd, length + 32) do
       :eof ->
         finish(acc, pos, true, hash, expected)

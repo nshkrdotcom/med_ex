@@ -71,11 +71,10 @@ defmodule MedEx.Wire.Credit do
       Enum.any?(outstanding, &(&1.kind == :gap)) ->
         {:error, :gap_pending}
 
-      not is_nil(expected) and beginning(op) != expected ->
+      not contiguous?(op, expected) ->
         {:error, :noncontiguous_operation}
 
-      map_size(ledger.operations) >= ledger.frame_limit or
-          ledger.bytes + op.bytes > ledger.byte_limit ->
+      not available?(ledger, op) ->
         {:error, :credit_exhausted}
 
       true ->
@@ -87,6 +86,14 @@ defmodule MedEx.Wire.Credit do
              cursor: ledger.cursor || beginning(op)
          }, :new}
     end
+  end
+
+  defp contiguous?(_operation, nil), do: true
+  defp contiguous?(operation, expected), do: beginning(operation) == expected
+
+  defp available?(ledger, operation) do
+    map_size(ledger.operations) < ledger.frame_limit and
+      ledger.bytes + operation.bytes <= ledger.byte_limit
   end
 
   def lookup(%__MODULE__{binding: expected} = ledger, expected, id)
@@ -186,15 +193,27 @@ defmodule MedEx.Wire.Credit do
          } = op
        )
        when map_size(op) == 8 do
-    if ContractRules.id?(id) and byte_size(id) <= 96 and Regex.match?(~r/\A[A-Za-z0-9_-]+\z/, id) and
-         ContractRules.digest?(fingerprint) and is_integer(bytes) and bytes in 1..262_144 and
-         Enum.all?([first, sample, next, stop], &ContractRules.uint?(&1, @max)) and stop > sample and
-         ((kind == :frame and next == first + 1) or (kind == :gap and next >= first)),
+    if operation_id?(id) and ContractRules.digest?(fingerprint) and is_integer(bytes) and
+         bytes in 1..262_144 and advances?(kind, {first, sample}, {next, stop}),
        do: :ok,
        else: {:error, :invalid_operation}
   end
 
   defp valid_operation(_), do: {:error, :invalid_operation}
+
+  defp operation_id?(id) do
+    ContractRules.id?(id) and byte_size(id) <= 96 and Regex.match?(~r/\A[A-Za-z0-9_-]+\z/, id)
+  end
+
+  defp advances?(kind, {first, sample}, {next, stop}) do
+    Enum.all?([first, sample, next, stop], &ContractRules.uint?(&1, @max)) and
+      stop > sample and advances_sequence?(kind, first, next)
+  end
+
+  defp advances_sequence?(:frame, first, next), do: next == first + 1
+  defp advances_sequence?(:gap, first, next), do: next >= first
+  defp advances_sequence?(_, _, _), do: false
+
   defp beginning(op), do: {op.first_sequence, op.first_sample}
   defp ending(op), do: {op.sequence, op.sample}
   defp ordered(operations), do: operations |> Map.values() |> Enum.sort_by(&beginning/1)

@@ -123,70 +123,87 @@ defmodule MedEx.Storage.Preflight do
     future = future_identity_bytes(stream)
     terminal = RecordingLimits.terminal_reserve_bytes()
 
-    reserve =
-      if terminal_only,
-        do: %{bytes: terminal, generations: 1, spans: 1, index_bytes: 3 * terminal + 4096},
-        else: %{
-          bytes: 2 * terminal + future,
-          generations: 3,
-          spans: 2,
-          index_bytes: 3 * (2 * terminal + future) + 8192
-        }
-
+    reserve = closure_reserve(terminal_only, terminal, future)
     one = one_frame(stream, limits.max_frame_payload_bytes, samples)
-    operation = if terminal_only, do: 0, else: one + RecordingLimits.envelope_bytes()
     own_index = byte_size(Serialization.bytes(stream)) + 4096 + 3 * identity_body
 
+    with :ok <- check_identity(journal_id, identity_body, future, terminal_only, prior),
+         :ok <- check_frame_record(one),
+         :ok <-
+           check_capacity(limits, prior, reserve, {identity_bytes, one, own_index}, terminal_only) do
+      {:ok,
+       %{
+         stream: stream,
+         limits: limits,
+         max_frame_payload_bytes: limits.max_frame_payload_bytes,
+         max_frame_samples: samples,
+         identity_bytes: identity_bytes,
+         closure_reserve_bytes: reserve.bytes,
+         index_reserve_bytes: reserve.index_bytes,
+         reserve: reserve,
+         terminal_only: terminal_only,
+         predecessor_depth: prior.depth
+       }}
+    end
+  end
+
+  defp closure_reserve(true, terminal, _future),
+    do: %{bytes: terminal, generations: 1, spans: 1, index_bytes: 3 * terminal + 4096}
+
+  defp closure_reserve(false, terminal, future) do
+    bytes = 2 * terminal + future
+    %{bytes: bytes, generations: 3, spans: 2, index_bytes: 3 * bytes + 8192}
+  end
+
+  defp check_identity(id, body, future, terminal_only, prior) do
+    maximum = RecordingLimits.max_record_bytes()
+
     cond do
-      not ContractRules.id?(journal_id) ->
+      not ContractRules.id?(id) ->
         {:error, :identity_limit}
 
       terminal_only and is_nil(prior.typed) ->
         {:error, :invalid_predecessor}
 
-      identity_body > RecordingLimits.max_record_bytes() or
-          future - RecordingLimits.envelope_bytes() > RecordingLimits.max_record_bytes() ->
+      body > maximum or future - RecordingLimits.envelope_bytes() > maximum ->
         {:error, :identity_limit}
 
-      one > RecordingLimits.max_record_bytes() ->
-        {:error, :profile_message_limit}
-
-      prior.depth + if(terminal_only, do: 0, else: 1) > limits.predecessor_depth ->
-        {:error, :insufficient_budget}
-
-      prior.generations + if(terminal_only, do: 2, else: 5) > limits.generations ->
-        {:error, :insufficient_budget}
-
-      prior.bytes + identity_bytes + operation + reserve.bytes > limits.journal_bytes ->
-        {:error, :insufficient_budget}
-
-      prior.index_bytes + own_index + 8192 + reserve.index_bytes > limits.index_bytes ->
-        {:error, :insufficient_budget}
-
-      prior.spans + reserve.spans + if(terminal_only, do: 0, else: 1) > limits.spans ->
-        {:error, :insufficient_budget}
-
-      not terminal_only and
-          (prior.frames >= limits.frames or
-             prior.raw_bytes + limits.max_frame_payload_bytes > limits.artifact_bytes) ->
-        {:error, :insufficient_budget}
-
       true ->
-        {:ok,
-         %{
-           stream: stream,
-           limits: limits,
-           max_frame_payload_bytes: limits.max_frame_payload_bytes,
-           max_frame_samples: samples,
-           identity_bytes: identity_bytes,
-           closure_reserve_bytes: reserve.bytes,
-           index_reserve_bytes: reserve.index_bytes,
-           reserve: reserve,
-           terminal_only: terminal_only,
-           predecessor_depth: prior.depth
-         }}
+        :ok
     end
   end
+
+  defp check_frame_record(bytes) do
+    if bytes <= RecordingLimits.max_record_bytes(),
+      do: :ok,
+      else: {:error, :profile_message_limit}
+  end
+
+  defp check_capacity(limits, prior, reserve, {identity_bytes, one, own_index}, terminal_only) do
+    sample_record = if terminal_only, do: 0, else: one + RecordingLimits.envelope_bytes()
+    source = if terminal_only, do: 0, else: 1
+    generations = if terminal_only, do: 2, else: 5
+
+    totals = [
+      {prior.depth + source, limits.predecessor_depth},
+      {prior.generations + generations, limits.generations},
+      {prior.bytes + identity_bytes + sample_record + reserve.bytes, limits.journal_bytes},
+      {prior.index_bytes + own_index + 8192 + reserve.index_bytes, limits.index_bytes},
+      {prior.spans + reserve.spans + source, limits.spans}
+    ]
+
+    if Enum.all?(totals, fn {used, limit} -> used <= limit end) and
+         source_capacity?(terminal_only, prior, limits),
+       do: :ok,
+       else: {:error, :insufficient_budget}
+  end
+
+  defp source_capacity?(true, _prior, _limits), do: true
+
+  defp source_capacity?(false, prior, limits),
+    do:
+      prior.frames < limits.frames and
+        prior.raw_bytes + limits.max_frame_payload_bytes <= limits.artifact_bytes
 
   def identity(stream, fence, journal_id, predecessor),
     do: %{

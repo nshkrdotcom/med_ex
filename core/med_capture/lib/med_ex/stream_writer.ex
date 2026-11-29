@@ -411,22 +411,28 @@ defmodule MedEx.StreamWriter do
       s.group.kind == :gap ->
         {:reply, {:error, :checkpoint_required}, s}
 
-      s.group.count > 0 and
-          (s.group.first.config_epoch != frame.config_epoch or
-             s.group.count >= s.limits.pending_frames or
-             s.group.bytes + size > s.limits.pending_bytes) ->
+      group_full?(s, frame, size) ->
         {:reply, {:error, :checkpoint_required}, s}
 
       true ->
-        metadata = Records.frame_metadata(frame)
-        candidate = Records.stage_frame(s.group, frame, metadata)
+        candidate = Records.stage_frame(s.group, frame, Records.frame_metadata(frame))
+        stage_frame_candidate(s, candidate, cursor)
+    end
+  end
 
-        if candidate.encoded_bytes > RecordingLimits.max_record_bytes() do
-          reason = if s.group.count > 0, do: :checkpoint_required, else: :profile_message_limit
-          {:reply, {:error, reason}, s}
-        else
-          admit_stage(s, candidate, cursor)
-        end
+  defp group_full?(s, frame, size) do
+    s.group.count > 0 and
+      (s.group.first.config_epoch != frame.config_epoch or
+         s.group.count >= s.limits.pending_frames or
+         s.group.bytes + size > s.limits.pending_bytes)
+  end
+
+  defp stage_frame_candidate(s, candidate, cursor) do
+    if candidate.encoded_bytes > RecordingLimits.max_record_bytes() do
+      reason = if s.group.count > 0, do: :checkpoint_required, else: :profile_message_limit
+      {:reply, {:error, reason}, s}
+    else
+      admit_stage(s, candidate, cursor)
     end
   end
 
@@ -494,17 +500,20 @@ defmodule MedEx.StreamWriter do
         compare(s, "gap", gap.id, fingerprint, found, true)
 
       :missing ->
-        if s.group.count > 0 do
-          {:reply, {:error, :checkpoint_required}, s}
-        else
-          case StreamCursor.plan_bound(s.cursor, {:gap, gap}) do
-            {:ok, cursor, _} -> admit_stage(s, Records.stage_gap(gap), cursor)
-            {:error, reason} -> {:reply, {:error, reason}, s}
-          end
-        end
+        stage_gap(s, gap)
 
       _ ->
         {:stop, :normal, {:error, {:staging_unknown, :invalid_storage_lookup}}, s}
+    end
+  end
+
+  defp stage_gap(%{group: %{count: count}} = s, _gap) when count > 0,
+    do: {:reply, {:error, :checkpoint_required}, s}
+
+  defp stage_gap(s, gap) do
+    case StreamCursor.plan_bound(s.cursor, {:gap, gap}) do
+      {:ok, cursor, _} -> admit_stage(s, Records.stage_gap(gap), cursor)
+      {:error, reason} -> {:reply, {:error, reason}, s}
     end
   end
 
@@ -571,18 +580,7 @@ defmodule MedEx.StreamWriter do
   defp seal(s, status, reason) do
     case transfer(s, fn -> s.storage.seal(s.adapter, status, reason, s.effect_admit_by) end) do
       {:ok, %Closed{} = closed, adopted} ->
-        with true <- map_size(closed) == 4 and closed.status == status,
-             true <- closed.reason == if(is_map(reason), do: "duplicate_conflict", else: reason),
-             {:ok, receipt} <- Receipt.parse(closed.receipt),
-             true <- receipt == closed.receipt,
-             :ok <- Receipt.committed_successor(s.durable, closed.receipt, s.cursor),
-             %Usage{} = usage <- safely(fn -> adopted.storage.usage(adopted.adapter) end),
-             {:ok, next} <- close_adapter(adopted) do
-          {:reply, {:ok, closed},
-           %{next | durable: closed.receipt, closed: closed, usage: usage, lifecycle: :closed}}
-        else
-          _ -> {:stop, :normal, {:error, {:unknown, :invalid_storage_terminal}}, adopted}
-        end
+        accept_terminal(s, adopted, closed, status, reason)
 
       {:error, {:not_committed, _} = failure, adopted} ->
         {:reply, {:error, failure}, adopted}
@@ -592,6 +590,23 @@ defmodule MedEx.StreamWriter do
 
       _ ->
         {:stop, :normal, {:error, {:unknown, :invalid_storage_terminal}}, s}
+    end
+  end
+
+  defp accept_terminal(s, adopted, closed, status, reason) do
+    expected_reason = if is_map(reason), do: "duplicate_conflict", else: reason
+
+    with true <- map_size(closed) == 4 and closed.status == status,
+         true <- closed.reason == expected_reason,
+         {:ok, receipt} <- Receipt.parse(closed.receipt),
+         true <- receipt == closed.receipt,
+         :ok <- Receipt.committed_successor(s.durable, closed.receipt, s.cursor),
+         %Usage{} = usage <- safely(fn -> adopted.storage.usage(adopted.adapter) end),
+         {:ok, next} <- close_adapter(adopted) do
+      {:reply, {:ok, closed},
+       %{next | durable: closed.receipt, closed: closed, usage: usage, lifecycle: :closed}}
+    else
+      _ -> {:stop, :normal, {:error, {:unknown, :invalid_storage_terminal}}, adopted}
     end
   end
 

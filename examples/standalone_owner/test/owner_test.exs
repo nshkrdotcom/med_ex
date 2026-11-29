@@ -1,7 +1,7 @@
 defmodule StandaloneOwnerTest do
   use ExUnit.Case, async: true
-  alias MedEx.StreamWriter
   alias MedEx.Storage.File, as: Store
+  alias MedEx.StreamWriter
 
   setup do
     root = Path.join(System.tmp_dir!(), "standalone-#{System.unique_integer([:positive])}")

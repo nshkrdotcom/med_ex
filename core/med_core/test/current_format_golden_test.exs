@@ -1,6 +1,8 @@
 defmodule MedEx.CurrentFormatGoldenTest do
   use ExUnit.Case, async: true
   alias MedEx.{CanonicalJSON, Receipt, Serialization}
+  alias MedEx.Format.Wav
+  alias MedEx.Wire.FrameV1
   @dir Path.join(__DIR__, "fixtures/current_format")
 
   test "same independent pinned bytes are consumed by Elixir, Python and JavaScript" do
@@ -29,11 +31,11 @@ defmodule MedEx.CurrentFormatGoldenTest do
     assert {:ok, map} = CanonicalJSON.decode(metadata)
     assert CanonicalJSON.encode(map) == metadata
     mex = File.read!(Path.join([@dir, "golden", "mex1-u64.bin"]))
-    assert {:ok, frame} = MedEx.Wire.FrameV1.decode(mex)
+    assert {:ok, frame} = FrameV1.decode(mex)
     assert frame.sequence == 9_007_199_254_740_993
-    assert {:ok, ^mex} = MedEx.Wire.FrameV1.encode(frame)
+    assert {:ok, ^mex} = FrameV1.encode(frame)
     wav = File.read!(Path.join([@dir, "golden", "odd-s24.wav"]))
-    assert {:ok, header, <<0>>} = MedEx.Format.Wav.header(:s24le, 1, 250, 3)
+    assert {:ok, header, <<0>>} = Wav.header(:s24le, 1, 250, 3)
     assert wav == header <> <<0, 1, 128, 0>>
   end
 

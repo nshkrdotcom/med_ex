@@ -24,20 +24,7 @@ defmodule MedEx.CheckpointSchedule do
       )
       when is_integer(count) and count > 0 and is_integer(oldest) and is_integer(now) and
              is_boolean(pressure) and is_boolean(drain) do
-    next =
-      if is_nil(schedule.token) do
-        generation = schedule.generation + 1
-
-        %{
-          schedule
-          | generation: generation,
-            token: generation,
-            oldest_pending_mono: oldest,
-            deadline: oldest + schedule.interval_ms
-        }
-      else
-        schedule
-      end
+    next = schedule_oldest(schedule, oldest)
 
     decision =
       if pressure or drain or now >= next.deadline,
@@ -48,6 +35,21 @@ defmodule MedEx.CheckpointSchedule do
   end
 
   def plan(_, _, _, _), do: {:error, :invalid_schedule}
+
+  defp schedule_oldest(%__MODULE__{token: nil} = schedule, oldest) do
+    generation = schedule.generation + 1
+
+    %{
+      schedule
+      | generation: generation,
+        token: generation,
+        oldest_pending_mono: oldest,
+        deadline: oldest + schedule.interval_ms
+    }
+  end
+
+  defp schedule_oldest(schedule, _oldest), do: schedule
+
   @spec matches?(t(), term()) :: boolean()
   def matches?(%__MODULE__{token: token}, candidate), do: not is_nil(token) and token == candidate
 end

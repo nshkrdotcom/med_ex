@@ -175,15 +175,19 @@ defmodule StandaloneOwner.RootOwner do
               )
           ])
 
-        case await_lock(port, "", System.monotonic_time(:millisecond) + 2_000) do
-          :ok ->
-            send(owner, {:guardian_ready, self(), tag, port})
-            guardian_ready(owner, monitor, tag, port)
+        activate_guardian(port, owner, monitor, tag)
+    end
+  end
 
-          {:error, reason} ->
-            if Port.info(port), do: Port.close(port)
-            send(owner, {:guardian_error, self(), tag, reason})
-        end
+  defp activate_guardian(port, owner, monitor, tag) do
+    case await_lock(port, "", System.monotonic_time(:millisecond) + 2_000) do
+      :ok ->
+        send(owner, {:guardian_ready, self(), tag, port})
+        guardian_ready(owner, monitor, tag, port)
+
+      {:error, reason} ->
+        if Port.info(port), do: Port.close(port)
+        send(owner, {:guardian_error, self(), tag, reason})
     end
   end
 
@@ -308,25 +312,29 @@ defmodule StandaloneOwner.RootOwner do
   defp trusted_path(root, uid, missing?) do
     paths = root |> Path.split() |> Enum.scan(&Path.join(&2, &1))
 
-    valid =
-      Enum.all?(paths, fn path ->
-        case File.lstat(path) do
-          {:error, :enoent} ->
-            missing?
+    if Enum.all?(paths, &trusted_directory?(&1, root, uid, missing?)),
+      do: :ok,
+      else: {:error, :untrusted_root}
+  end
 
-          {:ok, %{type: :directory, uid: owner, mode: mode}} ->
-            if path == root,
-              do: owner == uid and (mode &&& 0o022) == 0,
-              else:
-                owner in [0, uid] and
-                  ((mode &&& 0o022) == 0 or (owner == 0 and (mode &&& 0o1000) != 0))
+  defp trusted_directory?(path, root, uid, missing?) do
+    case File.lstat(path) do
+      {:error, :enoent} ->
+        missing?
 
-          _ ->
-            false
-        end
-      end)
+      {:ok, %{type: :directory, uid: owner, mode: mode}} ->
+        trusted_permissions?(path == root, owner, uid, mode)
 
-    if valid, do: :ok, else: {:error, :untrusted_root}
+      _ ->
+        false
+    end
+  end
+
+  defp trusted_permissions?(true, owner, uid, mode),
+    do: owner == uid and (mode &&& 0o022) == 0
+
+  defp trusted_permissions?(false, owner, uid, mode) do
+    owner in [0, uid] and ((mode &&& 0o022) == 0 or (owner == 0 and (mode &&& 0o1000) != 0))
   end
 
   defp lock_path(root), do: Path.join(root, ".capture-root.lock")
