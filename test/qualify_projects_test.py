@@ -43,7 +43,7 @@ printf '%s\\n' "$name $*" >> "$TRACE"
         architecture.chmod(0o755)
         self.env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}",
                         REAL_PYTHON=sys.executable, TRACE=str(self.trace),
-                        MEDEX_RECEIPT_VECTORS=str(SOURCE / "core/med_core/test/fixtures/receipt_vectors_v2.json"))
+                        MEDEX_RECEIPT_VECTORS=str(SOURCE / "core/med_core/test/fixtures/receipt_vectors_v3.json"))
 
     def run_dispatch(self, *args, failure=""):
         result = subprocess.run(["bash", "build_support/qualify_projects.sh", *args],

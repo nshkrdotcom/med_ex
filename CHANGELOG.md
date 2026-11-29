@@ -5,6 +5,41 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-11-28
+
+### Current contract and explicit effects
+
+- Implement architectural design revision 4 and SDK API 3 with current-only v3
+  journal/index language. Remove the Fabric RPC codec and all accepted fields
+  from durable receipts; retain unchanged MEX1/MEJ1 byte framing/hash domains.
+- Separate pure Staged, nine-field Receipt and terminal-recorded Closed values.
+  Remove writer timers, implicit flushes and stage-path durable mutations.
+  Add explicit discard/retire and a pure owner CheckpointSchedule.
+- Enforce distinct absolute admission and outcome deadlines; preserve admitted
+  effects through caller/owner loss and require actual quiescence before reuse.
+- Add strong descriptor/typed-value binding, exact nested shapes, contextual
+  unknown values, canonical uint64 parsing, bounded exact clocks and padded WAVs.
+- Account for group encoding incrementally and conservatively reserve next-frame
+  headroom. Bound aggregate imported history and preserve ordinary and
+  terminal-only closure capacity before source admission.
+- Separate read-only recovery, confirmed surviving prefixes, independently
+  reconciled terminal indexes and generic verified segment reads. Prepare exact
+  successor imports outside host SQL before authorized identity publication.
+
+### Independent consumption and qualification
+
+- Ship a standalone public-package owner with recorded stereo input, event-only
+  values, explicit timers, replay/recovery and verified WAV export.
+- Add one current golden corpus consumed by Elixir and independent Python/Node
+  checks, including BigInt, MEJ1 chains, objects, gaps, receipts and odd WAV data.
+- Add an independent current-format artifact/WAV reader and bounded ordering
+  model under qualification; neither becomes runtime architecture.
+- Replace obsolete fixtures/tests and public API inventory, update composition,
+  package requirements and all current integration/release guides.
+- Coordinate Opus 0.4.0 and Fabric 0.4.0 while retaining RTC 0.3.0 unchanged.
+  Genuine dependency resolution, candidate Weld, Elixir/static/runtime gates and
+  complete installed/fault/soak qualification remain required before release.
+
 ## [0.4.0] - 2026-11-26
 
 ### Breaking changes
@@ -127,3 +162,5 @@ for provider configuration.
 [0.2.1]: https://github.com/nshkrdotcom/med_ex/compare/med_ex-v0.2.0...med_ex-v0.2.1
 [0.2.0]: https://github.com/nshkrdotcom/med_ex/compare/med_ex-v0.1.0...med_ex-v0.2.0
 [0.1.0]: https://github.com/nshkrdotcom/med_ex/releases/tag/med_ex-v0.1.0
+
+[0.5.0]: https://github.com/nshkrdotcom/med_ex/compare/med_ex-v0.4.0...med_ex-v0.5.0

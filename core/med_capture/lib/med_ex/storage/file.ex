@@ -22,7 +22,7 @@ defmodule MedEx.Storage.File do
     Objects,
     Records,
     RecoveredPrefix,
-    Terminal,
+    Preflight,
     Transfer,
     Usage,
     VerifiedIndex
@@ -34,9 +34,18 @@ defmodule MedEx.Storage.File do
   @impl true
   def open(opts) do
     dir = Keyword.fetch!(opts, :artifact_dir)
+    journal_id = prepared_journal_id(opts[:predecessor]) || Objects.nonce()
 
-    case root_ownership(dir, opts[:root_owner]) do
-      {:ok, ownership} -> open_owned(dir, Keyword.put(opts, :ownership, ownership))
+    with {:ok, plan} <- Preflight.run(Keyword.put(opts, :journal_id, journal_id)),
+         {:ok, ownership} <- root_ownership(dir, opts[:root_owner]) do
+      open_owned(
+        dir,
+        opts
+        |> Keyword.put(:ownership, ownership)
+        |> Keyword.put(:limits, plan.limits)
+        |> Keyword.put(:_journal_id, journal_id)
+      )
+    else
       {:error, reason} -> {:error, {:not_committed, reason}}
     end
   end
@@ -85,18 +94,20 @@ defmodule MedEx.Storage.File do
 
     with :ok <- StreamSpec.validate(spec),
          true <- ContractRules.id?(fence),
-         :ok <- create_dir(dir),
+         :ok <- admit_before(opts[:admit_by]),
+         :ok <- create_attempt_dir(dir, opts[:predecessor]),
          {:ok, old, imported} <-
            prepare_import(dir, spec, fence, opts[:predecessor], opts[:limits]),
          header =
            Serialization.to_map(%{
              type: "identity",
-             schema: "medex.journal.v2",
+             schema: "medex.journal.v3",
              stream: spec,
              fence: fence,
-             journal_id: Objects.nonce(),
+             journal_id: opts[:_journal_id],
              predecessor: imported
            }),
+         :ok <- admit_prepared_identity(opts[:predecessor], opts[:admit_by]),
          {:ok, fd} <- :file.open(Path.join(dir, @journal), [:raw, :binary, :write, :exclusive]) do
       s = %{
         dir: dir,
@@ -124,9 +135,9 @@ defmodule MedEx.Storage.File do
              :ok <- Objects.sync_directory(s.dir),
              do: {:ok, next, receipt}
       rescue
-        _ -> {:error, {:outcome_unknown, :storage_exception}}
+        _ -> {:error, {:unknown, :storage_exception}}
       catch
-        _, _ -> {:error, {:outcome_unknown, :storage_exception}}
+        _, _ -> {:error, {:unknown, :storage_exception}}
       end
 
     case result do
@@ -138,6 +149,14 @@ defmodule MedEx.Storage.File do
         result
     end
   end
+
+  defp create_attempt_dir(_dir, %RecoveredPrefix{provenance: %{prepared_successor: _}}), do: :ok
+  defp create_attempt_dir(dir, _), do: create_dir(dir)
+
+  defp admit_prepared_identity(%RecoveredPrefix{provenance: %{prepared_successor: _}}, cutoff),
+    do: admit_before(cutoff)
+
+  defp admit_prepared_identity(_, _), do: :ok
 
   defp create_dir(dir) do
     with :ok <- ensure_dir(dir),
@@ -170,8 +189,130 @@ defmodule MedEx.Storage.File do
         digest: Journal.zero(),
         terminal: nil,
         terminal_reason: nil,
-        predecessor: header["predecessor"]
+        predecessor: typed_predecessor(header["predecessor"])
     }
+  end
+
+  defp typed_predecessor(raw) do
+    {:ok, value} = Serialization.predecessor(raw)
+    value
+  end
+
+  @doc "Prepare immutable successor dependencies outside host authority locks; publishes no journal identity."
+  def prepare_successor(dir, opts) when is_binary(dir) and is_list(opts) do
+    if preparation_options?(opts),
+      do: prepare_successor_validated(dir, opts),
+      else: {:error, :invalid_preparation_options}
+  end
+
+  def prepare_successor(_, _), do: {:error, :invalid_preparation_options}
+
+  defp prepare_successor_validated(dir, opts) do
+    timeout = Keyword.get(opts, :timeout, 30_000)
+
+    if is_integer(timeout) and timeout in 1..300_000 and
+         is_struct(opts[:predecessor], RecoveredPrefix) do
+      bounded([timeout: timeout, _mode: :effect], fn ->
+        with {:ok, ownership} <- root_ownership(dir, opts[:root_owner]),
+             {:ok, plan} <- Preflight.run(opts),
+             true <- acquire(dir) do
+          try do
+            with :ok <- create_dir(dir),
+                 false <- File.exists?(Path.join(dir, @journal)),
+                 {:ok, view, imported} <-
+                   prepare_import(
+                     dir,
+                     opts[:stream],
+                     opts[:fence],
+                     opts[:predecessor],
+                     plan.limits
+                   ),
+                 :ok <- Objects.sync_directory(dir),
+                 {:ok, ^ownership} <- root_ownership(dir, opts[:root_owner]),
+                 {:ok, stamp} <- directory_stamp(dir) do
+              prepared = %{
+                dir: Path.expand(dir),
+                fence: opts[:fence],
+                stream: opts[:stream],
+                root: ownership,
+                stamp: stamp,
+                view: view,
+                imported: imported,
+                journal_id: Objects.nonce(),
+                token: make_ref()
+              }
+
+              prior = opts[:predecessor]
+
+              {:ok,
+               %{prior | provenance: Map.put(prior.provenance, :prepared_successor, prepared)}}
+            else
+              true -> {:error, :attempt_exists}
+              error -> error
+            end
+          after
+            release(dir)
+          end
+        else
+          false -> {:error, :writer_active}
+          error -> error
+        end
+      end)
+    else
+      {:error, :invalid_preparation_options}
+    end
+  end
+
+  defp preparation_options?(opts) do
+    allowed = [
+      :owner,
+      :stream,
+      :fence,
+      :artifact_dir,
+      :root_owner,
+      :limits,
+      :predecessor,
+      :terminal_only,
+      :admit_by,
+      :wait_until,
+      :timeout
+    ]
+
+    Keyword.keyword?(opts) and length(opts) == length(Enum.uniq_by(opts, &elem(&1, 0))) and
+      Enum.all?(Keyword.keys(opts), &(&1 in allowed))
+  end
+
+  defp prepared_journal_id(%RecoveredPrefix{
+         provenance: %{prepared_successor: %{journal_id: id}}
+       }), do: id
+
+  defp prepared_journal_id(_), do: nil
+
+  defp directory_stamp(dir) do
+    with {:ok, %{type: :directory} = stat} <- File.lstat(dir) do
+      {:ok, Map.take(stat, [:inode, :major_device, :minor_device, :mtime, :ctime, :uid, :mode])}
+    end
+  end
+
+  defp prepare_import(
+         dir,
+         spec,
+         fence,
+         %RecoveredPrefix{receipt: receipt, provenance: %{prepared_successor: prepared}},
+         _limits
+       ) do
+    with true <- is_reference(prepared.token),
+         true <-
+           {Path.expand(dir), spec, fence} == {prepared.dir, prepared.stream, prepared.fence},
+         true <- Receipt.exact_prefix?(receipt, Records.receipt(prepared.view)),
+         {:ok, root} <- root_ownership(dir, prepared.root.owner),
+         true <- root == prepared.root,
+         {:ok, stamp} <- directory_stamp(dir),
+         true <- stamp == prepared.stamp do
+      {:ok, prepared.view, prepared.imported}
+    else
+      _ -> {:error, :stale_prepared_successor}
+    end
   end
 
   defp prepare_import(_dir, spec, fence, nil, _limits),
@@ -218,8 +359,10 @@ defmodule MedEx.Storage.File do
            "size" => Integer.to_string(size),
            "receipt" => Serialization.to_map(Records.receipt(view))
          },
-         {:ok, copy} <- load_import(dir, spec, fence, imported, 0) do
-      {:ok, copy, imported}
+         :ok <- Objects.sync_directory(dir) do
+      # These exact predecessor bytes and all logical occurrences were already
+      # verified above. Copying links cannot trigger a second ancestor scan.
+      {:ok, %{view | prefixes: Map.put(view.prefixes, key, size)}, imported}
     else
       false -> {:error, :predecessor_mismatch}
       error -> error
@@ -228,11 +371,18 @@ defmodule MedEx.Storage.File do
 
   defp duplicate_objects(view, old, dir) do
     objects =
-      Enum.map(view.segments, &{&1.key, &1.byte_size, &1.sha256}) ++
-        Enum.map(view.prefixes, fn {key, size} -> {key, size, String.slice(key, 0, 64)} end)
+      (Enum.map(view.segments, &{&1.key, &1.byte_size, &1.sha256}) ++
+         Enum.map(view.prefixes, fn {key, size} -> {key, size, String.slice(key, 0, 64)} end))
+      |> Enum.uniq()
 
     Enum.reduce_while(objects, :ok, fn {key, size, sha}, :ok ->
-      case Objects.link(Path.join(old, key), Path.join(dir, key), size, sha) do
+      destination = Path.join(dir, key)
+
+      result =
+        with :ok <- Objects.link(Path.join(old, key), destination, size, sha),
+             do: sync_recovered(destination)
+
+      case result do
         :ok -> {:cont, :ok}
         error -> {:halt, error}
       end
@@ -240,27 +390,26 @@ defmodule MedEx.Storage.File do
   end
 
   @impl true
-  def commit_batch(s, event) do
-    case ensure_current(s) do
-      :ok -> transfer_result(s, fn -> commit(s, event) end)
-      {:error, reason} -> %Transfer{handle: s, result: {:error, {:outcome_unknown, reason}}}
-    end
+  def commit_batch(s, event, admit_by) do
+    transfer_result(s, fn -> commit(s, event, admit_by) end)
   end
 
-  defp commit(s, {:frames, frames}) when is_list(frames) and length(frames) in 1..16 do
-    {record, bytes, segment} = Records.chunk_record(frames)
-
-    with {:ok, view} <- Records.apply_record(s.view, record, fn _ -> {:ok, bytes} end),
-         :ok <- Objects.install(s.dir, segment.key, bytes, s.hook),
+  defp commit(s, {:group, group}, admit_by) do
+    with {:ok, record, bytes, segment} <- Records.assemble(group),
+         {:ok, view} <- Records.commit_group(s.view, group, segment),
+         :ok <- admit_current(s, admit_by),
+         :ok <- Objects.install(s.dir, segment.key, bytes, s.hook, segment.sha256),
          do: append(s, record, view)
   end
 
-  defp commit(s, {:gap, gap}) do
+  defp commit(s, {:gap, gap}, admit_by) do
     record = Serialization.to_map(%{type: "gap", gap: gap})
-    with {:ok, view} <- Records.apply_record(s.view, record, nil), do: append(s, record, view)
+
+    with {:ok, view} <- Records.apply_record(s.view, record, nil),
+         do: append(s, record, view, admit_by)
   end
 
-  defp commit(_, _), do: {:error, {:not_committed, :invalid_batch}}
+  defp commit(_, _, _), do: {:error, {:not_committed, :invalid_batch}}
 
   defp transfer_result(s, operation) do
     case operation.() do
@@ -270,37 +419,50 @@ defmodule MedEx.Storage.File do
       {:ok, next, value} ->
         %Transfer{handle: next, result: {:ok, value}}
 
-      {:error, {kind, _} = reason} when kind in [:not_committed, :outcome_unknown] ->
+      {:error, {kind, _} = reason} when kind in [:not_committed, :unknown] ->
         %Transfer{handle: s, result: {:error, reason}}
 
       {:error, reason} ->
         %Transfer{handle: s, result: {:error, {:not_committed, reason}}}
 
       _ ->
-        %Transfer{handle: s, result: {:error, {:outcome_unknown, :invalid_storage_result}}}
+        %Transfer{handle: s, result: {:error, {:unknown, :invalid_storage_result}}}
     end
   rescue
-    _ -> %Transfer{handle: s, result: {:error, {:outcome_unknown, :storage_exception}}}
+    _ -> %Transfer{handle: s, result: {:error, {:unknown, :storage_exception}}}
   catch
-    _, _ -> %Transfer{handle: s, result: {:error, {:outcome_unknown, :storage_exception}}}
+    _, _ -> %Transfer{handle: s, result: {:error, {:unknown, :storage_exception}}}
   end
 
-  defp append(s, record, view) do
+  defp append(s, record, view, admit_by \\ nil) do
     gen = s.view.generation + 1
     {envelope, digest} = Journal.envelope(gen, s.view.digest, record)
     offset = s.offset + IO.iodata_length(envelope)
 
     with :ok <- ensure_current(s),
-         true <- offset <= s.limits.journal_bytes and gen <= s.limits.generations,
+         true <-
+           s.view.aggregate_journal_bytes + IO.iodata_length(envelope) <= s.limits.journal_bytes and
+             s.view.aggregate_generations + 1 <= s.limits.generations and
+             s.view.index_bytes + Records.index_growth(record, s.view.cursor.stream) <=
+               s.limits.index_bytes,
+         :ok <- admit_if_unstarted(admit_by),
          :ok <- s.hook.(:before_journal_append) do
       with :ok <- :file.write(s.fd, envelope),
            :ok <- s.hook.(:after_journal_append),
            :ok <- :file.sync(s.fd),
            :ok <- s.hook.(:after_journal_sync) do
-        view = %{view | generation: gen, digest: digest}
+        view = %{
+          view
+          | generation: gen,
+            digest: digest,
+            aggregate_generations: s.view.aggregate_generations + 1,
+            aggregate_journal_bytes: s.view.aggregate_journal_bytes + IO.iodata_length(envelope),
+            index_bytes: s.view.index_bytes + Records.index_growth(record, s.view.cursor.stream)
+        }
+
         {:ok, %{s | view: view, offset: offset}, Records.receipt(view)}
       else
-        {:error, reason} -> {:error, {:outcome_unknown, reason}}
+        {:error, reason} -> {:error, {:unknown, reason}}
       end
     else
       false -> {:error, {:not_committed, :journal_limit}}
@@ -316,8 +478,11 @@ defmodule MedEx.Storage.File do
       raw_bytes: s.view.byte_total,
       frame_count: map_size(s.view.frames),
       span_count: s.view.span_count,
-      journal_bytes: s.offset,
-      journal_generation: s.view.generation
+      journal_bytes: s.view.aggregate_journal_bytes,
+      journal_generation: s.view.generation,
+      aggregate_generations: s.view.aggregate_generations,
+      index_bytes: s.view.index_bytes,
+      predecessor_depth: map_size(s.view.prefixes)
     }
 
   @impl true
@@ -344,14 +509,11 @@ defmodule MedEx.Storage.File do
   end
 
   @impl true
-  def seal(s, terminal, reason) do
-    case ensure_current(s) do
-      :ok -> transfer_result(s, fn -> seal_current(s, terminal, reason) end)
-      {:error, reason} -> %Transfer{handle: s, result: {:error, {:outcome_unknown, reason}}}
-    end
+  def seal(s, terminal, reason, admit_by) do
+    transfer_result(s, fn -> seal_current(s, terminal, reason, admit_by) end)
   end
 
-  defp seal_current(s, terminal, reason) do
+  defp seal_current(s, terminal, reason, admit_by) do
     record =
       case {terminal, reason} do
         {:failed, %{conflict: facts}} ->
@@ -363,33 +525,13 @@ defmodule MedEx.Storage.File do
       |> Serialization.to_map()
 
     with {:ok, view} <- Records.apply_record(s.view, record, nil),
-         {:ok, committed, receipt} <- append(s, record, view) do
-      opts = [
-        stream: view.cursor.stream,
-        fence: view.fence,
-        known_receipt: receipt,
-        root_owner: s.ownership.owner
-      ]
-
-      result =
-        with {:ok, recovered} <- recover_locked(s.dir, opts),
-             true <- recovered.index == Records.index(committed.view),
-             :ok <- s.hook.(:before_index_install),
-             :ok <- install_index(s.dir, recovered.index, s.hook),
-             :ok <- s.hook.(:after_index_install),
-             {:ok, verified} <- verify_installed_index(s.dir, opts, recovered),
-             {:ok, final} <-
-               Receipt.terminal_receipt(verified.index, verified, Records.receipt(s.view)) do
-          {:ok, %Terminal{index: verified.index, receipt: final, recovered: verified}}
-        else
-          _ -> {:error, {:outcome_unknown, :unverified_terminal}}
-        end
-
-      # Adoption of the updated handle is independent of terminal validation.
-      case result do
-        {:ok, terminal_result} -> {:ok, committed, terminal_result}
-        error -> %Transfer{handle: committed, result: error}
-      end
+         {:ok, committed, receipt} <- append(s, record, view, admit_by) do
+      {:ok, committed,
+       %MedEx.Closed{
+         receipt: receipt,
+         status: terminal,
+         reason: if(is_map(reason), do: "duplicate_conflict", else: reason)
+       }}
     end
   end
 
@@ -399,11 +541,18 @@ defmodule MedEx.Storage.File do
   defp reconcile_locked(dir, opts) do
     with {:ok, result} <- recover_locked(dir, opts),
          true <- result.terminal_recorded,
-         {:ok, _} <- root_ownership(dir, opts[:root_owner]),
-         :ok <- install_index(dir, result.index, fn _ -> :ok end),
-         {:ok, verified} <- verify_installed_index(dir, opts, result),
-         true <- verified.index_status == :installed do
-      {:ok, verified}
+         :ok <- confirm_barriers(dir, result, opts),
+         {:ok, _} <- root_ownership(dir, opts[:root_owner]) do
+      # Once installation starts a failed/late result cannot assert that no
+      # immutable index was published. Retain the gate until actual quiescence.
+      with :ok <- install_index(dir, result.index, fn _ -> :ok end),
+           {:ok, verified} <- verify_installed_index(dir, opts, result),
+           true <- verified.index_status == :installed do
+        {:ok, verified}
+      else
+        {:error, reason} -> {:error, {:unknown, reason}}
+        _ -> {:error, {:unknown, :index_not_verified}}
+      end
     else
       false -> {:error, :missing_terminal}
       error -> error
@@ -423,18 +572,66 @@ defmodule MedEx.Storage.File do
 
   defp install_index(dir, index, hook) do
     bytes = Serialization.bytes(index)
-    Objects.install(dir, Serialization.sha256(bytes) <> ".index.mej1", bytes, hook)
+    digest = Serialization.sha256(bytes)
+    Objects.install(dir, digest <> ".index.mej1", bytes, hook, digest)
   end
 
   @doc "Read a validated prefix and reconcile any previously acknowledged generation. Never truncates or appends."
   def recover(dir, opts), do: recovery_call(dir, opts, &recover_locked/2)
 
+  @doc "Verify and establish surviving object/prefix barriers before journal and directory sync."
+  def confirm_prefix(dir, opts), do: recovery_call(dir, opts, &confirm_locked/2)
+
+  defp confirm_locked(dir, opts) do
+    with {:ok, recovered} <- recover_locked(dir, opts),
+         :ok <- confirm_barriers(dir, recovered, opts) do
+      {:ok, %{recovered | provenance: Map.put(recovered.provenance, :durability, :confirmed)}}
+    end
+  end
+
+  defp confirm_barriers(dir, recovered, opts) do
+    with {:ok, ownership} <- root_ownership(dir, opts[:root_owner]),
+         true <- ownership.token == recovered.provenance.root_token,
+         :ok <- sync_dependencies(dir, recovered.provenance),
+         :ok <- Objects.sync_directory(dir),
+         :ok <- sync_recovered(Path.join(dir, @journal)),
+         :ok <- Objects.sync_directory(dir),
+         {:ok, ^ownership} <- root_ownership(dir, opts[:root_owner]) do
+      :ok
+    else
+      _ -> {:error, {:unknown, :durability_barrier_failed}}
+    end
+  end
+
+  defp sync_dependencies(dir, provenance) do
+    keys = Enum.map(provenance.segments, & &1.key) ++ Map.keys(provenance.prefixes)
+
+    Enum.reduce_while(Enum.uniq(keys), :ok, fn key, :ok ->
+      case sync_recovered(Path.join(dir, key)) do
+        :ok -> {:cont, :ok}
+        error -> {:halt, error}
+      end
+    end)
+  end
+
+  @doc false
+  def recover_internal(dir, opts, acquired_hook) when is_function(acquired_hook, 1) do
+    if recovery_options?(opts) do
+      bounded(Keyword.put(opts, :_mode, :read), fn ->
+        with_quiescence(dir, fn ->
+          acquired_hook.(:quiescence_acquired)
+          recover_locked(dir, opts)
+        end)
+      end)
+    else
+      {:error, :invalid_recovery_options}
+    end
+  end
+
   defp recovery_call(dir, opts, operation) when is_binary(dir) and is_list(opts) do
     if recovery_options?(opts) do
-      hook =
-        if Code.ensure_loaded?(ExUnit), do: Process.get({__MODULE__, :recovery_hook}), else: nil
-
-      bounded(opts, fn -> recover_quiescent(dir, opts, operation, hook) end)
+      mode = if operation == (&recover_locked/2), do: :read, else: :effect
+      bounded(Keyword.put(opts, :_mode, mode), fn -> recover_quiescent(dir, opts, operation) end)
     else
       {:error, :invalid_recovery_options}
     end
@@ -445,7 +642,7 @@ defmodule MedEx.Storage.File do
   defp recovery_options?(opts) do
     Keyword.keyword?(opts) and recovery_keys?(opts) and
       is_integer(Keyword.get(opts, :timeout, 30_000)) and
-      Keyword.get(opts, :timeout, 30_000) in 1..30_000 and required_recovery_keys?(opts)
+      Keyword.get(opts, :timeout, 30_000) in 1..300_000 and required_recovery_keys?(opts)
   end
 
   defp recovery_keys?(opts) do
@@ -460,12 +657,8 @@ defmodule MedEx.Storage.File do
       Keyword.has_key?(opts, :root_owner)
   end
 
-  defp recover_quiescent(dir, opts, operation, hook) do
-    with_quiescence(dir, fn ->
-      if is_function(hook, 1), do: hook.(:quiescence_acquired)
-      operation.(dir, opts)
-    end)
-  end
+  defp recover_quiescent(dir, opts, operation),
+    do: with_quiescence(dir, fn -> operation.(dir, opts) end)
 
   defp bounded(opts, op) do
     # On deadline let a blocked OS operation finish under its original lock.
@@ -477,9 +670,12 @@ defmodule MedEx.Storage.File do
     try do
       receive do
         {^token, result} -> result
-        {:DOWN, ^monitor, :process, ^worker, reason} -> {:error, {:outcome_unknown, reason}}
+        {:DOWN, ^monitor, :process, ^worker, reason} -> {:error, {:unknown, reason}}
       after
-        Keyword.get(opts, :timeout, 30_000) -> {:error, {:outcome_unknown, :timeout}}
+        Keyword.get(opts, :timeout, 30_000) ->
+          if opts[:_mode] == :read,
+            do: {:error, {:read_failed, :timeout}},
+            else: {:error, {:unknown, :timeout}}
       end
     after
       :erlang.unalias(reply_to)
@@ -495,12 +691,10 @@ defmodule MedEx.Storage.File do
          :ok <- StreamSpec.validate(stream),
          true <- ContractRules.id?(fence),
          :ok <- known_receipt(opts[:known_receipt]),
-         {:ok, view, _, torn} <-
+         {:ok, view, complete_size, torn} <-
            read_journal(dir, @journal, stream, fence, opts[:known_receipt], 0),
-         :ok <- sync_recovered(Path.join(dir, @journal)),
-         :ok <- Objects.sync_directory(dir),
          index = Records.index(view),
-         :ok <- StreamIndex.validate(index),
+         :ok <- validate_optional_index(index),
          {:ok, digest} <- installed_index(dir, view, index) do
       receipt = Records.receipt(view)
 
@@ -525,7 +719,15 @@ defmodule MedEx.Storage.File do
            root_token: ownership.token,
            predecessor: view.predecessor,
            prefixes: view.prefixes,
-           journal_bytes: byte_size_journal(dir)
+           journal_bytes: view.aggregate_journal_bytes,
+           complete_journal_bytes: complete_size,
+           aggregate_generations: view.aggregate_generations,
+           raw_bytes: view.byte_total,
+           frame_count: map_size(view.frames),
+           span_count: view.span_count,
+           index_bytes: view.index_bytes,
+           segments: view.segments,
+           durability: :unconfirmed
          }
        }}
     else
@@ -537,13 +739,18 @@ defmodule MedEx.Storage.File do
   defp known_receipt(nil), do: :ok
 
   defp known_receipt(receipt) do
-    if Receipt.durable?(receipt), do: :ok, else: {:error, :not_durable_receipt}
+    case Receipt.parse(receipt) do
+      {:ok, _} -> :ok
+      _ -> {:error, :invalid_receipt}
+    end
   end
 
-  defp byte_size_journal(dir), do: File.stat!(Path.join(dir, @journal)).size
+  defp validate_optional_index(nil), do: :ok
+  defp validate_optional_index(index), do: StreamIndex.validate(index)
 
   defp sync_recovered(path) do
-    with {:ok, fd} <- :file.open(path, [:raw, :read]) do
+    with {:ok, %{type: :regular}} <- File.lstat(path),
+         {:ok, fd} <- :file.open(path, [:raw, :read]) do
       try do
         :file.sync(fd)
       after
@@ -580,19 +787,45 @@ defmodule MedEx.Storage.File do
     end
   end
 
-  defp read_journal(dir, key, spec, fence, known, depth) do
-    step = fn record, gen, digest, {view, seen} ->
-      with {:ok, next} <- interpret(dir, spec, fence, record, gen, view, depth) do
-        next = %{next | generation: gen, digest: digest}
-        matches = seen or Receipt.exact_prefix?(known, Records.receipt(next))
-        {:ok, {next, matches}}
-      end
-    end
+  defp read_journal(dir, key, spec, fence, known, depth, charged \\ 0, expected \\ nil) do
+    path = Path.join(dir, key)
 
-    case Journal.fold(Path.join(dir, key), {nil, is_nil(known)}, step) do
-      {:ok, {nil, _}, _, _} -> {:error, :missing_identity}
-      {:ok, {_, false}, _, _} -> {:error, :unverified_receipt}
-      {:ok, {s, true}, size, torn} -> {:ok, s, size, torn}
+    with {:ok, %{type: :regular, size: file_size}} <- File.lstat(path),
+         true <- file_size + charged <= RecordingLimits.maximum().journal_bytes do
+      step = fn record, gen, digest, {view, seen} ->
+        with {:ok, next} <-
+               interpret(dir, spec, fence, record, gen, view, depth, charged + file_size),
+             bytes = RecordingLimits.encoded_record_bytes(record),
+             growth = Records.index_growth(record, spec),
+             true <- next.aggregate_generations + 1 <= RecordingLimits.maximum().generations,
+             true <-
+               next.aggregate_journal_bytes + bytes <= RecordingLimits.maximum().journal_bytes,
+             true <- next.index_bytes + growth <= RecordingLimits.maximum().index_bytes do
+          next = %{
+            next
+            | generation: gen,
+              digest: digest,
+              aggregate_generations: next.aggregate_generations + 1,
+              aggregate_journal_bytes: next.aggregate_journal_bytes + bytes,
+              index_bytes: next.index_bytes + growth
+          }
+
+          matches = seen or Receipt.exact_prefix?(known, Records.receipt(next))
+          {:ok, {next, matches}}
+        else
+          false -> {:error, :aggregate_limit}
+          error -> error
+        end
+      end
+
+      case Journal.fold(path, {nil, is_nil(known)}, step, expected) do
+        {:ok, {nil, _}, _, _} -> {:error, :missing_identity}
+        {:ok, {_, false}, _, _} -> {:error, :unverified_receipt}
+        {:ok, {state, true}, size, torn} -> {:ok, state, size, torn}
+        error -> error
+      end
+    else
+      false -> {:error, :aggregate_limit}
       error -> error
     end
   rescue
@@ -613,7 +846,7 @@ defmodule MedEx.Storage.File do
          fence,
          %{
            "type" => "identity",
-           "schema" => "medex.journal.v2",
+           "schema" => "medex.journal.v3",
            "stream" => stored,
            "fence" => fence,
            "journal_id" => id,
@@ -621,11 +854,13 @@ defmodule MedEx.Storage.File do
          } = header,
          1,
          nil,
-         depth
+         depth,
+         charged
        )
        when map_size(header) == 6 do
     with true <- ContractRules.id?(id) and stored == Serialization.to_map(spec),
-         {:ok, old} <- load_import(dir, spec, fence, prev, depth) do
+         {:ok, old} <- load_import(dir, spec, fence, prev, depth, charged),
+         true <- is_nil(prev) or prev["receipt"]["journal_id"] != id do
       {:ok, reset(old, fence, header)}
     else
       false -> {:error, :identity_mismatch}
@@ -633,23 +868,30 @@ defmodule MedEx.Storage.File do
     end
   end
 
-  defp interpret(dir, _, _, record, gen, view, _) when gen > 1 and not is_nil(view),
+  defp interpret(dir, _, _, record, gen, view, _, _) when gen > 1 and not is_nil(view),
     do: Records.apply_record(view, record, &read_segment(dir, &1))
 
-  defp interpret(_, _, _, _, _, _, _), do: {:error, :identity_mismatch}
+  defp interpret(_, _, _, _, _, _, _, _), do: {:error, :identity_mismatch}
 
-  defp load_import(_, spec, fence, nil, _), do: {:ok, Records.initial(spec, fence)}
+  defp load_import(_, spec, fence, nil, _, _), do: {:ok, Records.initial(spec, fence)}
 
-  defp load_import(dir, spec, fence, %{"prefix" => key, "size" => count, "receipt" => raw}, depth)
-       when depth < @max_predecessors do
+  defp load_import(
+         dir,
+         spec,
+         fence,
+         %{"prefix" => key, "size" => count, "receipt" => raw} = imported,
+         depth,
+         charged
+       )
+       when depth < @max_predecessors and map_size(imported) == 3 do
     with <<hex::binary-size(64), ".prefix">> <- key,
          true <- ContractRules.digest?(hex),
          size = Serialization.integer!(count),
-         true <- size >= 1 and size <= RecordingLimits.maximum().journal_bytes,
+         true <- size >= 1 and size + charged <= RecordingLimits.maximum().journal_bytes,
          {:ok, known} <- Receipt.parse(raw),
          true <- known.fence != fence,
-         :ok <- Objects.verify(Path.join(dir, key), size, hex),
-         {:ok, view, ^size, false} <- read_journal(dir, key, spec, known.fence, known, depth + 1),
+         {:ok, view, ^size, false} <-
+           read_journal(dir, key, spec, known.fence, known, depth + 1, charged, {size, hex}),
          true <-
            Receipt.exact_prefix?(known, Records.receipt(view)) and
              view.terminal not in [:finished, :failed] do
@@ -660,7 +902,7 @@ defmodule MedEx.Storage.File do
     end
   end
 
-  defp load_import(_, _, _, _, _), do: {:error, :invalid_predecessor}
+  defp load_import(_, _, _, _, _, _), do: {:error, :invalid_predecessor}
 
   defp read_segment(dir, %SegmentRef{} = seg) do
     with :ok <- SegmentRef.validate(seg),
@@ -685,11 +927,11 @@ defmodule MedEx.Storage.File do
     end
   end
 
-  @doc "Load immutable index bytes once, bound to an authorized promoted manifest."
-  def read_verified_index(dir, digest, expected) when is_map(expected) do
+  @doc "Load immutable index bytes once, bound to the expected trusted technical identity."
+  def read_verified_index(dir, digest, expected)
+      when is_map(expected) and map_size(expected) == 7 do
     with true <-
-           ContractRules.digest?(digest) and expected[:index_digest] == digest and
-             ContractRules.digest?(expected[:manifest_digest]),
+           ContractRules.digest?(digest) and expected[:index_digest] == digest,
          {:ok, ownership} <- root_ownership(dir, expected[:root_owner]),
          path = Path.join(dir, digest <> ".index.mej1"),
          {:ok, bytes, stamp} <- read_index_bytes(path),
@@ -703,7 +945,6 @@ defmodule MedEx.Storage.File do
          artifact_dir: Path.expand(dir),
          index: index,
          index_digest: digest,
-         manifest_digest: expected.manifest_digest,
          segments: Map.new(index.segments, &{&1.first_sample, &1}),
          provenance: %{
            scope: :immutable_index,
@@ -723,10 +964,14 @@ defmodule MedEx.Storage.File do
 
   @doc "Read and verify exactly the requested indexed PCM bytes without replaying the journal."
   def read_verified_segment(%VerifiedIndex{} = verified, first_sample, expected)
-      when is_integer(first_sample) and first_sample >= 0 and is_map(expected) do
+      when map_size(verified) == 6 and is_map(verified.provenance) and is_map(verified.segments) and
+             is_struct(verified.index, StreamIndex) and is_integer(first_sample) and
+             first_sample >= 0 and
+             first_sample <= 0xFFFFFFFFFFFFFFFF and is_map(expected) and map_size(expected) == 7 do
     with true <-
-           verified.index_digest == expected[:index_digest] and
-             verified.manifest_digest == expected[:manifest_digest],
+           verified.index_digest == expected[:index_digest],
+         true <-
+           verified.provenance.scope == :immutable_index and map_size(verified.provenance) == 5,
          :ok <- index_identity(verified.index, expected),
          {:ok, owner} <- root_ownership(verified.artifact_dir, expected[:root_owner]),
          true <-
@@ -744,6 +989,9 @@ defmodule MedEx.Storage.File do
       :error -> {:error, :segment_not_found}
       error -> error
     end
+  rescue
+    _ in [ArgumentError, FunctionClauseError, KeyError, BadMapError] ->
+      {:error, :unverified_segment}
   end
 
   def read_verified_segment(_, _, _), do: {:error, :unverified_segment}
@@ -783,13 +1031,26 @@ defmodule MedEx.Storage.File do
 
   defp index_stamp(path) do
     with {:ok, %{type: :regular, size: size} = stat} <- File.lstat(path),
-         true <- size > 0 and size <= RecordingLimits.maximum().journal_bytes do
+         true <- size > 0 and size <= RecordingLimits.maximum().index_bytes do
       {:ok,
        Map.take(stat, [:size, :inode, :major_device, :minor_device, :mtime, :ctime, :uid, :mode])}
     else
       _ -> {:error, :invalid_index_file}
     end
   end
+
+  defp admit_current(s, cutoff) do
+    with :ok <- ensure_current(s), do: admit_before(cutoff)
+  end
+
+  defp admit_if_unstarted(nil), do: :ok
+  defp admit_if_unstarted(cutoff), do: admit_before(cutoff)
+
+  defp admit_before(cutoff) when is_integer(cutoff) do
+    if System.monotonic_time(:millisecond) < cutoff, do: :ok, else: {:error, :expired}
+  end
+
+  defp admit_before(_), do: {:error, :invalid_effect_options}
 
   defp ensure_current(s) do
     with true <- :atomics.get(s.retired, 1) == 0,

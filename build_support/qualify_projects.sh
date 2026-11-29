@@ -37,13 +37,13 @@ done
 root=$(pwd -P)
 source "$root/build_support/receipt_fixture.sh"
 if [[ "$mode" == sdk ]]; then
-  medex_receipt_fixture "$root/core/med_core/test/fixtures/receipt_vectors_v2.json"
+  medex_receipt_fixture "$root/core/med_core/test/fixtures/receipt_vectors_v3.json"
 else
   if ! "$fast" && [[ -e .mix_sources.json || -L .mix_sources.json ]]; then
     echo 'Release source gates require the default locked Fabric checkout.' >&2
     exit 2
   fi
-  medex_receipt_fixture "$root/../med_ex/core/med_core/test/fixtures/receipt_vectors_v2.json"
+  medex_receipt_fixture "$root/../med_ex/core/med_core/test/fixtures/receipt_vectors_v3.json"
 fi
 failures=0
 run() {

@@ -12,10 +12,11 @@ defmodule MedEx.FormatWavTest do
       assert {:ok,
               <<"RIFF", riff::little-32, "WAVEfmt ", 16::little-32, 1::little-16,
                 ^channels::little-16, ^rate::little-32, byte_rate::little-32, ^align::little-16,
-                ^bits::little-16, "data", ^bytes::little-32>>} =
+                ^bits::little-16, "data", ^bytes::little-32>>, pad} =
                Wav.header(encoding, channels, rate, bytes)
 
-      assert riff == 36 + bytes and byte_rate == rate * align
+      assert riff == 36 + bytes + rem(bytes, 2) and byte_rate == rate * align
+      assert pad == if(rem(bytes, 2) == 1, do: <<0>>, else: <<>>)
     end
   end
 
@@ -28,6 +29,7 @@ defmodule MedEx.FormatWavTest do
           [:s16le, 1, 0xFFFFFFFF, 2],
           [:s32le, 65_535, 1, 4],
           [:s16le, 1, 48_000, 0xFFFFFFFF],
+          [:s24le, 1, 48_000, 0xFFFFFFDB],
           [:s16le, 1, 48_000.0, 2]
         ] do
       assert {:error, :invalid_wav_projection} = apply(Wav, :header, args)

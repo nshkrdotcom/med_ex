@@ -5,6 +5,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-11-28
+
+### Breaking changes
+
+- Require consecutive positive u64 integer operation IDs, beginning at 1 for
+  each encoder incarnation. Old, skipped, string and invalid IDs are refused;
+  busy/known refusal consumes no ID.
+- Replace the lifetime ID MapSet and 100,000-operation ceiling with one last-ID
+  counter plus the existing single pending operation. Complete the maximum
+  u64 operation and retire instead of wrapping.
+- Remove production ExUnit/process-dictionary executable selection. Production
+  starts only the installed encoder; deterministic fixtures use explicit
+  test-only initialization.
+
+### Verification and preserved boundaries
+
+- Add constant-state admission regressions across 100,010 IDs and the exact
+  u64 exhaustion boundary, including busy and known refusal behavior.
+- Adapt owner/lifetime tests to integer IDs and explicit fixture startup.
+- Preserve native C framing, pinned libopus 1.5.2, actual codec-child cleanup,
+  owner authorization and monotonic startup/encode deadlines. RTC remains
+  independently released at 0.3.0 with no API or source change.
+
 ## [0.3.0] - 2026-11-26
 
 ### Breaking changes
@@ -56,6 +79,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Add the Membrane-backed Opus provider for 48 kHz mono PCM16LE preview.
 - Integrate with MedEx `~> 0.2.0`.
 
+[0.4.0]: https://github.com/nshkrdotcom/med_ex/compare/med_ex_opus-v0.3.0...med_ex_opus-v0.4.0
 [0.3.0]: https://github.com/nshkrdotcom/med_ex/compare/med_ex_opus-v0.2.1...med_ex_opus-v0.3.0
 [0.2.1]: https://github.com/nshkrdotcom/med_ex/compare/med_ex_opus-v0.2.0...med_ex_opus-v0.2.1
 [0.2.0]: https://github.com/nshkrdotcom/med_ex/compare/med_ex_opus-v0.1.0...med_ex_opus-v0.2.0

@@ -35,13 +35,13 @@ defmodule MedEx.Opus.ProviderTest do
     assert {:ok, pid} = Provider.start_link(owner: self())
 
     assert {:error, :not_owner} =
-             Task.async(fn -> Provider.offer(pid, "foreign", 0, pcm()) end) |> Task.await()
+             Task.async(fn -> Provider.offer(pid, 1, 0, pcm()) end) |> Task.await()
 
     assert {:error, :not_owner} = Task.async(fn -> Provider.stop(pid) end) |> Task.await()
-    assert {:error, :invalid_frame} = Provider.offer(pid, "bad", 0, <<1>>)
+    assert {:error, :invalid_frame} = Provider.offer(pid, 1, 0, <<1>>)
     assert {:error, :invalid_frame} = Provider.offer(pid, :unbounded_atom, 0, pcm())
-    assert :ok = Provider.offer(pid, "op", 9_007_199_254_740_993, pcm())
-    assert_receive {:med_ex_encoded, "op", 9_007_199_254_740_993, packet}, 2000
+    assert :ok = Provider.offer(pid, 1, 9_007_199_254_740_993, pcm())
+    assert_receive {:med_ex_encoded, 1, 9_007_199_254_740_993, packet}, 2000
     assert byte_size(packet) in 1..1275
     assert :ok = Provider.stop(pid)
     assert :ok = Provider.stop(pid)
@@ -68,8 +68,8 @@ defmodule MedEx.Opus.ProviderTest do
 
     assert status == 0, log
     {:ok, pid} = Provider.start_link(owner: self())
-    assert :ok = Provider.offer(pid, "tone", 0, pcm())
-    assert_receive {:med_ex_encoded, "tone", 0, packet}, 2000
+    assert :ok = Provider.offer(pid, 1, 0, pcm())
+    assert_receive {:med_ex_encoded, 1, 0, packet}, 2000
     file = Path.join(dir, "packet")
     File.write!(file, packet)
     assert {"", 0} = System.cmd(decoder, [file])

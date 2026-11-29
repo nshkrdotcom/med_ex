@@ -2,7 +2,7 @@ defmodule MedEx.PackageTest do
   use ExUnit.Case, async: true
 
   test "the base application owns the SDK, starts no worker" do
-    assert MedEx.Contract.api_revision() == 2
+    assert MedEx.Contract.api_revision() == 3
 
     for module <- [
           MedEx.StreamSpec,

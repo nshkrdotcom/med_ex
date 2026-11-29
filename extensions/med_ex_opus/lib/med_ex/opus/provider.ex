@@ -5,10 +5,11 @@ defmodule MedEx.Opus.Provider do
   `:ok` acknowledges admission, not encoding. The owner receives
   `{:med_ex_encoded, operation_id, source_sample, packet}` or
   `{:med_ex_encode_failed, operation_id, reason}`. A failed/uncertain pipeline is
-  retired. Operation IDs are bounded strings unique within the host peer session.
+  retired. Operation IDs are consecutive positive u64 integers in this encoder incarnation.
   Startup hello is bounded at 5 seconds with a 6-second outer OTP deadline.
   """
   use GenServer, restart: :temporary
+  alias MedEx.Opus.Operation
   @hello_timeout 5_000
   @start_timeout 6_000
   @encode_timeout 1_000
@@ -35,10 +36,8 @@ defmodule MedEx.Opus.Provider do
 
   def start_link(_), do: {:error, :invalid_owner_or_options}
 
-  defp executable do
-    override = if Code.ensure_loaded?(ExUnit), do: Process.get({__MODULE__, :executable})
-    override || Path.join(to_string(:code.priv_dir(:med_ex_opus)), "opus_encoder")
-  end
+  defp executable,
+    do: Path.join(to_string(:code.priv_dir(:med_ex_opus)), "opus_encoder")
 
   def offer(pid, id, sample, pcm) when is_pid(pid) do
     if frame?(id, sample, pcm) do
@@ -139,7 +138,7 @@ defmodule MedEx.Opus.Provider do
              caller_ref: caller_ref,
              port: port,
              pending: nil,
-             used: MapSet.new()
+             last_id: 0
            }}
 
         {:error, reason} ->
@@ -205,11 +204,11 @@ defmodule MedEx.Opus.Provider do
       not is_integer(deadline) or now() >= deadline ->
         {:reply, {:error, {:not_committed, :expired}}, s}
 
-      MapSet.member?(s.used, id) ->
-        {:reply, {:error, :operation_id_reused}, s}
+      s.last_id == 0xFFFFFFFFFFFFFFFF ->
+        {:stop, :normal, {:error, :operation_id_exhausted}, s}
 
-      MapSet.size(s.used) >= 100_000 ->
-        {:stop, :normal, {:error, :operation_limit}, s}
+      Operation.admit(s.last_id, false, id) != {:ok, id} ->
+        {:reply, {:error, :invalid_operation_id}, s}
 
       true ->
         encode(s, id, sample, pcm)
@@ -232,7 +231,7 @@ defmodule MedEx.Opus.Provider do
           deadline: now() + @encode_timeout
         }
 
-        {:reply, :ok, %{s | pending: pending, used: MapSet.put(s.used, id)}}
+        {:reply, :ok, %{s | pending: pending, last_id: id}}
 
       {:error, reason} ->
         {:stop, :normal, {:error, {:outcome_unknown, reason}}, s}
@@ -245,7 +244,8 @@ defmodule MedEx.Opus.Provider do
     if now() < pending.deadline and Process.alive?(s.owner) do
       Process.cancel_timer(pending.timer)
       send(s.owner, {:med_ex_encoded, pending.id, pending.sample, packet})
-      {:noreply, %{s | pending: nil}}
+      next = %{s | pending: nil}
+      if s.last_id == 0xFFFFFFFFFFFFFFFF, do: {:stop, :normal, next}, else: {:noreply, next}
     else
       {:stop, :normal, fail_pending(s, :encode_timeout)}
     end
@@ -309,7 +309,7 @@ defmodule MedEx.Opus.Provider do
   end
 
   defp operation_id?(id),
-    do: is_binary(id) and byte_size(id) in 1..96 and Regex.match?(~r/\A[A-Za-z0-9_-]+\z/, id)
+    do: is_integer(id) and id in 1..0xFFFFFFFFFFFFFFFF
 
   defp now, do: System.monotonic_time(:millisecond)
 end

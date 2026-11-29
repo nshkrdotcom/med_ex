@@ -866,13 +866,13 @@ defmodule MedEx.Build.EcosystemQC do
   defp fixture_identity(config) do
     path =
       System.get_env("MEDEX_RECEIPT_VECTORS") ||
-        Path.join(config.repos["med_ex"], "core/med_core/test/fixtures/receipt_vectors_v2.json")
+        Path.join(config.repos["med_ex"], "core/med_core/test/fixtures/receipt_vectors_v3.json")
 
     {:ok, %{type: :regular}} = File.lstat(path)
     bytes = File.read!(path)
     hash = Receipt.sha256(bytes)
 
-    unless hash == "00e4b87285b26e995f5f0e3bff01c3cce5a8f3c4701e41d9f3981b73a197901b",
+    unless hash == "36abb605ece072b8ad59e47c119975abb0c8bd17921605e707aac74e7d1adae7",
       do: raise("Receipt fixture hash differs")
 
     {Path.expand(path), hash}

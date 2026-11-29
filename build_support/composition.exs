@@ -15,9 +15,10 @@ groups = [
    [
      {"guides/stream_recording.md", "Streams, Storage, Clock, and Control"},
      {"guides/durability_and_guarantees.md", "Durability and Ordering Guarantees"},
-     {"guides/technical_contract.md", "Technical Contract and Revision 2"},
+     {"guides/technical_contract.md", "Technical Contract and Revision 3"},
      {"guides/host_integration.md", "Host Integration and Root Ownership"},
      {"guides/source_development.md", "Consumption, Extensions, and Verification"},
+     {"guides/current_format.md", "Current Binary and Typed Formats"},
      {"guides/releasing.md", "Coordinated Release"}
    ]},
   {"Horizon", [{"guides/product_horizon.md", "Medical-Device Product Horizon"}]},
@@ -34,7 +35,7 @@ extras = Enum.flat_map(groups, &elem(&1, 1))
   components: components,
   version_file: version_file,
   documents: Enum.map(extras, &elem(&1, 0)),
-  assets: ~w(assets),
+  assets: ~w(assets examples/standalone_owner),
   extras: extras,
   package: [
     name: "med_ex",

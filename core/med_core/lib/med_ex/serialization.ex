@@ -22,6 +22,8 @@ defmodule MedEx.Serialization do
   def sha256(bytes), do: :crypto.hash(:sha256, bytes) |> Base.encode16(case: :lower)
   def descriptor_ref(%StreamSpec{} = s), do: to_map(s) |> Map.delete("descriptor_ref") |> digest()
 
+  def to_map(%MedEx.Staged{}), do: raise(ArgumentError, "staging is not durable metadata")
+
   def to_map(%MedEx.Receipt{} = receipt), do: MedEx.Receipt.to_map(receipt)
 
   def to_map(%MeasurementEvent{} = e) do
@@ -53,6 +55,26 @@ defmodule MedEx.Serialization do
     |> to_map()
   end
 
+  # Control identity's scalar has the same explicit tagged integer/unknown
+  # domain as facts. A literal "unknown" remains a literal string.
+  def to_map(
+        %{
+          id: _,
+          fingerprint: _,
+          boot_id: _,
+          target: _,
+          generation: _,
+          expected_epoch: _,
+          value: value
+        } = command
+      )
+      when map_size(command) in [7, 8] do
+    command
+    |> Map.put(:value, scalar(value))
+    |> Enum.map(fn {key, item} -> {to_string(key), to_map(item)} end)
+    |> Map.new()
+  end
+
   def to_map(%{name: name, origin: origin, value: v} = fact) when map_size(fact) == 3 do
     %{"name" => name, "origin" => to_map(origin), "value" => scalar(v)}
   end
@@ -81,6 +103,10 @@ defmodule MedEx.Serialization do
   def unscalar!(%{"integer" => n} = v) when map_size(v) == 1, do: integer!(n)
   def unscalar!(v) when is_binary(v) or is_boolean(v), do: v
 
+  def status_event(bytes) when is_binary(bytes) do
+    with {:ok, map} <- CanonicalJSON.decode(bytes), do: status_event(map)
+  end
+
   def status_event(map) do
     event = %StatusEvent{
       schema_version: integer!(map["schema_version"]),
@@ -103,13 +129,18 @@ defmodule MedEx.Serialization do
       do: {:ok, event},
       else: {:error, :invalid_status}
   rescue
-    _ in [ArgumentError, FunctionClauseError, BadMapError] -> {:error, :invalid_status}
+    _ in [ArgumentError, FunctionClauseError, BadMapError, KeyError, Protocol.UndefinedError] ->
+      {:error, :invalid_status}
   end
 
   defp observed_interval!("unknown"), do: :unknown
 
   defp observed_interval!(%{"clock_id" => id, "earliest" => first, "latest" => last}),
     do: %{clock_id: id, earliest: integer!(first), latest: integer!(last)}
+
+  def segment_ref(bytes) when is_binary(bytes) do
+    with {:ok, map} <- CanonicalJSON.decode(bytes), do: segment_ref(map)
+  end
 
   def segment_ref(map) do
     segment = %SegmentRef{
@@ -129,7 +160,12 @@ defmodule MedEx.Serialization do
       do: {:ok, segment},
       else: {:error, :invalid_segment_ref}
   rescue
-    _ in [ArgumentError, FunctionClauseError, BadMapError] -> {:error, :invalid_segment_ref}
+    _ in [ArgumentError, FunctionClauseError, BadMapError, KeyError, Protocol.UndefinedError] ->
+      {:error, :invalid_segment_ref}
+  end
+
+  def stream_spec(bytes) when is_binary(bytes) do
+    with {:ok, map} <- CanonicalJSON.decode(bytes), do: stream_spec(map)
   end
 
   def stream_spec(map) do
@@ -164,6 +200,10 @@ defmodule MedEx.Serialization do
   end
 
   @doc "Restore a validated sparse event, preserving exact decimal and raw payload identity."
+  def measurement(bytes) when is_binary(bytes) do
+    with {:ok, map} <- CanonicalJSON.decode(bytes), do: measurement(map)
+  end
+
   def measurement(map) do
     e =
       struct!(MeasurementEvent,
@@ -218,6 +258,10 @@ defmodule MedEx.Serialization do
         )
     }
 
+  def integrity_span(bytes) when is_binary(bytes) do
+    with {:ok, map} <- CanonicalJSON.decode(bytes), do: integrity_span(map)
+  end
+
   def integrity_span(map) when is_map(map) do
     span = %MedEx.IntegritySpan{
       stream_id: map["stream_id"],
@@ -249,6 +293,10 @@ defmodule MedEx.Serialization do
 
   def integrity_span(_), do: {:error, :invalid_integrity_span}
 
+  def gap(bytes) when is_binary(bytes) do
+    with {:ok, map} <- CanonicalJSON.decode(bytes), do: gap(map)
+  end
+
   def gap(map) when is_map(map) do
     with {:ok, span} <- integrity_span(map["span"]) do
       gap = %{
@@ -259,7 +307,9 @@ defmodule MedEx.Serialization do
         irreversible: map["irreversible"]
       }
 
-      if to_map(gap) == map, do: {:ok, gap}, else: {:error, :invalid_gap}
+      if MedEx.ContractRules.gap?(gap) and to_map(gap) == map,
+        do: {:ok, gap},
+        else: {:error, :invalid_gap}
     end
   rescue
     _ in [ArgumentError, FunctionClauseError, BadMapError, KeyError] -> {:error, :invalid_gap}
@@ -267,11 +317,16 @@ defmodule MedEx.Serialization do
 
   def gap(_), do: {:error, :invalid_gap}
 
+  def stream_index(bytes) when is_binary(bytes) do
+    with {:ok, map} <- CanonicalJSON.decode(bytes), do: stream_index(map)
+  end
+
   def stream_index(map) when is_map(map) do
     with {:ok, stream} <- stream_spec(map["stream"]),
          {:ok, segments} <- parse_list(map["segments"], &segment_ref/1),
          {:ok, spans} <- parse_list(map["spans"], &integrity_span/1),
-         {:ok, gaps} <- parse_list(map["gaps"], &gap/1) do
+         {:ok, gaps} <- parse_list(map["gaps"], &gap/1),
+         {:ok, predecessor} <- predecessor(map["predecessor"]) do
       index = %MedEx.StreamIndex{
         schema_version: integer!(map["schema_version"]),
         stream: stream,
@@ -286,7 +341,7 @@ defmodule MedEx.Serialization do
         journal_digest: map["journal_digest"],
         next_sequence: integer!(map["next_sequence"]),
         next_sample: integer!(map["next_sample"]),
-        predecessor: map["predecessor"]
+        predecessor: predecessor
       }
 
       if MedEx.StreamIndex.validate(index) == :ok and to_map(index) == map,
@@ -314,6 +369,37 @@ defmodule MedEx.Serialization do
   end
 
   defp parse_list(_, _), do: {:error, :invalid_list}
+
+  @doc "Canonical unsigned decimal scalar, bounded to uint64; never converts a JSON number."
+  def parse_uint64(value) when is_binary(value) and byte_size(value) in 1..20 do
+    case Integer.parse(value) do
+      {n, ""} when n >= 0 and n <= 0xFFFFFFFFFFFFFFFF ->
+        if Integer.to_string(n) == value, do: {:ok, n}, else: {:error, :invalid_uint64}
+
+      _ ->
+        {:error, :invalid_uint64}
+    end
+  end
+
+  def parse_uint64(_), do: {:error, :invalid_uint64}
+
+  @doc false
+  def predecessor(nil), do: {:ok, nil}
+
+  def predecessor(%{"prefix" => key, "size" => raw_size, "receipt" => raw} = value)
+      when map_size(value) == 3 do
+    with {:ok, size} <- parse_uint64(raw_size),
+         true <- size > 0 and size <= MedEx.RecordingLimits.maximum().journal_bytes,
+         <<hex::binary-size(64), ".prefix">> <- key,
+         true <- MedEx.ContractRules.digest?(hex),
+         {:ok, receipt} <- MedEx.Receipt.parse(raw) do
+      {:ok, %{prefix: key, size: size, receipt: receipt}}
+    else
+      _ -> {:error, :invalid_predecessor}
+    end
+  end
+
+  def predecessor(_), do: {:error, :invalid_predecessor}
 
   def integer!(n) when is_binary(n) and byte_size(n) in 1..21 do
     case Integer.parse(n) do

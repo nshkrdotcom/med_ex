@@ -14,6 +14,23 @@ defmodule MedEx.Opus.ProviderLifecycleTest do
     :ok
   end
 
+  # Explicit test-only startup: production start_link always uses the installed executable.
+  defp start_provider(owner: owner) when is_pid(owner) do
+    initial = %{
+      owner: owner,
+      caller: self(),
+      executable: Process.get({Provider, :executable}),
+      deadline: System.monotonic_time(:millisecond) + 5_000
+    }
+
+    case GenServer.start_link(Provider, initial, timeout: 6_000) do
+      {:error, {:shutdown, reason}} -> {:error, reason}
+      result -> result
+    end
+  end
+
+  defp start_provider(_), do: {:error, :invalid_owner_or_options}
+
   defp fixture(dir, body) do
     executable = Path.join(dir, "native_fixture.py")
 
@@ -54,10 +71,12 @@ defmodule MedEx.Opus.ProviderLifecycleTest do
   end
 
   @tag :startup_deadline
-  test "public start_link has a five-second hello and six-second outer deadline", %{tmp_dir: dir} do
+  test "explicit test harness has a five-second hello and six-second outer deadline", %{
+    tmp_dir: dir
+  } do
     fixture(dir, "time.sleep(30)\n")
     start = System.monotonic_time(:millisecond)
-    assert {:error, :startup_timeout} = Provider.start_link(owner: self())
+    assert {:error, :startup_timeout} = start_provider(owner: self())
     assert System.monotonic_time(:millisecond) - start < 6500
     dead_native(dir)
   end
@@ -80,7 +99,7 @@ defmodule MedEx.Opus.ProviderLifecycleTest do
         {caller, monitor} =
           spawn_monitor(fn ->
             Process.put({Provider, :executable}, path)
-            send(test, {:refusal, self(), Provider.start_link(owner: self())})
+            send(test, {:refusal, self(), start_provider(owner: self())})
             send(test, {:caller_flags, Process.info(self(), :trap_exit)})
 
             receive do
@@ -165,28 +184,28 @@ defmodule MedEx.Opus.ProviderLifecycleTest do
      emit(b'encoded')
     """)
 
-    {:ok, provider} = Provider.start_link(owner: self())
+    {:ok, provider} = start_provider(owner: self())
     assert provider in elem(Process.info(self(), :links), 1)
     pcm = :binary.copy(<<0>>, 1920)
-    assert :ok = Provider.offer(provider, "one", 0, pcm)
+    assert :ok = Provider.offer(provider, 1, 0, pcm)
     state = :sys.get_state(provider)
     expired = System.monotonic_time(:millisecond) - 1
 
     assert {:error, :busy} =
-             GenServer.call(provider, {:offer, "two", 960, pcm, expired})
+             GenServer.call(provider, {:offer, 2, 960, pcm, expired})
 
     assert :sys.get_state(provider) == state
     File.write!(Path.join(dir, "release"), "ready")
-    assert_receive {:med_ex_encoded, "one", 0, "encoded"}, 1000
+    assert_receive {:med_ex_encoded, 1, 0, "encoded"}, 1000
 
     assert {:error, {:not_committed, :expired}} =
-             GenServer.call(provider, {:offer, "two", 960, pcm, expired})
+             GenServer.call(provider, {:offer, 2, 960, pcm, expired})
 
     assert Process.alive?(provider)
     assert :sys.get_state(provider).port == state.port
-    assert :ok = Provider.offer(provider, "two", 960, pcm)
-    assert_receive {:med_ex_encoded, "two", 960, "encoded"}, 1000
-    refute_receive {:med_ex_encoded, "one", _, _}
+    assert :ok = Provider.offer(provider, 2, 960, pcm)
+    assert_receive {:med_ex_encoded, 2, 960, "encoded"}, 1000
+    refute_receive {:med_ex_encoded, 1, _, _}
     refute_receive {:med_ex_encode_failed, _, _}
     assert File.read!(Path.join(dir, "requests")) == "2"
     assert :ok = Provider.stop(provider)
@@ -205,36 +224,36 @@ defmodule MedEx.Opus.ProviderLifecycleTest do
       local = Path.join(dir, name)
       File.mkdir_p!(local)
       fixture(local, body)
-      assert {:error, _} = Provider.start_link(owner: self())
+      assert {:error, _} = start_provider(owner: self())
       dead_native(local)
     end
 
     Process.put({Provider, :executable}, Path.join(dir, "missing"))
-    assert {:error, :executable_unavailable} = Provider.start_link(owner: self())
-    assert {:error, :invalid_owner_or_options} = Provider.start_link(owner: nil)
+    assert {:error, :executable_unavailable} = start_provider(owner: self())
+    assert {:error, :invalid_owner_or_options} = start_provider(owner: nil)
   end
 
   test "one pending offer times out, sends one failure and closes native state", %{tmp_dir: dir} do
     fixture(dir, "emit(b'med_ex_opus/1 fixture');time.sleep(30)\n")
-    {:ok, provider} = Provider.start_link(owner: self())
+    {:ok, provider} = start_provider(owner: self())
     port = :sys.get_state(provider).port
     monitor = Process.monitor(provider)
-    assert :ok = Provider.offer(provider, "one", 0, :binary.copy(<<0>>, 1920))
-    assert {:error, :busy} = Provider.offer(provider, "two", 960, :binary.copy(<<0>>, 1920))
-    assert_receive {:med_ex_encode_failed, "one", :encode_timeout}, 1500
+    assert :ok = Provider.offer(provider, 1, 0, :binary.copy(<<0>>, 1920))
+    assert {:error, :busy} = Provider.offer(provider, 2, 960, :binary.copy(<<0>>, 1920))
+    assert_receive {:med_ex_encode_failed, 1, :encode_timeout}, 1500
     assert_receive {:DOWN, ^monitor, :process, ^provider, :normal}, 1000
-    refute_receive {:med_ex_encode_failed, "one", _}
-    refute_receive {:med_ex_encoded, "one", _, _}
+    refute_receive {:med_ex_encode_failed, 1, _}
+    refute_receive {:med_ex_encoded, 1, _, _}
     assert Port.info(port) == nil
     dead_native(dir)
   end
 
   test "empty or unsolicited output retires without a successful completion", %{tmp_dir: dir} do
     fixture(dir, "emit(b'med_ex_opus/1 fixture');time.sleep(0.1);emit(b'');time.sleep(30)\n")
-    {:ok, provider} = Provider.start_link(owner: self())
+    {:ok, provider} = start_provider(owner: self())
     monitor = Process.monitor(provider)
-    assert :ok = Provider.offer(provider, "one", 0, :binary.copy(<<0>>, 1920))
-    assert_receive {:med_ex_encode_failed, "one", :protocol_error}, 1000
+    assert :ok = Provider.offer(provider, 1, 0, :binary.copy(<<0>>, 1920))
+    assert_receive {:med_ex_encode_failed, 1, :protocol_error}, 1000
     assert_receive {:DOWN, ^monitor, :process, ^provider, :normal}, 1000
     dead_native(dir)
   end
@@ -246,7 +265,7 @@ defmodule MedEx.Opus.ProviderLifecycleTest do
     caller =
       spawn(fn ->
         Process.put({Provider, :executable}, path)
-        result = Provider.start_link(owner: test)
+        result = start_provider(owner: test)
         send(test, {:started, result})
 
         receive do
@@ -272,7 +291,7 @@ defmodule MedEx.Opus.ProviderLifecycleTest do
     caller =
       spawn(fn ->
         Process.put({Provider, :executable}, path)
-        send(test, {:startup, Provider.start_link(owner: test)})
+        send(test, {:startup, start_provider(owner: test)})
       end)
 
     assert_eventually(fn -> File.exists?(Path.join(dir, "native.pid")) end, 100)
@@ -301,7 +320,7 @@ defmodule MedEx.Opus.ProviderLifecycleTest do
 
     spawn(fn ->
       Process.put({Provider, :executable}, path)
-      send(test, {:startup, Provider.start_link(owner: owner)})
+      send(test, {:startup, start_provider(owner: owner)})
     end)
 
     assert_eventually(fn -> File.exists?(Path.join(dir, "native.pid")) end, 100)
@@ -313,16 +332,16 @@ defmodule MedEx.Opus.ProviderLifecycleTest do
       local = Path.join(dir, "timeout-#{i}")
       File.mkdir_p!(local)
       fixture(local, "emit(b'med_ex_opus/1 fixture');time.sleep(30)\n")
-      {:ok, provider} = Provider.start_link(owner: self())
+      {:ok, provider} = start_provider(owner: self())
       port = :sys.get_state(provider).port
       :ok = :sys.suspend(provider)
 
       assert {:error, {:not_committed, :encoder_authorization_unavailable}} =
-               Provider.offer(provider, "timeout", 0, :binary.copy(<<0>>, 1920))
+               Provider.offer(provider, 1, 0, :binary.copy(<<0>>, 1920))
 
       assert Process.alive?(provider)
       :ok = :sys.resume(provider)
-      refute_receive {:med_ex_encoded, "timeout", _, _}
+      refute_receive {:med_ex_encoded, 1, _, _}
       assert :sys.get_state(provider).pending == nil
       assert :ok = Provider.stop(provider)
       assert Port.info(port) == nil

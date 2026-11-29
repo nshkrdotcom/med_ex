@@ -80,7 +80,6 @@ defmodule MedEx.MixProject do
           ],
           "Framing, Serialization, Clock, and Control": [
             MedEx.Wire.FrameV1,
-            MedEx.Wire.Control,
             MedEx.Wire.Credit,
             MedEx.Serialization,
             MedEx.CanonicalJSON,
@@ -89,6 +88,9 @@ defmodule MedEx.MixProject do
             MedEx.ContractRules
           ],
           "Authoritative Stream Recording": [
+            MedEx.Staged,
+            MedEx.Closed,
+            MedEx.CheckpointSchedule,
             MedEx.StreamWriter,
             MedEx.Storage.File
           ],

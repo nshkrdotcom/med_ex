@@ -3,7 +3,10 @@ defmodule MedEx.FrameFingerprint do
   alias MedEx.{CanonicalJSON, SampleFrame}
 
   @spec of(SampleFrame.t()) :: String.t()
-  def of(%SampleFrame{} = f) do
+  def of(%SampleFrame{} = f), do: from_payload_digest(f, hash(f.payload))
+
+  @doc false
+  def from_payload_digest(%SampleFrame{} = f, payload_digest) do
     fields = %{
       "descriptor_ref" => f.descriptor_ref,
       "stream_id" => f.stream_id,
@@ -13,7 +16,7 @@ defmodule MedEx.FrameFingerprint do
       "sample_count" => Integer.to_string(f.sample_count),
       "config_epoch" =>
         if(f.config_epoch == :unknown, do: "unknown", else: Integer.to_string(f.config_epoch)),
-      "payload_sha256" => hash(f.payload)
+      "payload_sha256" => payload_digest
     }
 
     hash(["medex.frame.v1", 0, CanonicalJSON.encode(fields)])

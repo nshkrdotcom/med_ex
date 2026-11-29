@@ -11,25 +11,27 @@
 
 `med_ex_opus` is an independent concrete encoder capability. It requires Elixir
 `~> 1.20` and `elixir_make`; it has no dependency on `med_ex`, `med_ex_rtc`,
-Phoenix, a host registry, or a provider behavior. Add `{:med_ex_opus, "~> 0.3.0"}`
+Phoenix, a host registry, or a provider behavior. Add `{:med_ex_opus, "~> 0.4.0"}`
 to the owning host. Build this package directly from `extensions/med_ex_opus`.
 
 ## One encoder, one owner
 
 ```elixir
 {:ok, encoder} = MedEx.Opus.Provider.start_link(owner: self())
-:ok = MedEx.Opus.Provider.offer(encoder, "preview_42", source_sample, pcm)
+:ok = MedEx.Opus.Provider.offer(encoder, 1, source_sample, pcm)
 receive do
-  {:med_ex_encoded, "preview_42", ^source_sample, opus} -> send_to_viewer(opus)
-  {:med_ex_encode_failed, "preview_42", reason} -> retire_preview(reason)
+  {:med_ex_encoded, 1, ^source_sample, opus} -> send_to_viewer(opus)
+  {:med_ex_encode_failed, 1, reason} -> retire_preview(reason)
 end
 :ok = MedEx.Opus.Provider.stop(encoder)
 ```
 
 The PCM contract is fixed: 48 kHz, mono, signed 16-bit little-endian, 960 samples
 and exactly 1,920 bytes per offer. Source sample and operation ID are supplied
-by the host; IDs are 1–96 ASCII letters, digits, underscores or hyphens and must
-be unique within the peer session. Source samples are unsigned 64-bit integers.
+by the host. IDs are positive unsigned 64-bit integers, exactly the last admitted
+ID plus one, starting at `1` for each encoder incarnation. Busy, expired or known
+refused calls do not consume an ID. Reused, skipped, zero, string or overflowing
+IDs are refused before native submission. Source samples are unsigned 64-bit integers.
 The provider does no resampling, source-clock conversion, storage or RTP work.
 
 One GenServer owns one native Port. The native executable owns and supervises
@@ -47,6 +49,11 @@ six-second outer deadline, including scheduling delay. Each encode and public
 call has a one-second bound. The provider reports
 `{:error, {:outcome_unknown, reason}}` when a call cannot prove its outcome.
 Native packets are 1–1,275 bytes. Nothing is queued behind a pending encode.
+Only the last admitted ID and one pending operation are retained. There is no
+ID-history MapSet, 100,000-operation cutoff, arbitrary string ID or wrapping.
+The maximum u64 operation can complete; the exhausted encoder then retires.
+An owner must correlate provider incarnation/monitor lifetime as well as ID and
+sample, and must not accept an old queued completion after replacing an encoder.
 The owner admission handshake shares that same one-second call deadline. A
 handshake timeout submits no encode and returns a known
 `encoder_authorization_unavailable` refusal; it cannot retire an unrelated
@@ -92,13 +99,17 @@ and lifetime qualification before use. Windows is unsupported.
 ```sh
 mix test
 python3 test/build_test.py
+python3 test/native_io_test.py
 python3 test/native_protocol_test.py _build/dev/lib/med_ex_opus/priv/opus_encoder
 ```
 
 The ExUnit tests exercise this concrete API and decode a real packet using a
 separate executable linked to the pinned library. Startup/lifetime tests use
-private per-caller fixtures through the actual public API; those fixtures do
-not qualify libopus. The Python build suite uses a local configure/install
+explicit test-only GenServer initialization fixtures; production startup always
+selects the installed `priv/opus_encoder`. There is no production ExUnit detection,
+process-dictionary executable override or start-at-ID option. Pure admission tests
+exercise more than 100,000 consecutive IDs and the u64 edge without billions of
+live encodes. These fixtures do not qualify the installed libopus artifact. The Python build suite uses a local configure/install
 fixture to test archive validation, reuse, failure recovery and concurrency.
 The native protocol suite independently decodes with a system libopus shared
 library and checks Linux supervisor/codec death using procfs and pidfds.

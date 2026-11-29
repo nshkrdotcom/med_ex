@@ -117,27 +117,53 @@ defmodule MedEx.CaptureFixture do
           fence: "f1",
           artifact_dir: f.dir,
           root_owner: f.root_owner,
-          limits: %{checkpoint_ms: :manual}
+          admit_by: System.monotonic_time(:millisecond) + 5_000,
+          wait_until: System.monotonic_time(:millisecond) + 10_000,
+          limits: %{}
         ],
         extra
       )
 
-  def start(f, extra \\ []), do: StreamWriter.start_link(opts(f, extra))
-
-  def recover(f, extra \\ []),
+  def start(f, extra \\ []),
     do:
-      Store.recover(
-        f.dir,
-        Keyword.merge(
-          [stream: f.spec, fence: "f1", root_owner: f.root_owner],
-          extra
-        )
+      StreamWriter.start_link_internal(
+        opts(f, extra),
+        Process.get({StreamWriter, :test_storage}, Store),
+        Process.get({StreamWriter, :fault_hook})
       )
 
-  def expected(prefix, manifest \\ String.duplicate("a", 64)) do
+  def effect(timeout \\ 5_000) do
+    deadline = System.monotonic_time(:millisecond) + timeout
+    %{admit_by: deadline, wait_until: deadline}
+  end
+
+  def finish_and_verify(writer, fixture, fence \\ "f1") do
+    {:ok, _} = StreamWriter.checkpoint(writer, fence, effect())
+    {:ok, closed} = StreamWriter.finish(writer, fence, effect())
+
+    {:ok, recovered} =
+      Store.reconcile_terminal(fixture.dir,
+        stream: fixture.spec,
+        fence: fence,
+        root_owner: fixture.root_owner,
+        known_receipt: closed.receipt
+      )
+
+    %{receipt: closed.receipt, index: recovered.index, recovered: recovered}
+  end
+
+  def recover(f, extra \\ []) do
+    options = Keyword.merge([stream: f.spec, fence: "f1", root_owner: f.root_owner], extra)
+
+    case Process.get({Store, :recovery_hook}) do
+      nil -> Store.recover(f.dir, options)
+      hook -> Store.recover_internal(f.dir, options, hook)
+    end
+  end
+
+  def expected(prefix) do
     %{
       root_owner: prefix.provenance.root_owner,
-      manifest_digest: manifest,
       index_digest: prefix.index_digest,
       stream_id: prefix.stream.stream_id,
       source_epoch: prefix.stream.source_epoch,
@@ -151,10 +177,9 @@ defmodule MedEx.CaptureFixture do
     Store.read_verified_index(prefix.artifact_dir, prefix.index_digest, expected(prefix))
   end
 
-  def retire(pid) do
-    Process.unlink(pid)
+  def retire(pid, fence \\ "f1") do
     monitor = Process.monitor(pid)
-    Process.exit(pid, :kill)
+    if Process.alive?(pid), do: StreamWriter.retire(pid, fence, 2_000)
 
     receive do
       {:DOWN, ^monitor, :process, ^pid, _} -> :ok

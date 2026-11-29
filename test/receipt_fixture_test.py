@@ -7,7 +7,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 HELPER = ROOT / 'build_support/receipt_fixture.sh'
-CORPUS = ROOT / 'core/med_core/test/fixtures/receipt_vectors_v2.json'
+CORPUS = ROOT / 'core/med_core/test/fixtures/receipt_vectors_v3.json'
 
 
 class ReceiptFixtureTest(unittest.TestCase):

@@ -53,8 +53,6 @@ defmodule MedEx.SemanticVectorsTest do
       journal_id: "journal-1",
       journal_generation: 1,
       journal_digest: String.duplicate("b", 64),
-      accepted_sequence: 1,
-      accepted_sample: 2,
       durable_sequence: 1,
       durable_sample: 2
     }

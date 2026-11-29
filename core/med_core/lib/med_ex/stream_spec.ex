@@ -23,6 +23,8 @@ defmodule MedEx.StreamSpec do
                 source_processing: :unknown
               ]
 
+  @field_count length(@enforce_keys) + 5
+
   @type channel :: %{
           id: String.t(),
           label: String.t(),
@@ -54,9 +56,52 @@ defmodule MedEx.StreamSpec do
           capabilities: map()
         }
 
+  @doc "Construct and digest exactly the supported descriptor fields, excluding descriptor_ref."
+  def new(fields) when is_list(fields) do
+    if Keyword.keyword?(fields) and length(fields) == length(Enum.uniq_by(fields, &elem(&1, 0))),
+      do: new(Map.new(fields)),
+      else: {:error, :invalid_descriptor_fields}
+  end
+
+  def new(fields) when is_map(fields) and not is_struct(fields) do
+    allowed =
+      Map.keys(%__MODULE__{
+        acquisition_id: nil,
+        source_ref: nil,
+        boot_id: nil,
+        stream_id: nil,
+        source_epoch: nil,
+        descriptor_ref: nil,
+        modality: nil,
+        encoding: nil,
+        channels: nil,
+        sample_rate: nil,
+        capabilities: nil
+      }) -- [:__struct__, :descriptor_ref]
+
+    required = @enforce_keys -- [:descriptor_ref]
+
+    if Enum.all?(Map.keys(fields), &(&1 in allowed)) and
+         Enum.all?(required, &Map.has_key?(fields, &1)) do
+      candidate = struct!(__MODULE__, Map.put(fields, :descriptor_ref, String.duplicate("0", 64)))
+
+      with :ok <- validate_header(candidate), :ok <- validate_format(candidate) do
+        {:ok, %{candidate | descriptor_ref: MedEx.Serialization.descriptor_ref(candidate)}}
+      end
+    else
+      {:error, :invalid_descriptor_fields}
+    end
+  end
+
+  def new(_), do: {:error, :invalid_descriptor_fields}
+
   @spec validate(term()) :: :ok | {:error, atom()}
-  def validate(%__MODULE__{} = s) do
-    with :ok <- validate_header(s), do: validate_format(s)
+  def validate(%__MODULE__{} = s) when map_size(s) == @field_count do
+    with :ok <- validate_header(s), :ok <- validate_format(s) do
+      if s.descriptor_ref == MedEx.Serialization.descriptor_ref(s),
+        do: :ok,
+        else: {:error, :descriptor_digest}
+    end
   end
 
   def validate(_), do: {:error, :invalid_descriptor}
@@ -127,7 +172,7 @@ defmodule MedEx.StreamSpec do
 
   defp channel?(%{id: id, label: label, unit: unit, calibration: calibration} = m)
        when map_size(m) == 4 do
-    R.id?(id) and R.id?(label) and (unit == :unknown or R.id?(unit)) and
+    R.id?(id) and R.id?(label) and (unit == :unknown or (unit != "unknown" and R.id?(unit))) and
       calibration?(calibration, unit)
   end
 
@@ -136,7 +181,7 @@ defmodule MedEx.StreamSpec do
 
   defp calibration?(%{zero: z, scale_num: n, scale_den: d, reference: ref} = m, unit)
        when map_size(m) == 4 do
-    R.id?(unit) and R.signed?(z) and R.signed?(n) and n != 0 and
+    unit != "unknown" and R.id?(unit) and R.signed?(z) and R.signed?(n) and n != 0 and
       R.uint?(d, 0xFFFFFFFFFFFFFFFF) and d > 0 and R.id?(ref)
   end
 

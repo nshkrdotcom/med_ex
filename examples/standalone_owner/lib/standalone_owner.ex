@@ -1,0 +1,240 @@
+defmodule StandaloneOwner do
+  @moduledoc "Runnable local host recipe: the calling owner explicitly stages, schedules and settles each group."
+  alias MedEx.{
+    CheckpointSchedule,
+    MeasurementEvent,
+    SampleFrame,
+    Serialization,
+    StreamSpec,
+    StreamWriter
+  }
+
+  alias MedEx.Storage.File, as: Store
+
+  def descriptor do
+    StreamSpec.new(%{
+      acquisition_id: "local-research-recording",
+      source_ref: "research:two-channel",
+      boot_id: "recorded-input-1",
+      stream_id: "research",
+      source_epoch: 0,
+      modality: "research:waveform",
+      encoding: :s16le,
+      sample_rate: {250, 1},
+      channels: [
+        %{id: "a", label: "Channel A", unit: :unknown, calibration: :unknown},
+        %{id: "b", label: "Channel B", unit: :unknown, calibration: :unknown}
+      ],
+      capabilities: %{
+        encodings: [:s16le],
+        max_frame_samples: 8,
+        max_payload_bytes: 32,
+        replay: :durable_spool,
+        commands: []
+      }
+    })
+  end
+
+  def effect(wait_ms \\ 5000) do
+    deadline = System.monotonic_time(:millisecond) + wait_ms
+    %{admit_by: deadline, wait_until: deadline}
+  end
+
+  def open(dir, root_owner, opts \\ []) do
+    {:ok, stream} = descriptor()
+    fence = Keyword.get(opts, :fence, "local-1")
+    interval = Keyword.get(opts, :interval_ms, 250)
+
+    limits = %{
+      pending_frames: Keyword.get(opts, :pending_frames, 16),
+      max_frame_payload_bytes: 32
+    }
+
+    writer_opts = [
+      owner: self(),
+      stream: stream,
+      fence: fence,
+      artifact_dir: dir,
+      root_owner: root_owner,
+      limits: limits,
+      predecessor: opts[:predecessor]
+    ]
+
+    with {:ok, _} <- StreamWriter.preflight(writer_opts),
+         {:ok, schedule} <- CheckpointSchedule.new(interval),
+         {:ok, writer} <- StreamWriter.start_link(writer_opts ++ Map.to_list(effect())),
+         {:ok, receipt} <- StreamWriter.receipt(writer, fence, 1000) do
+      {:ok,
+       %{
+         writer: writer,
+         fence: fence,
+         dir: dir,
+         root_owner: root_owner,
+         stream: stream,
+         schedule: schedule,
+         timer: nil,
+         receipt: receipt
+       }}
+    else
+      error ->
+        StandaloneOwner.RootOwner.uncertain(root_owner)
+        error
+    end
+  end
+
+  def frame(stream, sequence, payload) do
+    %SampleFrame{
+      stream_id: stream.stream_id,
+      source_epoch: stream.source_epoch,
+      descriptor_ref: stream.descriptor_ref,
+      sequence: sequence,
+      first_sample: sequence * 8,
+      sample_count: div(byte_size(payload), 4),
+      config_epoch: 0,
+      payload: payload
+    }
+  end
+
+  def stage(state, frame) do
+    case StreamWriter.push(state.writer, state.fence, frame, 1000) do
+      {:ok, staged} ->
+        schedule(state, staged, false)
+
+      {:error, :checkpoint_required} ->
+        # This recipe is serial: checkpoint completes before this exact frame is
+        # retried. A pipelined transport instead preflights and settles pressure.
+        with {:ok, ready} <- settle(state), do: stage(ready, frame)
+
+      error ->
+        retire_failure(state, error)
+    end
+  end
+
+  def timer(state, token) do
+    if CheckpointSchedule.matches?(state.schedule, token) do
+      with {:ok, stats} <- StreamWriter.stats(state.writer, state.fence, 1000),
+           do: schedule(state, stats, false)
+    else
+      {:ok, state}
+    end
+  end
+
+  def discard(state) do
+    with {:ok, receipt} <- StreamWriter.discard(state.writer, state.fence, 1000),
+         {:ok, stats} <- StreamWriter.stats(state.writer, state.fence, 1000) do
+      schedule(%{state | receipt: receipt}, stats, false)
+    end
+  end
+
+  def settle(state) do
+    case StreamWriter.checkpoint(state.writer, state.fence, effect()) do
+      {:ok, receipt} ->
+        with {:ok, stats} <- StreamWriter.stats(state.writer, state.fence, 1000),
+             do: schedule(%{state | receipt: receipt}, stats, false)
+
+      error ->
+        retire_failure(state, error)
+    end
+  end
+
+  defp schedule(state, snapshot, drain) do
+    case CheckpointSchedule.plan(
+           state.schedule,
+           snapshot,
+           System.monotonic_time(:millisecond),
+           drain
+         ) do
+      {:idle, schedule} ->
+        cancel(state.timer)
+        {:ok, %{state | schedule: schedule, timer: nil}}
+
+      {:due, schedule} ->
+        cancel(state.timer)
+        settle(%{state | schedule: schedule, timer: nil})
+
+      {{:at, deadline, token}, schedule} ->
+        case state.timer do
+          {_ref, ^token, ^deadline} ->
+            {:ok, %{state | schedule: schedule}}
+
+          _ ->
+            cancel(state.timer)
+
+            ref =
+              Process.send_after(
+                self(),
+                {:owner_checkpoint, token},
+                max(0, deadline - System.monotonic_time(:millisecond))
+              )
+
+            {:ok, %{state | schedule: schedule, timer: {ref, token, deadline}}}
+        end
+    end
+  end
+
+  def close(state) do
+    with {:ok, ready} <- settle(state),
+         {:ok, closed} <- StreamWriter.finish(ready.writer, ready.fence, effect()),
+         {:ok, verified} <-
+           Store.reconcile_terminal(ready.dir,
+             stream: ready.stream,
+             fence: ready.fence,
+             root_owner: ready.root_owner,
+             known_receipt: closed.receipt,
+             timeout: 300_000
+           ),
+         :ok <- stop(ready) do
+      {:ok, verified}
+    else
+      error -> retire_failure(state, error)
+    end
+  end
+
+  def stop(state) do
+    cancel(state.timer)
+    monitor = Process.monitor(state.writer)
+
+    result =
+      if Process.alive?(state.writer),
+        do: StreamWriter.retire(state.writer, state.fence, 5000),
+        else: :ok
+
+    outcome =
+      receive do
+        {:DOWN, ^monitor, :process, _, _} -> result
+      after
+        5000 -> {:error, {:unknown, :retirement_pending}}
+      end
+
+    if outcome != :ok, do: StandaloneOwner.RootOwner.uncertain(state.root_owner)
+    outcome
+  end
+
+  defp retire_failure(state, error) do
+    StandaloneOwner.RootOwner.uncertain(state.root_owner)
+    stop(state)
+    error
+  end
+
+  defp cancel(nil), do: :ok
+  defp cancel({ref, _, _}), do: Process.cancel_timer(ref)
+
+  def event_only(stream, bytes) do
+    event = %MeasurementEvent{
+      event_id: "local-event-1",
+      acquisition_id: stream.acquisition_id,
+      source_ref: stream.source_ref,
+      boot_id: stream.boot_id,
+      stream_id: "sparse",
+      source_epoch: 0,
+      gateway_sequence: 0,
+      descriptor_ref: stream.descriptor_ref,
+      raw: {:bytes, bytes},
+      source_record_id: "source-row-1",
+      metrics: %{"value" => {:value, 125, -2, :unknown}},
+      provenance: [%{name: "boundary", origin: :observed, value: "source_file"}]
+    }
+
+    with :ok <- MeasurementEvent.validate(event), do: {:ok, Serialization.bytes(event)}
+  end
+end

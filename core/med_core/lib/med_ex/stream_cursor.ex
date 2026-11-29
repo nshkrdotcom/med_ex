@@ -8,8 +8,22 @@ defmodule MedEx.StreamCursor do
     with :ok <- StreamSpec.validate(stream), do: {:ok, %__MODULE__{stream: stream}}
   end
 
-  def plan(%__MODULE__{} = c, {:frame, %SampleFrame{} = frame}) do
-    with :ok <- SampleFrame.validate(frame, c.stream) do
+  def plan(%__MODULE__{} = cursor, event) when map_size(cursor) == 4 do
+    with :ok <- StreamSpec.validate(cursor.stream),
+         true <-
+           ContractRules.uint?(cursor.next_sequence, 0xFFFFFFFFFFFFFFFF) and
+             ContractRules.uint?(cursor.next_sample, 0xFFFFFFFFFFFFFFFF) do
+      plan_bound(cursor, event)
+    else
+      _ -> {:error, :invalid_cursor}
+    end
+  end
+
+  def plan(_, _), do: {:error, :invalid_cursor}
+
+  @doc false
+  def plan_bound(%__MODULE__{} = c, {:frame, %SampleFrame{} = frame}) do
+    with :ok <- SampleFrame.validate_bound(frame, c.stream) do
       cond do
         frame.sequence < c.next_sequence ->
           {:reconcile, frame}
@@ -34,7 +48,7 @@ defmodule MedEx.StreamCursor do
     end
   end
 
-  def plan(
+  def plan_bound(
         %__MODULE__{} = c,
         {:gap,
          %{
@@ -45,7 +59,7 @@ defmodule MedEx.StreamCursor do
            irreversible: true
          } = gap}
       ) do
-    with :ok <- IntegritySpan.validate(span) do
+    with true <- ContractRules.gap?(gap), :ok <- IntegritySpan.validate(span) do
       valid =
         ContractRules.id?(id) and span.code == :source_gap and span.event_ids == [] and
           {span.stream_id, span.source_epoch} == {c.stream.stream_id, c.stream.source_epoch} and
@@ -57,11 +71,13 @@ defmodule MedEx.StreamCursor do
       else
         {:error, :invalid_gap}
       end
+    else
+      _ -> {:error, :invalid_gap}
     end
   end
 
-  def plan(%__MODULE__{} = cursor, {:frame_replay, %SampleFrame{} = frame, known}) do
-    with :ok <- SampleFrame.validate(frame, cursor.stream),
+  def plan_bound(%__MODULE__{} = cursor, {:frame_replay, %SampleFrame{} = frame, known}) do
+    with :ok <- SampleFrame.validate_bound(frame, cursor.stream),
          true <- frame.sequence < cursor.next_sequence do
       if known == {:ok, MedEx.FrameFingerprint.of(frame)},
         do: :duplicate,
@@ -71,7 +87,7 @@ defmodule MedEx.StreamCursor do
     end
   end
 
-  def plan(
+  def plan_bound(
         %__MODULE__{} = cursor,
         {:gap_replay,
          %{
@@ -82,7 +98,8 @@ defmodule MedEx.StreamCursor do
            irreversible: true
          } = gap, fingerprint}
       ) do
-    with :ok <- IntegritySpan.validate(span),
+    with true <- ContractRules.gap?(gap),
+         :ok <- IntegritySpan.validate(span),
          true <- ContractRules.id?(id) and span.code == :source_gap and span.event_ids == [],
          true <-
            {span.stream_id, span.source_epoch} ==
@@ -101,5 +118,5 @@ defmodule MedEx.StreamCursor do
     end
   end
 
-  def plan(_, _), do: {:error, :invalid_event}
+  def plan_bound(_, _), do: {:error, :invalid_event}
 end

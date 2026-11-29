@@ -67,9 +67,12 @@ defmodule MedEx.StorageENOSPCTest do
     {:ok, before} = StreamWriter.receipt(writer, "f1", 1000)
     {:ok, _} = StreamWriter.push(writer, "f1", F.frame(0), 1000)
     :ok = exhaust(f)
-    assert {:error, {:not_committed, :enospc}} = StreamWriter.checkpoint(writer, "f1", 30_000)
+
+    assert {:error, {:not_committed, :enospc}} =
+             StreamWriter.checkpoint(writer, "f1", F.effect(30_000))
+
     assert {:ok, observed} = StreamWriter.receipt(writer, "f1", 1000)
-    assert Receipt.durable_prefix(observed) == before
+    assert observed == before
     F.retire(writer)
     release_space(f)
     assert {:ok, %{receipt: ^before, terminal_recorded: false}} = F.recover(f)
@@ -95,11 +98,11 @@ defmodule MedEx.StorageENOSPCTest do
     {record, _, _} = Records.chunk_record(Enum.map(0..15, &F.frame/1))
     assert MedEx.RecordingLimits.encoded_record_bytes(record) > 4096
 
-    for sequence <- 0..14,
+    for sequence <- 0..15,
         do: assert({:ok, _} = StreamWriter.push(writer, "f1", F.frame(sequence), 1000))
 
     monitor = Process.monitor(writer)
-    assert {:error, {:outcome_unknown, _}} = StreamWriter.push(writer, "f1", F.frame(15), 30_000)
+    assert {:error, {:unknown, _}} = StreamWriter.checkpoint(writer, "f1", F.effect(30_000))
     assert_receive :object_installed_and_volume_full
     assert_receive {:DOWN, ^monitor, :process, ^writer, :normal}, 2000
     release_space(f)
@@ -112,25 +115,19 @@ defmodule MedEx.StorageENOSPCTest do
 
   test "real index ENOSPC retains terminal journal truth and explicit reconciliation installs once",
        f do
-    test = self()
-
-    Process.put({StreamWriter, :fault_hook}, fn
-      :before_index_install ->
-        :ok = exhaust(f)
-        send(test, :terminal_committed_and_volume_full)
-        :ok
-
-      _ ->
-        :ok
-    end)
-
     {:ok, writer} = F.start(f)
     {:ok, _} = StreamWriter.push(writer, "f1", F.frame(0), 1000)
-    {:ok, before} = StreamWriter.checkpoint(writer, "f1", 5000)
-    monitor = Process.monitor(writer)
-    assert {:error, {:outcome_unknown, _}} = StreamWriter.finish(writer, "f1", 30_000)
-    assert_receive :terminal_committed_and_volume_full
-    assert_receive {:DOWN, ^monitor, :process, ^writer, :normal}, 2000
+    {:ok, before} = StreamWriter.checkpoint(writer, "f1", F.effect(5000))
+    {:ok, _closed} = StreamWriter.finish(writer, "f1", F.effect(5000))
+    :ok = exhaust(f)
+
+    assert {:error, _} =
+             Store.reconcile_terminal(f.dir,
+               stream: f.spec,
+               fence: "f1",
+               root_owner: f.root_owner
+             )
+
     release_space(f)
     assert {:ok, prefix} = F.recover(f, known_receipt: before)
     assert prefix.terminal_recorded and prefix.index_status == :absent and not prefix.sealed

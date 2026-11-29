@@ -1,38 +1,85 @@
 defmodule MedEx.Build.PublicAPI do
   @moduledoc false
-  # Runtime visibility and supported use are distinct: storage must export its
-  # behaviour callbacks to the writer, but hosts may call only the four reads.
+  # Supported values/parsers are explicit. Exported internal transfer seams are
+  # checked separately; they are never storage plugins or production selectors.
   @supported %{
     MedEx.Contract => [api_revision: 0],
+    MedEx.StreamSpec => [new: 1, validate: 1, bytes_per_value: 1],
+    MedEx.SampleFrame => [validate: 2],
+    MedEx.StreamCursor => [new: 1, plan: 2],
+    MedEx.FrameFingerprint => [of: 1],
+    MedEx.IntegritySpan => [validate: 1],
+    MedEx.SegmentRef => [validate: 1],
+    MedEx.StreamIndex => [validate: 1],
+    MedEx.MeasurementEvent => [validate: 1],
+    MedEx.StatusEvent => [validate: 1],
+    MedEx.ClockAlign => [fit: 2, at_device_time: 2, interval: 3],
+    MedEx.ControlInterlock => [request: 3, step: 2, device_decide: 4],
+    MedEx.CanonicalJSON => [encode: 1, decode: 1],
+    MedEx.Serialization => [
+      bytes: 1,
+      digest: 1,
+      sha256: 1,
+      descriptor_ref: 1,
+      to_map: 1,
+      stream_spec: 1,
+      segment_ref: 1,
+      measurement: 1,
+      status_event: 1,
+      integrity_span: 1,
+      gap: 1,
+      stream_index: 1,
+      parse_uint64: 1
+    ],
+    MedEx.ContractRules => [
+      uint?: 2,
+      id?: 1,
+      key?: 1,
+      signed?: 1,
+      digest?: 1,
+      config?: 1,
+      rational?: 1,
+      list?: 3,
+      fact?: 1,
+      scalar?: 1
+    ],
+    MedEx.Staged => [],
+    MedEx.Closed => [],
     MedEx.Receipt => [
       parse: 1,
       to_map: 1,
       validate_identity: 2,
-      durable?: 1,
-      durable_prefix: 1,
       observe: 2,
       committed_successor: 3,
       exact_prefix?: 2,
       handoff: 3,
       terminal_receipt: 3
     ],
+    MedEx.CheckpointSchedule => [new: 1, plan: 4, matches?: 2],
     MedEx.StreamWriter => [
+      preflight: 1,
       start_link: 1,
       push: 4,
       record_gap: 4,
       checkpoint: 3,
+      discard: 3,
       finish: 3,
       interrupt: 4,
+      fail_conflict: 3,
+      retire: 3,
       receipt: 3,
       stats: 3
     ],
     MedEx.Storage.File => [
       recover: 2,
+      confirm_prefix: 2,
+      prepare_successor: 2,
       reconcile_terminal: 2,
       read_verified_index: 3,
       read_verified_segment: 3
     ],
     MedEx.Format.Wav => [header: 4],
+    MedEx.Wire.FrameV1 => [encode: 1, decode: 1],
     MedEx.Wire.Credit => [
       new: 1,
       new: 2,
@@ -46,16 +93,17 @@ defmodule MedEx.Build.PublicAPI do
     ],
     MedEx.RecordingLimits => [
       new: 1,
+      defaults: 0,
       maximum: 0,
       max_record_bytes: 0,
       envelope_bytes: 0,
       encoded_record_bytes: 1,
-      terminal_reserve_bytes: 0,
-      admit: 5
+      terminal_reserve_bytes: 0
     ]
   }
   @internal %{
     MedEx.StreamWriter => [
+      start_link_internal: 3,
       child_spec: 1,
       init: 1,
       handle_call: 3,
@@ -64,10 +112,23 @@ defmodule MedEx.Build.PublicAPI do
       terminate: 2,
       code_change: 3
     ],
-    MedEx.Storage.File => [open: 1, commit_batch: 2, usage: 1, lookup: 3, seal: 3, close: 1]
+    MedEx.Storage.File => [
+      open: 1,
+      commit_batch: 3,
+      usage: 1,
+      lookup: 3,
+      seal: 4,
+      close: 1,
+      recover_internal: 3
+    ],
+    MedEx.SampleFrame => [validate_bound: 2],
+    MedEx.StreamCursor => [plan_bound: 2],
+    MedEx.FrameFingerprint => [from_payload_digest: 2],
+    MedEx.ContractRules => [gap?: 1],
+    MedEx.Serialization => [integer!: 1, enum!: 2, unscalar!: 1, predecessor: 1],
+    MedEx.RecordingLimits => [admit: 5]
   }
   @generated [__struct__: 0, __struct__: 1, __info__: 1, module_info: 0, module_info: 1]
-
   def supported, do: @supported
 
   def check! do

@@ -1,0 +1,140 @@
+defmodule StandaloneOwnerTest do
+  use ExUnit.Case, async: true
+  alias MedEx.StreamWriter
+  alias MedEx.Storage.File, as: Store
+
+  setup do
+    root = Path.join(System.tmp_dir!(), "standalone-#{System.unique_integer([:positive])}")
+    test = self()
+
+    keeper =
+      spawn(fn ->
+        {:ok, guard} = StandaloneOwner.RootOwner.start_link(root)
+        send(test, {:root_owner, guard})
+
+        receive do
+          {:close_root, requester} ->
+            result = close_root(guard, System.monotonic_time(:millisecond) + 5_000)
+            send(requester, {:root_closed, self(), result})
+            # A failed test must preserve an uncertain lock until this VM exits.
+            if result != :ok, do: Process.sleep(:infinity)
+        end
+      end)
+
+    assert_receive {:root_owner, guard}
+
+    on_exit(fn ->
+      send(keeper, {:close_root, self()})
+      assert_receive {:root_closed, ^keeper, :ok}, 6_000
+      File.rm_rf!(root)
+    end)
+
+    %{root: root, guard: guard}
+  end
+
+  test "pressure settles synchronously and a stale timer cannot checkpoint the next group", f do
+    {:ok, state} =
+      StandaloneOwner.open(Path.join(f.root, "attempt"), f.guard,
+        pending_frames: 2,
+        interval_ms: 10_000
+      )
+
+    frame = fn n -> StandaloneOwner.frame(state.stream, n, :binary.copy(<<0>>, 32)) end
+    {:ok, one} = StandaloneOwner.stage(state, frame.(0))
+    {_, old, deadline} = one.timer
+    {:ok, same} = StandaloneOwner.timer(one, old)
+    assert elem(same.timer, 2) == deadline
+    {:ok, two} = StandaloneOwner.stage(same, frame.(1))
+    assert two.timer == nil and two.receipt.durable_sequence == 2
+    {:ok, three} = StandaloneOwner.stage(two, frame.(2))
+    {:ok, ignored} = StandaloneOwner.timer(three, old)
+    assert ignored == three and ignored.receipt.durable_sequence == 2
+    {:ok, verified} = StandaloneOwner.close(ignored)
+    assert verified.sealed and verified.receipt.durable_sequence == 3
+  end
+
+  test "oldest deadline causes explicit timer checkpoint without a fresh source record", f do
+    {:ok, state} = StandaloneOwner.open(Path.join(f.root, "attempt"), f.guard, interval_ms: 20)
+
+    {:ok, pending} =
+      StandaloneOwner.stage(
+        state,
+        StandaloneOwner.frame(state.stream, 0, :binary.copy(<<0>>, 32))
+      )
+
+    receive do
+      {:owner_checkpoint, token} ->
+        {:ok, settled} = StandaloneOwner.timer(pending, token)
+        assert settled.receipt.durable_sequence == 1
+        assert {:ok, _} = StandaloneOwner.close(settled)
+    after
+      1000 -> flunk("owner timer did not arrive")
+    end
+  end
+
+  test "owner death drops stage; explicit confirmation and successor replay preserve source", f do
+    test = self()
+    dir = Path.join(f.root, "attempt")
+
+    owner =
+      spawn(fn ->
+        {:ok, state} = StandaloneOwner.open(dir, f.guard)
+
+        {:ok, pending} =
+          StandaloneOwner.stage(
+            state,
+            StandaloneOwner.frame(state.stream, 0, :binary.copy(<<0>>, 32))
+          )
+
+        send(test, {:pending, pending.writer, pending.stream})
+
+        receive do
+          :stop_owner -> :ok
+        end
+      end)
+
+    assert_receive {:pending, writer, spec}
+    monitor = Process.monitor(writer)
+    send(owner, :stop_owner)
+    assert_receive {:DOWN, ^monitor, :process, ^writer, :normal}
+    {:ok, prefix} = Store.confirm_prefix(dir, stream: spec, fence: "local-1", root_owner: f.guard)
+    assert prefix.receipt.durable_sequence == 0 and prefix.index == nil
+
+    {:ok, next} =
+      StandaloneOwner.open(Path.join(f.root, "successor"), f.guard,
+        fence: "local-2",
+        predecessor: prefix
+      )
+
+    frame = StandaloneOwner.frame(spec, 0, :binary.copy(<<1>>, 32))
+    {:ok, staged} = StandaloneOwner.stage(next, frame)
+    {:ok, reset} = StandaloneOwner.discard(staged)
+    assert {:ok, %{pending_operations: 0}} = StreamWriter.stats(reset.writer, reset.fence, 1000)
+    {:ok, replayed} = StandaloneOwner.stage(reset, frame)
+    assert {:ok, verified} = StandaloneOwner.close(replayed)
+    assert verified.receipt.durable_sequence == 1
+  end
+
+  test "sparse event-only use validates exact decimal and raw bytes without a writer" do
+    {:ok, spec} = StandaloneOwner.descriptor()
+    {:ok, bytes} = StandaloneOwner.event_only(spec, <<0, 255>>)
+    assert {:ok, event} = MedEx.Serialization.measurement(bytes)
+    assert event.raw == {:bytes, <<0, 255>>}
+    assert event.metrics["value"] == {:value, 125, -2, :unknown}
+  end
+
+  defp close_root(guard, deadline) do
+    case StandaloneOwner.RootOwner.stop(guard) do
+      {:error, :root_busy} = busy ->
+        if System.monotonic_time(:millisecond) < deadline do
+          Process.sleep(5)
+          close_root(guard, deadline)
+        else
+          busy
+        end
+
+      result ->
+        result
+    end
+  end
+end

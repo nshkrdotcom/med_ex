@@ -1,47 +1,71 @@
-# Host integration and root ownership
+# Host integration
 
-A host must authorize source identity and reserve the attempt/fence before any
-writable filesystem effect. Keep one authoritative owner of each stream. The
-SDK does not authenticate a patient/device, manage an encounter, or choose a
-backend. Use the concrete File implementation.
+The host owns source authentication, root allocation, clinical and operational
+policy, durable authorization and source retention. MedEx owns technical typed
+values, a pure progression planner, one explicit staging writer and verification
+of its current file format. There is no dependency on Fabric or an application
+callback framework.
 
-## Exclusive root contract
+Before starting a source, call `StreamSpec.new` and pure `StreamWriter.preflight`
+with actual profile bounds. Local values can exceed a transport's capacity; a
+remote adapter must separately size its complete hello/open/descriptor/gap/event
+messages including escaping and Base64. A larger valid raw event must not be
+silently reduced to a digest. Credit must hold one complete maximum selected
+MEX1 frame and one maximum selected gap independently of slot count.
 
-Hold a real OS root lock for the full writer/recovery lifetime. The supplied
-`root_owner` PID must answer
-`{:med_ex_root_ownership, absolute_artifact_dir}` with
-`{:ok, %{root: absolute_root, token: stable_reference}}` only while its original
-lock is live and the requested path is inside the owned service root. The SDK
-checks this proof and trusted paths before effects. Fail-stop on lock loss;
-never reacquire a new token around surviving workers. `tools/cli_recorder.exs`
-shows the standalone Linux flock host. Fabric supplies its capture root owner.
+The writer's owner serializes one staging group and checkpoints it at the host's
+chosen cadence. Use `CheckpointSchedule` with one owner timer or immediate explicit
+checkpoints. Preserve the first stage's deadline, keep an unchanged timer/token,
+and settle pressure synchronously before dequeueing another fresh pipelined
+frame. Stats expose oldest pending age and exact pending canonical body bytes.
+The SDK cannot rescue a negligent scheduler or decide whether a tail is acceptable.
 
-## Consequential operations
+The root guard holds actual `flock` and responds:
 
 ```elixir
-{:ok, writer} = MedEx.StreamWriter.start_link(
-  owner: self(), fence: fence, stream: descriptor,
-  artifact_dir: attempt_dir, root_owner: root_owner,
-  limits: %{checkpoint_ms: :manual})
-{:ok, accepted} = MedEx.StreamWriter.push(writer, fence, frame, 5_000)
-{:ok, durable} = MedEx.StreamWriter.checkpoint(writer, fence, 5_000)
-true = MedEx.Receipt.durable?(durable)
-{:ok, terminal} = MedEx.StreamWriter.finish(writer, fence, 5_000)
+GenServer.call(root_owner, {:med_ex_root_ownership, absolute_attempt_dir}, 1_000)
+# {:ok, %{root: absolute_service_root, token: stable_reference}}
 ```
 
-In a database host, acquire the per-stream effect gate before the SQL scope;
-recheck authority and keep the SQL lock across the admitted effect and durable
-projection. Return an ACK only after commit and a current-binding check. A DB
-backend failure may release SQL locks while an already admitted OS write
-continues. Retire, retain the effect gate, and prove actual worker/handle/lock
-quiescence before recovery, successor open or final promotion. Do not flush
-accepted-only backlog under stale authority.
+It answers only while the lock lives and the requested path is under its trusted
+root. Root loss fences surviving writers; no transparent reacquisition around
+surviving OS work. A supervisor may start a temporary writer for a distinct local
+owner. Stage/read calls check caller/fence/lifecycle and do no filesystem work;
+physical effects check full current root/path trust before mutation and again
+before journal publication.
 
-A committed ACK can arrive after authority changes. It proves a historical fact,
-never permission to write again. Match connection incarnation and full binding;
-a locally invalidated/superseded connection must not advance credit or reclaim.
+For a protected checkpoint, the host acquires current authority, retains its
+exact group gate and calls `checkpoint` with an exclusive admission cutoff and
+separately bounded outcome wait. A receipt arriving after admission but before
+outcome expiry can be durable; permission to disclose it is a separate host
+fact. Known noncommit leaves the group available for explicit policy; unknown
+outcome permanently invalidates the PID. Retire and monitor, retain gates to
+actual quiescence, then recover with the last known durable receipt.
 
-Use typed read-only recovery for journal truth. An absent terminal index is
-explicit; only separately authorized quiesced settlement calls
-`Storage.File.reconcile_terminal/2`. Known noncommit and outcome unknown have
-different retry rules. Do not manufacture a receipt from database coordinates.
+Exceptional import preparation is explicit: `Storage.File.prepare_successor`
+verifies/freezes/copies predecessor dependencies outside SQL and returns a local
+prepared RecoveredPrefix. Its destination, fence, exact receipt/descriptor and
+root incarnation/stamp are bound. Under freshly acquired authority the owner
+passes it as `predecessor` to `start_link`, which publishes only the current
+identity. Losing authority leaves unreachable prepared files; it does not permit
+identity publication or destructive cleanup. Normal unprepared local imports use
+the same storage implementation and admission/closure rules.
+
+Closing is separate from verification. Finish requires empty pending bytes and
+nonempty waveform; interruption requires an exact reason. Both return Closed
+after terminal sync and close. A bounded host worker independently verifies and
+installs the immutable index with `reconcile_terminal`, outside source admission
+locks while retaining its root/effect gate. A pending or failed verification
+never promotes evidence. Host finalization/manifests remain host code.
+
+For later playback, authenticate the actor and manifest in the host, then supply
+exactly root_owner, index_digest, stream_id, source_epoch, descriptor_ref, fence
+and journal_id to the generic index reader. Verify each returned segment and
+project header + PCM + WAV pad. No manifest field enters the SDK token.
+
+The complete [standalone owner](../examples/standalone_owner/README.md) is a local
+Linux host with only the installed `med_ex` dependency. It records a reproducible
+non-reference software-source trace, supports supplied recorded stereo PCM,
+exercises sparse event-only use, owns the timer and root lock, and tests
+pressure/timer collisions, owner death, discard and successor replay. Qualification
+must copy it outside the repository and run against exact installed artifact bytes.

@@ -3,7 +3,7 @@ defmodule MedEx.ContractsTest do
   alias MedEx.{MeasurementEvent, SampleFrame, StreamSpec}
 
   defp spec do
-    %StreamSpec{
+    spec = %StreamSpec{
       acquisition_id: "a",
       source_ref: "device",
       boot_id: "boot",
@@ -22,6 +22,8 @@ defmodule MedEx.ContractsTest do
         commands: []
       }
     }
+
+    %{spec | descriptor_ref: MedEx.Serialization.descriptor_ref(spec)}
   end
 
   test "unknown calibration survives; invalid rates and invented units fail" do
@@ -37,6 +39,7 @@ defmodule MedEx.ContractsTest do
   test "sample count denotes rows across channels, with exact native byte stride" do
     s = spec()
     s = %{s | channels: s.channels ++ [%{hd(s.channels) | id: "I", label: "Lead I"}]}
+    s = %{s | descriptor_ref: MedEx.Serialization.descriptor_ref(s)}
 
     f = %SampleFrame{
       stream_id: "ecg",
@@ -85,7 +88,7 @@ defmodule MedEx.ContractsTest do
     s = spec()
 
     segment = %MedEx.SegmentRef{
-      key: "chunk",
+      key: String.duplicate("b", 64) <> ".pcm",
       sha256: String.duplicate("b", 64),
       byte_size: 4,
       first_sample: 2,
@@ -144,7 +147,7 @@ defmodule MedEx.ContractsTest do
     s = spec()
 
     segment = %MedEx.SegmentRef{
-      key: "chunk",
+      key: String.duplicate("b", 64) <> ".pcm",
       sha256: String.duplicate("b", 64),
       byte_size: 2,
       first_sample: 0,

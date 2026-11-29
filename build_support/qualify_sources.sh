@@ -8,7 +8,7 @@ case "$mode" in
   *) echo 'Source mode must be local or remote' >&2; exit 2 ;;
 esac
 source "$sdk/build_support/receipt_fixture.sh"
-medex_receipt_fixture "$sdk/core/med_core/test/fixtures/receipt_vectors_v2.json"
+medex_receipt_fixture "$sdk/core/med_core/test/fixtures/receipt_vectors_v3.json"
 fabric=$(pwd -P)
 sha=$(git -C "$sdk" rev-parse HEAD)
 apps=(med_ex med_ex_opus med_ex_rtc)

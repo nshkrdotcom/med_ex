@@ -23,6 +23,8 @@ defmodule MedEx.StreamCursorTest do
       }
     }
 
+    s = %{s | descriptor_ref: MedEx.Serialization.descriptor_ref(s)}
+
     {:ok, c} = StreamCursor.new(s)
 
     f = %SampleFrame{

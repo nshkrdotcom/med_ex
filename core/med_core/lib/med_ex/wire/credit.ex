@@ -1,44 +1,57 @@
 defmodule MedEx.Wire.Credit do
   @moduledoc """
-  Bounded source-record credit for one authenticated connection and stream.
+  Pure bounded credit for an authenticated opaque connection and stream binding.
+  A frame or gap costs one operation and its exact encoded bytes. Exact local
+  coordinates prove contiguous coverage; only validated durable receipts release
+  credit. A gap is alone until its acknowledgment. Retained source bytes remain
+  the host's responsibility. Binding includes expected Receipt identity fields.
 
-  Both a frame (including its 48-byte header) and a canonical gap message cost
-  one slot and their full encoded bytes. Callers validate receipt identity,
-  progression and local coverage through `MedEx.Receipt` before acknowledging.
-  This ledger accounts for outstanding operations; it grants no authority and
-  never permits deletion of source records. A known refusal releases only credit.
-  Connection replacement invalidates the ledger, leaving source retention to
-  its owner. No sequence-delta inference or volatile acceptance releases credit.
+  After independently validating an authenticated initial receipt/handoff and
+  local retained coverage, an owner may initialize this pure value's cursor and
+  receipt fields to that proven base. Incoming acknowledgments cannot establish
+  an unproven nonzero base themselves.
   """
-  alias MedEx.Receipt
+  alias MedEx.{ContractRules, Receipt}
   @enforce_keys [:binding, :frame_limit, :byte_limit]
-  defstruct @enforce_keys ++ [operations: %{}, bytes: 0]
-  @type t :: %__MODULE__{}
-  @max_counter 0xFFFFFFFFFFFFFFFF
+  defstruct @enforce_keys ++ [operations: %{}, bytes: 0, cursor: nil, receipt: nil]
 
-  @spec new(map(), pos_integer(), pos_integer()) :: {:ok, t()} | {:error, atom()}
-  def new(binding, frame_limit \\ 15, byte_limit \\ 262_144)
+  @type operation :: %{
+          id: String.t(),
+          fingerprint: String.t(),
+          bytes: pos_integer(),
+          kind: :frame | :gap,
+          first_sequence: non_neg_integer(),
+          first_sample: non_neg_integer(),
+          sequence: non_neg_integer(),
+          sample: non_neg_integer()
+        }
+  @type t :: %__MODULE__{
+          binding: map() | nil,
+          frame_limit: pos_integer(),
+          byte_limit: pos_integer(),
+          operations: %{String.t() => operation()},
+          bytes: non_neg_integer(),
+          cursor: nil | {non_neg_integer(), non_neg_integer()},
+          receipt: nil | Receipt.t()
+        }
+  @max 0xFFFFFFFFFFFFFFFF
 
-  def new(binding, frames, bytes)
-      when is_map(binding) and map_size(binding) > 0 and is_integer(frames) and
-             frames in 1..15 and is_integer(bytes) and bytes in 1..262_144,
-      do: {:ok, %__MODULE__{binding: binding, frame_limit: frames, byte_limit: bytes}}
+  def new(binding, frame_limit \\ 32, byte_limit \\ 262_144)
+
+  def new(binding, slots, bytes)
+      when is_map(binding) and map_size(binding) > 0 and
+             is_integer(slots) and slots in 1..64 and is_integer(bytes) and bytes in 1..262_144,
+      do: {:ok, %__MODULE__{binding: binding, frame_limit: slots, byte_limit: bytes}}
 
   def new(_, _, _), do: {:error, :invalid_credit}
 
-  @spec reserve(t(), map(), map()) :: {:ok, t(), :new | :duplicate} | {:error, atom()}
-  def reserve(%__MODULE__{binding: expected} = ledger, binding, operation)
-      when is_map(expected) and binding == expected do
+  def reserve(%__MODULE__{binding: expected} = ledger, expected, operation)
+      when is_map(expected) do
     with :ok <- valid_operation(operation) do
       case Map.fetch(ledger.operations, operation.id) do
-        {:ok, ^operation} ->
-          {:ok, ledger, :duplicate}
-
-        {:ok, _} ->
-          {:error, :conflicting_operation}
-
-        :error ->
-          reserve_new(ledger, operation)
+        {:ok, ^operation} -> {:ok, ledger, :duplicate}
+        {:ok, _} -> {:error, :conflicting_operation}
+        :error -> reserve_new(ledger, operation)
       end
     end
   end
@@ -46,69 +59,97 @@ defmodule MedEx.Wire.Credit do
   def reserve(%__MODULE__{}, _, _), do: {:error, :stale_binding}
   def reserve(_, _, _), do: {:error, :invalid_credit}
 
-  defp reserve_new(ledger, operation) do
-    if map_size(ledger.operations) < ledger.frame_limit and
-         ledger.bytes + operation.bytes <= ledger.byte_limit do
-      {:ok,
-       %{
-         ledger
-         | operations: Map.put(ledger.operations, operation.id, operation),
-           bytes: ledger.bytes + operation.bytes
-       }, :new}
-    else
-      {:error, :credit_exhausted}
+  defp reserve_new(ledger, op) do
+    outstanding = ordered(ledger.operations)
+    last = List.last(outstanding)
+    expected = if last, do: ending(last), else: ledger.cursor
+
+    cond do
+      op.kind == :gap and outstanding != [] ->
+        {:error, :gap_requires_empty_credit}
+
+      Enum.any?(outstanding, &(&1.kind == :gap)) ->
+        {:error, :gap_pending}
+
+      not is_nil(expected) and beginning(op) != expected ->
+        {:error, :noncontiguous_operation}
+
+      map_size(ledger.operations) >= ledger.frame_limit or
+          ledger.bytes + op.bytes > ledger.byte_limit ->
+        {:error, :credit_exhausted}
+
+      true ->
+        {:ok,
+         %{
+           ledger
+           | operations: Map.put(ledger.operations, op.id, op),
+             bytes: ledger.bytes + op.bytes,
+             cursor: ledger.cursor || beginning(op)
+         }, :new}
     end
   end
 
-  @doc "Return one exact outstanding operation only for its current connection binding."
-  @spec lookup(t(), map(), binary()) :: {:ok, map()} | {:error, atom()}
-  def lookup(%__MODULE__{binding: expected} = ledger, binding, id)
-      when is_map(expected) and binding == expected and is_binary(id) do
+  def lookup(%__MODULE__{binding: expected} = ledger, expected, id)
+      when is_map(expected) and is_binary(id) do
     case Map.fetch(ledger.operations, id) do
       {:ok, operation} -> {:ok, operation}
       :error -> {:error, :unknown_operation}
     end
   end
 
-  def lookup(%__MODULE__{binding: expected}, binding, _)
-      when is_map(expected) and binding == expected,
-      do: {:error, :unknown_operation}
-
   def lookup(%__MODULE__{}, _, _), do: {:error, :stale_binding}
   def lookup(_, _, _), do: {:error, :invalid_credit}
 
-  @spec acknowledge(t(), map(), Receipt.t()) :: {:ok, t(), [binary()]} | {:error, atom()}
-  def acknowledge(%__MODULE__{binding: expected} = ledger, binding, %Receipt{} = receipt)
-      when is_map(expected) and binding == expected do
-    if Receipt.durable?(receipt) do
+  def acknowledge(%__MODULE__{binding: expected} = ledger, expected, receipt)
+      when is_map(expected) do
+    with {:ok, receipt} <- Receipt.parse(receipt),
+         :ok <- Receipt.validate_identity(receipt, expected),
+         :ok <- progression(ledger.receipt, receipt) do
+      point = {receipt.durable_sequence, receipt.durable_sample}
+
       {released, retained} =
-        Enum.split_with(ledger.operations, fn {_id, operation} ->
-          operation.sequence <= receipt.durable_sequence and
-            operation.sample <= receipt.durable_sample
+        Enum.split_while(ordered(ledger.operations), fn op ->
+          op.sequence <= receipt.durable_sequence and op.sample <= receipt.durable_sample
         end)
 
-      bytes = Enum.reduce(released, 0, fn {_id, operation}, total -> total + operation.bytes end)
+      actual = if released == [], do: ledger.cursor, else: ending(List.last(released))
 
-      {:ok, %{ledger | operations: Map.new(retained), bytes: ledger.bytes - bytes},
-       released |> Enum.map(&elem(&1, 0)) |> Enum.sort()}
-    else
-      {:error, :volatile_receipt}
+      if actual == point or (is_nil(actual) and point == {0, 0}) do
+        freed = Enum.reduce(released, 0, &(&1.bytes + &2))
+
+        {:ok,
+         %{
+           ledger
+           | operations: Map.new(retained, &{&1.id, &1}),
+             bytes: ledger.bytes - freed,
+             cursor: point,
+             receipt: receipt
+         }, Enum.map(released, & &1.id)}
+      else
+        {:error, :unproven_local_coverage}
+      end
     end
   end
 
-  def acknowledge(%__MODULE__{binding: expected}, binding, _)
-      when is_map(expected) and binding == expected, do: {:error, :invalid_receipt}
-
   def acknowledge(%__MODULE__{}, _, _), do: {:error, :stale_binding}
   def acknowledge(_, _, _), do: {:error, :invalid_credit}
+  defp progression(nil, _), do: :ok
+  defp progression(old, receipt), do: Receipt.observe(old, receipt)
 
-  @spec refuse(t(), map(), binary(), binary()) :: {:ok, t()} | {:error, atom()}
-  def refuse(%__MODULE__{binding: expected} = ledger, binding, id, fingerprint)
-      when is_map(expected) and binding == expected and is_binary(id) and is_binary(fingerprint) do
+  def refuse(%__MODULE__{binding: expected} = ledger, expected, id, fingerprint)
+      when is_map(expected) do
     case Map.fetch(ledger.operations, id) do
-      {:ok, %{fingerprint: ^fingerprint, bytes: bytes}} ->
-        {:ok,
-         %{ledger | operations: Map.delete(ledger.operations, id), bytes: ledger.bytes - bytes}}
+      {:ok, %{fingerprint: ^fingerprint} = op} ->
+        if List.last(ordered(ledger.operations)) == op do
+          {:ok,
+           %{
+             ledger
+             | operations: Map.delete(ledger.operations, id),
+               bytes: ledger.bytes - op.bytes
+           }}
+        else
+          {:error, :dependent_operation}
+        end
 
       {:ok, _} ->
         {:error, :conflicting_operation}
@@ -121,10 +162,9 @@ defmodule MedEx.Wire.Credit do
   def refuse(%__MODULE__{}, _, _, _), do: {:error, :stale_binding}
   def refuse(_, _, _, _), do: {:error, :invalid_credit}
 
-  @spec invalidate(t()) :: t()
-  def invalidate(%__MODULE__{} = ledger), do: %{ledger | binding: nil, operations: %{}, bytes: 0}
+  def invalidate(%__MODULE__{} = ledger),
+    do: %{ledger | binding: nil, operations: %{}, bytes: 0, cursor: nil, receipt: nil}
 
-  @spec stats(t()) :: map()
   def stats(%__MODULE__{} = ledger),
     do: %{
       outstanding_frames: map_size(ledger.operations),
@@ -134,24 +174,28 @@ defmodule MedEx.Wire.Credit do
     }
 
   defp valid_operation(
-         %{id: id, fingerprint: hash, bytes: bytes, sequence: sequence, sample: sample} = op
+         %{
+           id: id,
+           fingerprint: fingerprint,
+           bytes: bytes,
+           kind: kind,
+           first_sequence: first,
+           first_sample: sample,
+           sequence: next,
+           sample: stop
+         } = op
        )
-       when map_size(op) == 5 and is_binary(id) and byte_size(id) in 1..96 and
-              is_binary(hash) and byte_size(hash) == 64 and is_integer(bytes) and bytes > 0 do
-    if operation_values?(id, hash, sequence, sample),
-      do: :ok,
-      else: {:error, :invalid_operation}
+       when map_size(op) == 8 do
+    if ContractRules.id?(id) and byte_size(id) <= 96 and Regex.match?(~r/\A[A-Za-z0-9_-]+\z/, id) and
+         ContractRules.digest?(fingerprint) and is_integer(bytes) and bytes in 1..262_144 and
+         Enum.all?([first, sample, next, stop], &ContractRules.uint?(&1, @max)) and stop > sample and
+         ((kind == :frame and next == first + 1) or (kind == :gap and next >= first)),
+       do: :ok,
+       else: {:error, :invalid_operation}
   end
 
   defp valid_operation(_), do: {:error, :invalid_operation}
-
-  defp operation_values?(id, hash, sequence, sample) do
-    counter?(sequence) and counter?(sample) and valid_identity?(id, hash)
-  end
-
-  defp counter?(value), do: is_integer(value) and value >= 0 and value <= @max_counter
-
-  defp valid_identity?(id, hash) do
-    Regex.match?(~r/\A[A-Za-z0-9_-]+\z/, id) and Regex.match?(~r/\A[0-9a-f]{64}\z/, hash)
-  end
+  defp beginning(op), do: {op.first_sequence, op.first_sample}
+  defp ending(op), do: {op.sequence, op.sample}
+  defp ordered(operations), do: operations |> Map.values() |> Enum.sort_by(&beginning/1)
 end

@@ -135,7 +135,7 @@ defmodule MedEx.ConsumerCheckTest do
       {"name", "med_ex"},
       {"optional", false},
       {"repository", "hexpm"},
-      {"requirement", "~> 0.4.0"}
+      {"requirement", "~> 0.5.0"}
     ]
 
     expected = %{"med_ex" => Map.new(properties)}

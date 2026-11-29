@@ -24,6 +24,8 @@ defmodule MedEx.MeasurementEvent do
                 provenance: []
               ]
 
+  @field_count length(@enforce_keys) + 7
+
   @type metric :: {:value, integer(), -18..18, :unknown | String.t()} | {:missing, String.t()}
   @type t :: %__MODULE__{
           schema_version: 1,
@@ -40,9 +42,10 @@ defmodule MedEx.MeasurementEvent do
           source_record_id: String.t() | nil,
           device_status: :unknown | map(),
           device_time: :unknown | map(),
+          receipt_time: :unknown | map(),
           provenance: [map()]
         }
-  def validate(%__MODULE__{} = e) do
+  def validate(%__MODULE__{} = e) when map_size(e) == @field_count do
     valid = valid_identity?(e) and valid_observation?(e)
 
     if valid, do: :ok, else: {:error, :invalid_measurement}
@@ -68,7 +71,8 @@ defmodule MedEx.MeasurementEvent do
 
   defp metric?({code, {:value, mantissa, exponent, unit}}) do
     R.key?(code) and is_integer(mantissa) and abs(mantissa) <= 0xFFFFFFFFFFFFFFFF and
-      is_integer(exponent) and exponent in -18..18 and (unit == :unknown or R.id?(unit))
+      is_integer(exponent) and exponent in -18..18 and
+      (unit == :unknown or (unit != "unknown" and R.id?(unit)))
   end
 
   defp metric?(_), do: false
@@ -83,7 +87,8 @@ defmodule MedEx.MeasurementEvent do
   defp status?(_), do: false
   defp time?(:unknown), do: true
 
-  defp time?(%{clock_id: id, boot_id: boot, ticks: ticks, uncertainty_ticks: uncertainty}) do
+  defp time?(%{clock_id: id, boot_id: boot, ticks: ticks, uncertainty_ticks: uncertainty} = time)
+       when map_size(time) == 4 do
     R.id?(id) and R.id?(boot) and is_integer(ticks) and abs(ticks) <= 0xFFFFFFFFFFFFFFFF and
       (uncertainty == :unknown or R.uint?(uncertainty, 0xFFFFFFFFFFFFFFFF))
   end

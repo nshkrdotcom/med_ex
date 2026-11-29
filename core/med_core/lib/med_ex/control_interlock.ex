@@ -128,43 +128,42 @@ defmodule MedEx.ControlInterlock do
   end
 
   @doc "Exact cached application is historical proof; expiry only prevents a new application."
-  def device_decide(ledger, command, actual_epoch) when is_map(ledger) and is_map(command) do
-    if map_size(ledger) <= 256 and command?(command) and R.uint?(actual_epoch, 0xFFFFFFFE) do
-      decide_from_ledger(ledger, command, actual_epoch)
+  def device_decide(cached, command, actual_epoch, capacity_available?)
+      when is_map(command) and is_boolean(capacity_available?) do
+    if command?(command) and R.uint?(actual_epoch, 0xFFFFFFFE) do
+      decide_lookup(cached, command, actual_epoch, capacity_available?)
     else
       {:error, :invalid_command}
     end
   end
 
-  def device_decide(_, _, _), do: {:error, :invalid_command}
+  def device_decide(_, _, _, _), do: {:error, :invalid_command}
 
-  defp decide_from_ledger(ledger, command, actual_epoch) do
-    case Map.fetch(ledger, command.id) do
-      {:ok, %{fingerprint: fingerprint, command: cached, result: result}} ->
-        if fingerprint == command.fingerprint and cached == Map.take(command, @identity) and
-             result?(cached, result),
-           do: {:cached, result},
-           else: {:error, :command_id_conflict}
-
-      {:ok, _} ->
-        {:error, :invalid_command_ledger}
-
-      :error ->
-        decide_new_command(ledger, command, actual_epoch)
-    end
+  defp decide_lookup(
+         {:cached, %{fingerprint: fingerprint, command: cached, result: result} = entry},
+         command,
+         _,
+         _
+       )
+       when map_size(entry) == 3 do
+    if fingerprint == command.fingerprint and cached == Map.take(command, @identity) and
+         result?(cached, result), do: {:cached, result}, else: {:error, :command_id_conflict}
   end
 
-  defp decide_new_command(ledger, command, actual_epoch) do
+  defp decide_lookup(:missing, command, actual_epoch, capacity) do
     cond do
       command.expired -> {:error, :expired}
       command.expected_epoch != actual_epoch -> {:error, :stale_configuration}
-      map_size(ledger) == 256 -> {:error, :command_limit}
+      not capacity -> {:error, :command_limit}
       true -> {:execute_and_persist_result, command}
     end
   end
 
+  defp decide_lookup(_, _, _, _), do: {:error, :invalid_command_ledger}
+
   defp command?(command) do
-    Enum.all?(@identity ++ [:expired], &Map.has_key?(command, &1)) and
+    map_size(command) == length(@identity) + 1 and
+      Enum.all?(@identity ++ [:expired], &Map.has_key?(command, &1)) and
       command_identity?(command) and command_value?(command)
   end
 
@@ -191,13 +190,18 @@ defmodule MedEx.ControlInterlock do
     exact = Enum.all?(identity, &(Map.fetch(command, &1) == Map.fetch(result, &1)))
 
     case result do
-      %{outcome: :applied, epoch: epoch, application: %{observed_at: at, first_sample: first}} ->
+      %{
+        outcome: :applied,
+        epoch: epoch,
+        application: %{observed_at: at, first_sample: first} = application
+      }
+      when map_size(result) == 8 and map_size(application) == 2 ->
         exact and applied_result?(command, epoch, at, first)
 
-      %{outcome: :rejected, reason: reason} ->
+      %{outcome: :rejected, reason: reason} when map_size(result) == 7 ->
         exact and R.id?(reason)
 
-      %{outcome: :outcome_unknown} ->
+      %{outcome: :outcome_unknown} when map_size(result) == 6 ->
         exact
 
       _ ->

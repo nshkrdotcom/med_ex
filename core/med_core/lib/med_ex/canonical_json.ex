@@ -1,13 +1,15 @@
 defmodule MedEx.CanonicalJSON do
   @moduledoc "MEJ1 metadata bytes. Numbers must already be decimal strings."
   @type value :: binary() | boolean() | nil | [value()] | %{binary() => value()}
+  @max_array_entries 100_000
 
   @spec encode(value()) :: binary()
   def encode(value), do: value |> emit() |> IO.iodata_to_binary()
 
   @doc "Accept only exact canonical bytes. Re-encoding also rejects duplicate keys."
-  def decode(bytes) when is_binary(bytes) do
-    with {:ok, value} <- JSON.decode(bytes),
+  def decode(bytes) when is_binary(bytes) and byte_size(bytes) <= 268_435_456 do
+    with true <- bounded_containers?(bytes, [], false, false),
+         {:ok, value} <- JSON.decode(bytes),
          true <- encode(value) == bytes do
       {:ok, value}
     else
@@ -16,6 +18,42 @@ defmodule MedEx.CanonicalJSON do
   rescue
     ArgumentError -> {:error, :invalid_mej1}
   end
+
+  def decode(_), do: {:error, :invalid_mej1}
+
+  # Bound the current schemas' maximum array cardinality and nesting before JSON
+  # allocation. Strings/escapes cannot contribute structural commas or braces.
+  # JSON.decode and canonical replay still perform the actual syntax checks.
+  defp bounded_containers?(<<>>, [], false, false), do: true
+  defp bounded_containers?(<<>>, _, _, _), do: false
+
+  defp bounded_containers?(<<_, rest::binary>>, stack, true, true),
+    do: bounded_containers?(rest, stack, true, false)
+
+  defp bounded_containers?(<<92, rest::binary>>, stack, true, false),
+    do: bounded_containers?(rest, stack, true, true)
+
+  defp bounded_containers?(<<34, rest::binary>>, stack, quoted, false),
+    do: bounded_containers?(rest, stack, not quoted, false)
+
+  defp bounded_containers?(<<char, rest::binary>>, stack, false, false)
+       when char in [123, 91] and length(stack) < 16,
+       do: bounded_containers?(rest, [{char, 0} | stack], false, false)
+
+  defp bounded_containers?(<<char, _::binary>>, _, false, false) when char in [123, 91], do: false
+
+  defp bounded_containers?(<<44, rest::binary>>, [{91, commas} | stack], false, false)
+       when commas < @max_array_entries - 1,
+       do: bounded_containers?(rest, [{91, commas + 1} | stack], false, false)
+
+  defp bounded_containers?(<<44, _::binary>>, [{91, _} | _], false, false), do: false
+
+  defp bounded_containers?(<<char, rest::binary>>, [_ | stack], false, false)
+       when char in [125, 93],
+       do: bounded_containers?(rest, stack, false, false)
+
+  defp bounded_containers?(<<_, rest::binary>>, stack, quoted, false),
+    do: bounded_containers?(rest, stack, quoted, false)
 
   defp emit(nil), do: "null"
   defp emit(true), do: "true"

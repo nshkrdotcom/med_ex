@@ -1,7 +1,7 @@
 defmodule MedEx.ReceiptProgressTest do
   use ExUnit.Case, async: true
   alias MedEx.{Receipt, Serialization}
-  @fixture Path.join(__DIR__, "fixtures/receipt_vectors_v2.json")
+  @fixture Path.join(__DIR__, "fixtures/receipt_vectors_v3.json")
 
   test "one hashed corpus proves canonical shape, identity, commit/observe and handoff" do
     bytes = File.read!(@fixture)
@@ -11,7 +11,7 @@ defmodule MedEx.ReceiptProgressTest do
 
     assert Serialization.sha256(bytes) == expected_hash
     corpus = JSON.decode!(bytes)
-    assert corpus["api_revision"] == 2
+    assert corpus["api_revision"] == 3
     assert length(corpus["cases"]) >= 50
 
     for vector <- corpus["cases"] do
@@ -63,14 +63,14 @@ defmodule MedEx.ReceiptProgressTest do
   defp result({:ok, _}), do: "ok"
   defp result({:error, reason}), do: Atom.to_string(reason)
 
-  test "normalization is not a durable assertion and counters above JS precision remain exact" do
+  test "staging fields are refused and counters above JS precision remain exact" do
     vector = JSON.decode!(File.read!(@fixture))["cases"] |> hd()
-    {:ok, r} = Receipt.parse(vector["proposed"])
-    volatile = %{r | accepted_sample: r.durable_sample + 1}
-    refute Receipt.durable?(volatile)
-    assert Receipt.durable_prefix(volatile) == r
-    refute Receipt.exact_prefix?(volatile, r)
-    huge = %{r | durable_sample: 9_007_199_254_740_993, accepted_sample: 9_007_199_254_740_993}
+    {:ok, receipt} = Receipt.parse(vector["proposed"])
+
+    assert {:error, :invalid_receipt} =
+             Receipt.parse(Map.put(Receipt.to_map(receipt), "accepted_sample", "4800"))
+
+    huge = %{receipt | durable_sample: 9_007_199_254_740_993}
     assert {:ok, ^huge} = Receipt.parse(Receipt.to_map(huge))
   end
 
@@ -115,9 +115,7 @@ defmodule MedEx.ReceiptProgressTest do
         base
         | journal_generation: generation,
           journal_digest: Serialization.sha256("old-#{generation}"),
-          accepted_sequence: sequence,
           durable_sequence: sequence,
-          accepted_sample: sample,
           durable_sample: sample
       }
 
@@ -127,9 +125,7 @@ defmodule MedEx.ReceiptProgressTest do
         old
         | journal_generation: generation + jump,
           journal_digest: Serialization.sha256("new-#{generation}"),
-          accepted_sequence: sequence + 1,
           durable_sequence: sequence + 1,
-          accepted_sample: sample + 960,
           durable_sample: sample + 960
       }
 

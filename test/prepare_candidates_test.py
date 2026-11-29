@@ -167,7 +167,11 @@ fi
         (self.registry / "tarballs" / f"med_ex_opus-{self.versions['med_ex_opus']}.tar").write_text("med_ex_opus")
         retry = self.run_stage("build")
         self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
-        self.assertEqual(len(list(self.out.glob("build.*"))), 2)
+        attempts = [path for path in self.out.glob("build.*")
+                    if path.is_dir() and not path.is_symlink()]
+        self.assertEqual(len(attempts), 2)
+        self.assertTrue((self.out / "build.log").is_symlink())
+        self.assertIn((self.out / "build.log").resolve().parent, attempts)
 
     def test_third_party_lock_drift_fails(self):
         result = self.run_stage("sync", DRIFT="1")

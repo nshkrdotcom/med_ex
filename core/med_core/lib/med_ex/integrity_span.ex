@@ -16,7 +16,8 @@ defmodule MedEx.IntegritySpan do
           record_refs: [String.t()],
           context: map()
         }
-  def validate(%__MODULE__{} = s) do
+  @field_count length(@enforce_keys) + 6
+  def validate(%__MODULE__{} = s) when map_size(s) == @field_count do
     valid = valid_subject?(s) and valid_metadata?(s)
 
     if valid, do: :ok, else: {:error, :invalid_integrity_span}

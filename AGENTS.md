@@ -17,9 +17,12 @@ scaffolding and test guarantees that can fail.
 - Report checks blocked by missing services or tooling as NOT RUN. Do not
   publish, reset data, delete evidence, or deploy without explicit authorization.
 
-## Revision 2 architecture
+## Revision 4 design / current API 3
 
 - One waveform mechanism: StreamWriter plus immutable objects, journal and index.
+- Receipt is durable-only. Staged is volatile. Closed is terminal-recorded only.
+- Stage/discard/read never mutate storage. Owners schedule explicit groups.
+- Preserve distinct admission and outcome deadlines and aggregate closure reserve.
 - Receipt owns technical identity/progression. RecordingLimits owns capacities.
 - Core is pure; capture owns effects. File is the sole production storage backend.
 - Each consequential writer operation has explicit owner and fence. Unknown

@@ -31,11 +31,11 @@ defmodule MedEx.StateTransferFault do
     end
   end
 
-  def commit_batch(%{mode: :known_noncommit, count: 0} = s, _),
+  def commit_batch(%{mode: :known_noncommit, count: 0} = s, _, _),
     do: %Transfer{handle: %{s | count: 1}, result: {:error, {:not_committed, :injected}}}
 
-  def commit_batch(s, event) do
-    case File.commit_batch(s.file, event) do
+  def commit_batch(s, event, admit_by) do
+    case File.commit_batch(s.file, event, admit_by) do
       %Transfer{handle: handle, result: {:ok, receipt}} ->
         retire_aux(s)
         next = allocate(%{s | file: handle, count: s.count + 1})
@@ -71,8 +71,8 @@ defmodule MedEx.StateTransferFault do
   def lookup(%{mode: :lookup_throw}, _, _), do: raise("controlled lookup exception")
   def lookup(s, kind, key), do: File.lookup(s.file, kind, key)
 
-  def seal(s, terminal, reason) do
-    case File.seal(s.file, terminal, reason) do
+  def seal(s, terminal, reason, admit_by) do
+    case File.seal(s.file, terminal, reason, admit_by) do
       %Transfer{handle: handle, result: {:ok, value}} ->
         retire_aux(s)
         next = allocate(%{s | file: handle})
@@ -84,11 +84,10 @@ defmodule MedEx.StateTransferFault do
               result: {:ok, %{value | receipt: %{value.receipt | journal_digest: "bad"}}}
             }
 
-          :seal_index ->
+          :seal_status ->
             %Transfer{
               handle: next,
-              result:
-                {:ok, %{value | index: %{value.index | next_sample: value.index.next_sample + 1}}}
+              result: {:ok, %{value | status: :interrupted}}
             }
 
           :seal_throw ->
@@ -168,9 +167,9 @@ defmodule MedEx.StorageContractTest do
     seam(:success)
     {:ok, writer} = F.start(f)
     {:ok, _} = StreamWriter.push(writer, "f1", F.frame(0), 1000)
-    assert {:ok, r} = StreamWriter.checkpoint(writer, "f1", 1000)
-    assert Receipt.durable?(r)
-    assert {:ok, _} = StreamWriter.finish(writer, "f1", 5000)
+    assert {:ok, r} = StreamWriter.checkpoint(writer, "f1", F.effect(1000))
+    assert {:ok, ^r} = Receipt.parse(r)
+    assert {:ok, _} = StreamWriter.finish(writer, "f1", F.effect(5000))
     {allocated, closed} = count_resources()
     assert length(allocated) == 3
     assert allocated == closed and length(Enum.uniq(closed)) == 3
@@ -196,7 +195,7 @@ defmodule MedEx.StorageContractTest do
       {:ok, writer} = F.start(local)
       {:ok, _} = StreamWriter.push(writer, "f1", F.frame(0), 1000)
       ref = Process.monitor(writer)
-      assert {:error, {:outcome_unknown, _}} = StreamWriter.checkpoint(writer, "f1", 1000)
+      assert {:error, {:unknown, _}} = StreamWriter.checkpoint(writer, "f1", F.effect(1000))
       assert_receive {:DOWN, ^ref, :process, ^writer, :normal}
       {allocated, closed} = count_resources()
       assert length(allocated) == 2 and allocated == closed and length(Enum.uniq(closed)) == 2
@@ -209,32 +208,51 @@ defmodule MedEx.StorageContractTest do
     {:ok, writer} = F.start(f)
     {:ok, initial} = StreamWriter.receipt(writer, "f1", 1000)
     {:ok, _} = StreamWriter.push(writer, "f1", F.frame(0), 1000)
-    assert {:error, {:not_committed, :injected}} = StreamWriter.checkpoint(writer, "f1", 1000)
+
+    assert {:error, {:not_committed, :injected}} =
+             StreamWriter.checkpoint(writer, "f1", F.effect(1000))
+
     {:ok, observed} = StreamWriter.receipt(writer, "f1", 1000)
-    assert Receipt.durable_prefix(observed) == initial
-    assert {:ok, durable} = StreamWriter.checkpoint(writer, "f1", 1000)
+    assert observed == initial
+    assert {:ok, durable} = StreamWriter.checkpoint(writer, "f1", F.effect(1000))
     assert durable.durable_sample == 960
-    assert {:ok, _} = StreamWriter.finish(writer, "f1", 5000)
+    assert {:ok, _} = StreamWriter.finish(writer, "f1", F.effect(5000))
     {allocated, closed} = count_resources()
     assert allocated == closed
   end
 
-  test "malformed/throwing usage and lookup cannot acknowledge progress", f do
-    for mode <- [:usage_bad, :usage_throw, :lookup_bad, :lookup_throw] do
+  test "malformed/throwing usage and lookup never acknowledge and close adopted resources", f do
+    for mode <- [:usage_bad, :usage_throw] do
+      seam(mode)
+      local = %{f | dir: Path.join(f.root, Atom.to_string(mode))}
+      assert {:error, {:unknown, _}} = F.start(local)
+      {allocated, closed} = count_resources()
+      assert allocated == closed
+      assert {:ok, %{receipt: %{durable_sample: 0}}} = F.recover(local)
+    end
+
+    for mode <- [:lookup_bad, :lookup_throw] do
       seam(mode)
       local = %{f | dir: Path.join(f.root, Atom.to_string(mode))}
       {:ok, writer} = F.start(local)
       ref = Process.monitor(writer)
 
-      result =
-        if mode in [:usage_bad, :usage_throw] do
-          StreamWriter.push(writer, "f1", F.frame(0), 1000)
-        else
-          gap = %{id: "gap"}
-          StreamWriter.record_gap(writer, "f1", gap, 1000)
-        end
+      gap = %{
+        id: "gap",
+        first_sequence: 0,
+        next_sequence: 0,
+        irreversible: true,
+        span: %MedEx.IntegritySpan{
+          stream_id: "audio",
+          source_epoch: 0,
+          code: :source_gap,
+          source: "device",
+          first_sample: 0,
+          end_sample: 1
+        }
+      }
 
-      assert {:error, {:outcome_unknown, _}} = result
+      assert {:error, {:staging_unknown, _}} = StreamWriter.record_gap(writer, "f1", gap, 1000)
       assert_receive {:DOWN, ^ref, :process, ^writer, :normal}
       {allocated, closed} = count_resources()
       assert allocated == closed
@@ -243,17 +261,18 @@ defmodule MedEx.StorageContractTest do
   end
 
   test "malformed or thrown seal validates installed truth only through recovery", f do
-    for mode <- [:seal_bad, :seal_index, :seal_throw, :close_error, :close_throw] do
+    for mode <- [:seal_bad, :seal_status, :seal_throw, :close_error, :close_throw] do
       seam(mode)
       local = %{f | dir: Path.join(f.root, Atom.to_string(mode))}
       {:ok, writer} = F.start(local)
       {:ok, _} = StreamWriter.push(writer, "f1", F.frame(0), 1000)
+      {:ok, _} = StreamWriter.checkpoint(writer, "f1", F.effect())
       ref = Process.monitor(writer)
-      assert {:error, {:outcome_unknown, _}} = StreamWriter.finish(writer, "f1", 5000)
+      assert {:error, {:unknown, _}} = StreamWriter.finish(writer, "f1", F.effect(5000))
       assert_receive {:DOWN, ^ref, :process, ^writer, :normal}
       {allocated, closed} = count_resources()
       assert allocated == closed and length(Enum.uniq(closed)) == length(closed)
-      assert {:ok, %{sealed: true}} = F.recover(local)
+      assert {:ok, %{terminal_recorded: true, sealed: false}} = F.recover(local)
     end
   end
 end

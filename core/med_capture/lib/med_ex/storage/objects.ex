@@ -1,9 +1,10 @@
 defmodule MedEx.Storage.Objects do
   @moduledoc false
-  alias MedEx.Serialization
   @block 65_536
 
-  def install(dir, name, bytes, hook) do
+  # The caller supplies its once-computed native/index digest. Existing immutable
+  # destinations are still hashed from their actual bytes before reuse.
+  def install(dir, name, bytes, hook, digest) do
     temp = Path.join(dir, ".#{nonce()}.part")
 
     with {:ok, fd} <- :file.open(temp, [:raw, :binary, :write, :exclusive]) do
@@ -13,7 +14,7 @@ defmodule MedEx.Storage.Objects do
              :ok <- :file.sync(fd),
              :ok <- hook.(:after_object_sync),
              :ok <-
-               link(temp, Path.join(dir, name), byte_size(bytes), Serialization.sha256(bytes)),
+               link(temp, Path.join(dir, name), byte_size(bytes), digest),
              :ok <- sync_directory(dir),
              do: hook.(:after_object_install)
       after
