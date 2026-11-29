@@ -1356,11 +1356,27 @@ defmodule MedEx.ConsumerCheck do
   defp verify_package_path!(app, path) do
     segments = path_segments!(path)
 
-    if Enum.any?(
-         segments,
-         &(&1 in ~w(.git .weld deps _build test tools extensions .mix_sources.json))
-       ) or
-         (Path.basename(path) == "mix.exs" and path != "mix.exs") do
+    # composition.exs ships the standalone owner as a runnable example.
+    project_file_allowed? =
+      case {app, segments} do
+        {:med_ex, ["examples", "standalone_owner", "mix.exs"]} ->
+          true
+
+        {:med_ex, ["examples", "standalone_owner", "test" | files]} ->
+          List.last(files) != "mix.exs"
+
+        {_, ["mix.exs"]} ->
+          true
+
+        _ ->
+          "test" not in segments and List.last(segments) != "mix.exs"
+      end
+
+    if not project_file_allowed? or
+         Enum.any?(
+           segments,
+           &(&1 in ~w(.git .weld deps _build tools extensions .mix_sources.json))
+         ) do
       raise "Unexpected source or working file in #{app} Hex contents: #{path}"
     end
   end

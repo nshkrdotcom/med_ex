@@ -173,6 +173,32 @@ defmodule MedEx.ConsumerCheckTest do
     end
   end
 
+  test "only the base archive may ship the standalone owner's Mix project and tests" do
+    example = "examples/standalone_owner"
+
+    files =
+      for path <- ~w(mix.exs test/owner_test.exs test/root_owner_test.exs test/test_helper.exs),
+          do: {Path.join(example, path), "fixture bytes"}
+
+    root = [{"mix.exs", "fixture bytes"}]
+    assert :ok = MedEx.ConsumerCheck.verify_package_files!(:med_ex, root ++ files)
+
+    for path <- [
+          "test/host_test.exs",
+          "examples/other/mix.exs",
+          example <> "/test/deps/local.ex",
+          example <> "/test/nested/mix.exs"
+        ] do
+      assert_raise RuntimeError, ~r/Unexpected source or working file/, fn ->
+        MedEx.ConsumerCheck.verify_package_files!(:med_ex, [{path, ""} | root])
+      end
+    end
+
+    assert_raise RuntimeError, ~r/Unexpected source or working file/, fn ->
+      MedEx.ConsumerCheck.verify_package_files!(:med_ex_opus, root ++ files)
+    end
+  end
+
   @tag :tmp_dir
   test "native source and build recipe changes invalidate path qualification", %{tmp_dir: root} do
     on_exit(fn -> File.rm_rf!(root) end)
