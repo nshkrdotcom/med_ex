@@ -35,7 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   model under qualification; neither becomes runtime architecture.
 - Replace obsolete fixtures/tests and public API inventory, update composition,
   package requirements and all current integration/release guides.
-- Coordinate Opus 0.4.0 and Fabric 0.4.0 while retaining RTC 0.3.0 unchanged.
+- Coordinate Opus 0.4.0 and Fabric 0.4.0 with the RTC 0.3.1 peer-lease correction.
   Genuine dependency resolution, candidate Weld, Elixir/static/runtime gates and
   complete installed/fault/soak qualification remain required before release.
 

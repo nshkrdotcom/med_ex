@@ -20,7 +20,7 @@ identity, authorization, exclusive root ownership and clinical interpretation.
 |---|---|---|---|
 | med_ex | 0.5.0 | Weld package projection | Technical contracts and durable streams |
 | med_ex_opus | 0.4.0 | Direct Mix | One owner-bound encoder and native Port |
-| med_ex_rtc | 0.3.0 | Direct Mix | Concrete owner-bound WebRTC/RTP peer |
+| med_ex_rtc | 0.3.1 | Direct Mix | Concrete owner-bound WebRTC/RTP peer |
 
 The optional providers have no dependency on this base package or on each other.
 The base starts no recording or media service and contains no browser assets.
@@ -33,7 +33,7 @@ Use Elixir ~> 1.20; the checked-in toolchain pins Elixir 1.20.5 and OTP 29.1.2.
 See `.tool-versions` for exact development tooling. SDK API revision is 3.
 Journal and index identity are current v3; MEX1 and MEJ1 retain their binary
 encoding and hash domains. Fabric owns its acquisition protocol; no RPC codec
-or Fabric message vocabulary is part of this SDK. RTC stays at 0.3.0 unchanged.
+or Fabric message vocabulary is part of this SDK. RTC 0.3.1 separates peer authority lifetime from packet freshness.
 
 ## Recording
 
