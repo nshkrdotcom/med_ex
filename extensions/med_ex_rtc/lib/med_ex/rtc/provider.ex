@@ -318,13 +318,19 @@ defmodule MedEx.RTC.Provider do
         {:reply, {:error, {:not_committed, :not_connected}}, s}
 
       true ->
-        case submit(s, payload, sequence, tick, deadline) do
-          :ok -> {:reply, :ok, if(s.leased, do: s, else: arm_expiry(s, deadline))}
-          {:error, {:not_committed, _} = reason} -> {:reply, {:error, reason}, s}
-          {:error, reason} -> {:stop, :normal, {:error, reason}, s}
-        end
+        finish_submission(s, deadline, submit(s, payload, sequence, tick, deadline))
     end
   end
+
+  defp finish_submission(s, deadline, :ok) do
+    next = if s.leased, do: s, else: arm_expiry(s, deadline)
+    {:reply, :ok, next}
+  end
+
+  defp finish_submission(s, _, {:error, {:not_committed, _} = reason}),
+    do: {:reply, {:error, reason}, s}
+
+  defp finish_submission(s, _, {:error, reason}), do: {:stop, :normal, {:error, reason}, s}
 
   defp submit(s, payload, sequence, tick, deadline) do
     # ExWebRTC 0.18 send_rtp is a cast. Its public statistics query is a
