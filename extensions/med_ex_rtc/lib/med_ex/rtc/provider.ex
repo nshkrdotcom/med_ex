@@ -5,7 +5,8 @@ defmodule MedEx.RTC.Provider do
   owner supplies logical emitted sequence and elapsed 48 kHz media ticks; this
   boundary alone performs modulo conversion. A caller-local monotonic deadline
   is checked immediately before transport submission. Unknown sends retire the
-  peer; already submitted packets cannot be recalled.
+  peer; already submitted packets cannot be recalled. An optional explicit
+  owner lease separates peer lifetime from per-packet freshness.
   """
   use GenServer, restart: :temporary
   alias ExRTP.Packet
@@ -30,7 +31,7 @@ defmodule MedEx.RTC.Provider do
              ref: ref,
              offer: offer,
              options: opts,
-             deadline: now() + @negotiation_ms
+             deadline: startup_deadline(opts)
            }) do
       handle = %__MODULE__{pid: pid, ref: ref, owner: owner}
 
@@ -81,6 +82,22 @@ defmodule MedEx.RTC.Provider do
   def send_opus(%__MODULE__{}, _, _, _, _), do: {:error, :not_owner}
   def send_opus(_, _, _, _, _), do: {:error, :invalid_peer}
 
+  @doc "Extend an explicit peer lease before it expires, without submitting media."
+  def renew_lease(%__MODULE__{owner: owner} = peer, deadline) when owner == self() do
+    if valid_lease?(deadline) do
+      GenServer.call(peer.pid, {:renew_lease, peer.ref, deadline}, @operation_ms)
+    else
+      {:error, {:not_committed, :invalid_deadline}}
+    end
+  catch
+    :exit, _ ->
+      retire(peer)
+      {:error, {:outcome_unknown, :rtc_call_failed}}
+  end
+
+  def renew_lease(%__MODULE__{}, _), do: {:error, :not_owner}
+  def renew_lease(_, _), do: {:error, :invalid_peer}
+
   def close(%__MODULE__{owner: owner} = peer) when owner == self() do
     if Process.alive?(peer.pid),
       do: GenServer.call(peer.pid, {:close, peer.ref}, @operation_ms),
@@ -99,6 +116,11 @@ defmodule MedEx.RTC.Provider do
 
   def close(%__MODULE__{}), do: {:error, :not_owner}
   def close(_), do: {:error, :invalid_peer}
+
+  defp startup_deadline(opts) do
+    deadline = now() + @negotiation_ms
+    min(deadline, Keyword.get(opts, :lease_deadline, deadline))
+  end
 
   defp start_peer(initial) do
     case GenServer.start_link(__MODULE__, initial, timeout: @negotiation_ms + 1_000) do
@@ -149,19 +171,25 @@ defmodule MedEx.RTC.Provider do
   defp initialize_peer(pc, initial, owner_ref, caller_ref) do
     case negotiate(pc, initial, owner_ref, caller_ref) do
       {:ok, track_id, answer} ->
+        state = %{
+          owner: initial.owner,
+          owner_ref: owner_ref,
+          caller: initial.caller,
+          caller_ref: caller_ref,
+          ref: initial.ref,
+          pc: pc,
+          track_id: track_id,
+          answer: answer,
+          state: :connecting,
+          leased: Keyword.has_key?(initial.options, :lease_deadline),
+          expiry: nil
+        }
+
         {:ok,
-         %{
-           owner: initial.owner,
-           owner_ref: owner_ref,
-           caller: initial.caller,
-           caller_ref: caller_ref,
-           ref: initial.ref,
-           pc: pc,
-           track_id: track_id,
-           answer: answer,
-           state: :connecting,
-           expiry: nil
-         }}
+         if(state.leased,
+           do: arm_expiry(state, initial.options[:lease_deadline]),
+           else: state
+         )}
 
       {:error, reason} ->
         stop_pc(pc)
@@ -240,33 +268,63 @@ defmodule MedEx.RTC.Provider do
   end
 
   @impl true
-  def handle_call({:answer, ref}, {caller, _}, %{ref: ref, caller: caller} = s),
-    do: {:reply, {:ok, s.answer}, s}
+  def handle_call({:answer, ref}, {caller, _}, %{ref: ref, caller: caller} = s) do
+    if lease_expired?(s),
+      do: {:stop, :normal, {:error, :expired}, s},
+      else: {:reply, {:ok, s.answer}, s}
+  end
 
   def handle_call(_, {caller, _}, s) when caller != s.owner, do: {:reply, {:error, :not_owner}, s}
   def handle_call({:close, ref}, _, %{ref: ref} = s), do: {:stop, :normal, :ok, s}
+
+  def handle_call({:renew_lease, ref, deadline}, _, %{ref: ref, leased: true} = s) do
+    cond do
+      lease_expired?(s) ->
+        {:stop, :normal, {:error, {:not_committed, :expired}}, s}
+
+      not valid_lease?(deadline) or deadline <= elem(s.expiry, 2) ->
+        {:reply, {:error, {:not_committed, :invalid_deadline}}, s}
+
+      true ->
+        {:reply, :ok, arm_expiry(s, deadline)}
+    end
+  end
 
   def handle_call({:send_opus, ref, payload, sequence, tick, deadline}, _, %{ref: ref} = s) do
     cond do
       not valid_packet?(payload, sequence, tick) or not is_integer(deadline) ->
         {:reply, {:error, {:not_committed, :invalid_packet}}, s}
 
-      now() >= deadline ->
+      lease_expired?(s) ->
         {:stop, :normal, {:error, {:not_committed, :expired}}, s}
+
+      true ->
+        send_packet(s, payload, sequence, tick, deadline)
+    end
+  end
+
+  def handle_call(_, _, s), do: {:reply, {:error, :invalid_peer_operation}, s}
+
+  defp send_packet(s, payload, sequence, tick, deadline) do
+    deadline = if s.leased, do: min(deadline, elem(s.expiry, 2)), else: deadline
+
+    cond do
+      now() >= deadline ->
+        if s.leased,
+          do: {:reply, {:error, {:not_committed, :expired}}, s},
+          else: {:stop, :normal, {:error, {:not_committed, :expired}}, s}
 
       s.state != :connected ->
         {:reply, {:error, {:not_committed, :not_connected}}, s}
 
       true ->
         case submit(s, payload, sequence, tick, deadline) do
-          :ok -> {:reply, :ok, arm_expiry(s, deadline)}
+          :ok -> {:reply, :ok, if(s.leased, do: s, else: arm_expiry(s, deadline))}
           {:error, {:not_committed, _} = reason} -> {:reply, {:error, reason}, s}
           {:error, reason} -> {:stop, :normal, {:error, reason}, s}
         end
     end
   end
-
-  def handle_call(_, _, s), do: {:reply, {:error, :invalid_peer_operation}, s}
 
   defp submit(s, payload, sequence, tick, deadline) do
     # ExWebRTC 0.18 send_rtp is a cast. Its public statistics query is a
@@ -314,7 +372,7 @@ defmodule MedEx.RTC.Provider do
   def handle_info({:ex_webrtc, pc, _}, %{pc: pc} = s), do: {:noreply, s}
 
   def handle_info({:expiry, token}, %{expiry: {_, token, deadline}} = s) do
-    if now() >= deadline, do: {:stop, :normal, s}, else: {:noreply, s}
+    if now() >= deadline, do: {:stop, :normal, s}, else: {:noreply, arm_expiry(s, deadline)}
   end
 
   def handle_info({:expiry, _}, s), do: {:noreply, s}
@@ -323,6 +381,9 @@ defmodule MedEx.RTC.Provider do
   def handle_info({:EXIT, pc, _}, %{pc: pc} = s), do: {:stop, :normal, s}
   def handle_info({:EXIT, caller, _}, %{caller: caller} = s), do: {:stop, :normal, s}
   def handle_info(_, s), do: {:noreply, s}
+
+  defp lease_expired?(%{leased: true, expiry: {_, _, deadline}}), do: now() >= deadline
+  defp lease_expired?(_), do: false
 
   defp arm_expiry(s, deadline) do
     if s.expiry, do: Process.cancel_timer(elem(s.expiry, 0))
@@ -369,7 +430,7 @@ defmodule MedEx.RTC.Provider do
   @doc "Validate owner and bounded ICE configuration before opening a signaling listener or peer."
   def validate_options(opts) when is_list(opts) do
     if Keyword.keyword?(opts) and option_keys?(Keyword.keys(opts)) and
-         local_owner?(opts[:owner]) and
+         local_owner?(opts[:owner]) and lease_option?(opts) and
          ice_policy?(
            Keyword.get(opts, :ice_servers, []),
            Keyword.get(opts, :ice_transport_policy, :all)
@@ -382,8 +443,18 @@ defmodule MedEx.RTC.Provider do
 
   defp option_keys?(keys) do
     length(keys) == length(Enum.uniq(keys)) and
-      Enum.all?(keys, &(&1 in [:owner, :ice_servers, :ice_transport_policy]))
+      Enum.all?(keys, &(&1 in [:owner, :ice_servers, :ice_transport_policy, :lease_deadline]))
   end
+
+  defp lease_option?(opts) do
+    case Keyword.fetch(opts, :lease_deadline) do
+      :error -> true
+      {:ok, deadline} -> valid_lease?(deadline)
+    end
+  end
+
+  defp valid_lease?(deadline) when is_integer(deadline), do: (deadline - now()) in 1..0xFFFFFFFF
+  defp valid_lease?(_), do: false
 
   defp local_owner?(owner), do: is_pid(owner) and node(owner) == node() and Process.alive?(owner)
 

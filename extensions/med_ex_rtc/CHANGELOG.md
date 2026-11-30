@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-11-30
+
+- Support an explicit owner-renewed peer lease independent of per-packet
+  freshness; retain integer-deadline behavior for existing callers.
+- Add real receiver tests for media gaps, renewal without media, stale-packet refusal and
+  expiry before any packet or during an attempted late renewal.
+
 ## [0.3.0] - 2026-11-26
 
 ### Breaking changes
@@ -43,6 +50,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Add the ExWebRTC provider for send-only WebRTC preview and Opus RTP.
 - Integrate with MedEx `~> 0.2.0`.
 
+[0.3.1]: https://github.com/nshkrdotcom/med_ex/compare/med_ex_rtc-v0.3.0...med_ex_rtc-v0.3.1
 [0.3.0]: https://github.com/nshkrdotcom/med_ex/compare/med_ex_rtc-v0.2.1...med_ex_rtc-v0.3.0
 [0.2.1]: https://github.com/nshkrdotcom/med_ex/compare/med_ex_rtc-v0.2.0...med_ex_rtc-v0.2.1
 [0.2.0]: https://github.com/nshkrdotcom/med_ex/compare/med_ex_rtc-v0.1.0...med_ex_rtc-v0.2.0

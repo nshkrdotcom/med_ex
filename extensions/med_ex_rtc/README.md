@@ -11,7 +11,7 @@
 
 `med_ex_rtc` is an independent concrete send-only Opus/WebRTC capability. It
 requires Elixir `~> 1.20`, ExWebRTC `~> 0.18.0` and ExRTP `~> 0.4`; it has no
-dependency on `med_ex` or `med_ex_opus`. Add `{:med_ex_rtc, "~> 0.3.0"}` to the
+dependency on `med_ex` or `med_ex_opus`. Add `{:med_ex_rtc, "~> 0.3.1"}` to the
 host and build directly from `extensions/med_ex_rtc`.
 
 ## Owner-bound peer
@@ -34,7 +34,7 @@ and encoded Opus packets. `answer/2` requires one receive-only audio media
 section advertising Opus at 48 kHz. It returns an opaque peer handle and fully
 gathered send-only answer. The handle is not a public ExWebRTC PID or track ID;
 `peer_ref/1` is the supported notification identity. Notifications are
-`{:med_ex_rtc, peer_ref, state}`. Only the explicit owner may send or close.
+`{:med_ex_rtc, peer_ref, state}`. Only the explicit owner may send, renew or close.
 The startup caller may differ from the owner; loss of either retires the peer.
 
 `send_opus/5` accepts one 1–1,275-byte Opus packet, an unsigned 64-bit logical
@@ -49,18 +49,27 @@ The deadline is checked in the caller and again at the concrete transport
 submission boundary. The ExWebRTC send API is asynchronous; a subsequent
 ordered public statistics query confirms packet processing. An unconfirmed
 submission returns an unknown outcome and retires the peer. Already submitted
-packets cannot be recalled. Deadline expiry, transport failure, disconnect,
-owner loss and caller abandonment close the child peer. Hosts treat preview
+packets cannot be recalled. Without an explicit lease, the last successfully
+submitted deadline also bounds peer lifetime, preserving the original contract.
+With `lease_deadline: local_monotonic_ms` on `answer/2`, the peer expires at that
+independent deadline even before any media arrives. Submission is still bounded
+by both packet freshness and the lease; known stale packets do not renew or
+retire a current leased peer. Only the owner may call `renew_lease/2` with a
+strictly later deadline before expiry. An unknown renewal outcome retires the
+peer. The host remains responsible for verifying and renewing actual authority.
+Lease expiry, transport failure, disconnect, owner loss and caller abandonment
+close the child peer. Hosts treat preview
 failure as a drop, never as failure of already committed source evidence.
 Negotiation is bounded to ten seconds with an eleven-second outer startup
-bound; ICE gathering is bounded to five seconds; sends and close are bounded
+bound; ICE gathering is bounded to five seconds; sends, renewal and close are bounded
 to one second or the earlier supplied deadline.
 
 ## ICE policy and qualification
 
 `validate_options/1` checks the same bounded owner and ICE policy used by
 `answer/2`, without opening a peer. Hosts can call it before activating a
-listener. Options are `:owner`, `:ice_servers` and `:ice_transport_policy`.
+listener. Options are `:owner`, `:ice_servers`, `:ice_transport_policy` and the
+optional `:lease_deadline` (a future local monotonic millisecond deadline).
 The server list is bounded to eight entries and eight URLs per entry. Relay
 policy requires an explicit TURN URL. Configure TURN credentials in authorized
 runtime configuration, and select relay on both peers when qualifying relay

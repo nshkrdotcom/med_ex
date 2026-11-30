@@ -16,7 +16,14 @@ defmodule MedEx.RTC.ProviderTest do
         [child_spec: 1, module_info: 0, module_info: 1, __info__: 1, __struct__: 0, __struct__: 1]
 
     assert Enum.sort(Provider.__info__(:functions) -- internal) ==
-             Enum.sort(answer: 2, send_opus: 5, close: 1, peer_ref: 1, validate_options: 1)
+             Enum.sort(
+               answer: 2,
+               send_opus: 5,
+               renew_lease: 2,
+               close: 1,
+               peer_ref: 1,
+               validate_options: 1
+             )
 
     config = Mix.Project.config()
 
@@ -50,7 +57,7 @@ defmodule MedEx.RTC.ProviderTest do
   end
 
   defp connected(opts \\ []) do
-    {receiver, offer} = receiver(opts)
+    {receiver, offer} = receiver(Keyword.delete(opts, :lease_deadline))
     assert {:ok, peer, answer} = Provider.answer(offer, Keyword.put(opts, :owner, self()))
     assert peer.pid in elem(Process.info(self(), :links), 1)
     ref = Provider.peer_ref(peer)
@@ -97,6 +104,7 @@ defmodule MedEx.RTC.ProviderTest do
              |> Task.await()
 
     assert {:error, :not_owner} = Task.async(fn -> Provider.close(peer) end) |> Task.await()
+    assert {:error, :invalid_peer_operation} = Provider.renew_lease(peer, now() + 1_000)
 
     assert {:error, {:not_committed, :invalid_packet}} =
              Provider.send_opus(peer, <<>>, 0, 0, now() + 1000)
@@ -150,6 +158,78 @@ defmodule MedEx.RTC.ProviderTest do
     send(owner, :done)
     assert_receive {:DOWN, ^wrapper_monitor, :process, _, :normal}, 2000
     assert_receive {:DOWN, ^child_monitor, :process, _, _}, 2000
+  end
+
+  test "explicit lease survives packet gaps and renews without media" do
+    deadline = now() + 4_000
+    {peer, receiver} = connected(lease_deadline: deadline)
+    %{pc: pc, expiry: {_, _, ^deadline}} = :sys.get_state(peer.pid)
+    monitor = Process.monitor(pc)
+
+    assert {:error, :not_owner} =
+             Task.async(fn -> Provider.renew_lease(peer, deadline + 1_000) end) |> Task.await()
+
+    assert {:error, {:not_committed, :invalid_deadline}} = Provider.renew_lease(peer, deadline)
+    assert :ok = Provider.send_opus(peer, @packet, 0, 0, now() + 200)
+    assert_receive {:ex_webrtc, ^receiver, {:rtp, _, _, %{sequence_number: 0}}}, 2_000
+    Process.sleep(350)
+    assert Process.alive?(pc)
+
+    assert {:error, {:not_committed, :expired}} =
+             Provider.send_opus(peer, @packet, 1, 960, now() - 1)
+
+    # Check the separate server-side boundary too; a stale queued packet must
+    # not shorten the independently leased peer or consume a sequence.
+    assert {:error, {:not_committed, :expired}} =
+             GenServer.call(peer.pid, {:send_opus, peer.ref, @packet, 1, 960, now() - 1})
+
+    refute_receive {:ex_webrtc, ^receiver, {:rtp, _, _, _}}, 100
+
+    renewed = deadline + 1_500
+    assert :ok = Provider.renew_lease(peer, renewed)
+    assert %{expiry: {_, _, ^renewed}} = :sys.get_state(peer.pid)
+    Process.sleep(max(0, deadline - now() + 25))
+    assert Process.alive?(pc)
+    assert :ok = Provider.send_opus(peer, @packet, 1, 19_200, now() + 200)
+
+    assert_receive {:ex_webrtc, ^receiver,
+                    {:rtp, _, _, %{sequence_number: 1, timestamp: 19_200}}},
+                   2_000
+
+    assert %{expiry: {_, _, ^renewed}} = :sys.get_state(peer.pid)
+    assert_receive {:DOWN, ^monitor, :process, ^pc, _}, max(100, renewed - now() + 2_000)
+    assert now() >= renewed
+  end
+
+  test "a renewal queued before expiry cannot revive an expired explicit lease" do
+    deadline = now() + 3_500
+    {peer, receiver} = connected(lease_deadline: deadline)
+    %{pc: pc, expiry: {_, _, ^deadline}} = :sys.get_state(peer.pid)
+    monitor = Process.monitor(pc)
+    Process.sleep(max(0, deadline - now() - 500))
+    :ok = :sys.suspend(peer.pid)
+    assert now() < deadline
+
+    task =
+      Task.async(fn ->
+        Process.sleep(max(0, deadline - now() + 50))
+        :sys.resume(peer.pid)
+      end)
+
+    assert {:error, {:not_committed, :expired}} = Provider.renew_lease(peer, deadline + 2_000)
+    assert :ok = Task.await(task)
+    assert_receive {:DOWN, ^monitor, :process, ^pc, _}, 2_000
+    refute_receive {:ex_webrtc, ^receiver, {:rtp, _, _, _}}, 100
+  end
+
+  test "initial explicit lease expires even before the first packet" do
+    {_, offer} = receiver()
+    deadline = now() + 1_500
+    assert {:ok, peer, _} = Provider.answer(offer, owner: self(), lease_deadline: deadline)
+    %{pc: pc, expiry: {_, _, ^deadline}} = :sys.get_state(peer.pid)
+    monitor = Process.monitor(pc)
+    assert_receive {:DOWN, ^monitor, :process, ^pc, _}, max(100, deadline - now() + 2_000)
+    assert now() >= deadline
   end
 
   test "distinct caller abandonment and failed negotiation leave no peer behind" do
@@ -224,6 +304,11 @@ defmodule MedEx.RTC.ProviderTest do
     end
 
     assert {:error, :invalid_owner_or_options} = Provider.answer("v=0", owner: nil)
+
+    for invalid <- [nil, "deadline", now() - 1, now() + 0x100000000 + 10_000] do
+      assert {:error, :invalid_owner_or_options} =
+               Provider.answer("v=0", owner: self(), lease_deadline: invalid)
+    end
 
     assert {:error, :invalid_owner_or_options} =
              Provider.answer("v=0", owner: self(), arbitrary: true)
