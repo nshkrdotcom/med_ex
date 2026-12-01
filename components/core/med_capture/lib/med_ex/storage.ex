@@ -1,6 +1,53 @@
 defmodule MedEx.Storage do
   @moduledoc false
   alias MedEx.Storage.{Transfer, Usage}
+  require Logger
+
+  # Storage errors may carry paths, buffers or complete GenServer calls. Keep
+  # the exception class and code locations, not the exception message or args.
+  def report_failure(kind, reason, stacktrace) do
+    locations =
+      stacktrace
+      |> Enum.take(8)
+      |> Enum.map_join(" <- ", &location/1)
+
+    Logger.warning(
+      "medex_storage_failure kind=#{kind} reason=#{failure_code(reason)} at=#{locations}"
+    )
+  end
+
+  defp location({module, function, args, info}) when is_list(args),
+    do: location({module, function, length(args), info})
+
+  defp location({module, function, arity, info})
+       when is_atom(module) and is_atom(function) and is_integer(arity) and is_list(info) do
+    mfa = Exception.format_mfa(module, function, arity)
+
+    case List.keyfind(info, :line, 0) do
+      {:line, line} when is_integer(line) -> "#{mfa}:#{line}"
+      _ -> mfa
+    end
+  end
+
+  defp location(_), do: "redacted"
+
+  defp failure_code(%{__exception__: true, __struct__: module, reason: reason})
+       when is_atom(module) and is_atom(reason),
+       do: inspect({module, reason})
+
+  defp failure_code(%{__exception__: true, __struct__: module}) when is_atom(module),
+    do: inspect(module)
+
+  defp failure_code({%{__exception__: true} = error, trace}) when is_list(trace),
+    do: failure_code(error)
+
+  defp failure_code({cause, {module, function, args}})
+       when is_atom(module) and is_atom(function) and is_list(args),
+       do: failure_code(cause)
+
+  defp failure_code({reason, _}) when is_atom(reason), do: Atom.to_string(reason)
+  defp failure_code(reason) when is_atom(reason), do: Atom.to_string(reason)
+  defp failure_code(_), do: "unclassified"
 
   @callback open(keyword()) ::
               Transfer.t() | {:error, {:not_committed | :unknown, term()}}

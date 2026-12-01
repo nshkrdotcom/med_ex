@@ -205,6 +205,38 @@ defmodule MedEx.StreamWriterTest do
     assert prefix.receipt.durable_sequence == 1
   end
 
+  test "storage exception reports its origin without disclosing the payload or changing outcome",
+       f do
+    secret = "private-storage-failure-payload"
+    armed = :atomics.new(1, [])
+
+    hook = fn stage ->
+      if stage == :before_journal_append and :atomics.get(armed, 1) == 1,
+        do: raise(ArgumentError, secret)
+
+      :ok
+    end
+
+    {:ok, writer} = StreamWriter.start_link_internal(F.opts(f), Store, hook)
+    {:ok, _} = StreamWriter.push(writer, "f1", F.frame(0), 1000)
+    monitor = Process.monitor(writer)
+    :atomics.put(armed, 1, 1)
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:error, {:unknown, :storage_exception}} =
+                 StreamWriter.checkpoint(writer, "f1", F.effect())
+
+        assert_receive {:DOWN, ^monitor, :process, ^writer, :normal}, 2000
+      end)
+
+    assert log =~ "medex_storage_failure kind=error reason=ArgumentError"
+    assert log =~ "MedEx.Storage.File.append"
+    refute log =~ secret
+    assert {:ok, prefix} = F.recover(f)
+    assert prefix.receipt.durable_sequence == 0
+  end
+
   test "effect admitted before cutoff may succeed during the separate outcome wait", f do
     counter = :atomics.new(1, [])
 
