@@ -205,7 +205,8 @@ defmodule MedEx.StreamWriterTest do
     assert prefix.receipt.durable_sequence == 1
   end
 
-  test "storage exception reports its origin without disclosing the payload or changing outcome", f do
+  test "storage exception reports its origin without disclosing the payload or changing outcome",
+       f do
     secret = "private-storage-failure-payload"
     armed = :atomics.new(1, [])
 

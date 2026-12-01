@@ -156,7 +156,7 @@ defmodule MedEx.StreamWriter do
       # the writer or assumes that an OS operation was cancelled by its timeout.
       GenServer.cast(pid, {:invalidate, self(), fence})
       MedEx.Storage.report_failure(:exit, reason, __STACKTRACE__)
-      {:error,
+      unknown(deadlines.kind, :writer_call_failed)
   end
 
   defp unknown(:stage, reason), do: {:error, {:staging_unknown, reason}}
