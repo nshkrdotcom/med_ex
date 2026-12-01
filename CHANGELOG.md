@@ -23,6 +23,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Recording and recovery
 
+- Report sanitized storage exception classes, exit codes and call locations
+  through Logger while preserving committed, refused and unknown outcomes.
+
 - Separate absolute admission and outcome-wait deadlines. Admitted effects may
   settle after caller or owner loss; retire an uncertain writer and establish
   actual resource quiescence before recovery or successor admission.

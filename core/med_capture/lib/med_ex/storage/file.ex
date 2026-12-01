@@ -135,9 +135,13 @@ defmodule MedEx.Storage.File do
              :ok <- Objects.sync_directory(s.dir),
              do: {:ok, next, receipt}
       rescue
-        _ -> {:error, {:unknown, :storage_exception}}
+        error ->
+          MedEx.Storage.report_failure(:error, error, __STACKTRACE__)
+          {:error, {:unknown, :storage_exception}}
       catch
-        _, _ -> {:error, {:unknown, :storage_exception}}
+        kind, reason ->
+          MedEx.Storage.report_failure(kind, reason, __STACKTRACE__)
+          {:error, {:unknown, :storage_exception}}
       end
 
     case result do
@@ -441,9 +445,13 @@ defmodule MedEx.Storage.File do
         %Transfer{handle: s, result: {:error, {:unknown, :invalid_storage_result}}}
     end
   rescue
-    _ -> %Transfer{handle: s, result: {:error, {:unknown, :storage_exception}}}
+    error ->
+      MedEx.Storage.report_failure(:error, error, __STACKTRACE__)
+      %Transfer{handle: s, result: {:error, {:unknown, :storage_exception}}}
   catch
-    _, _ -> %Transfer{handle: s, result: {:error, {:unknown, :storage_exception}}}
+    kind, reason ->
+      MedEx.Storage.report_failure(kind, reason, __STACKTRACE__)
+      %Transfer{handle: s, result: {:error, {:unknown, :storage_exception}}}
   end
 
   defp append(s, record, view, admit_by \\ nil) do
@@ -822,7 +830,7 @@ defmodule MedEx.Storage.File do
       error -> error
     end
   rescue
-    _ in [
+    error in [
       ArgumentError,
       FunctionClauseError,
       KeyError,
@@ -830,6 +838,7 @@ defmodule MedEx.Storage.File do
       BadMapError,
       ArithmeticError
     ] ->
+      MedEx.Storage.report_failure(:error, error, __STACKTRACE__)
       {:error, :invalid_journal_record}
   end
 
@@ -1106,7 +1115,9 @@ defmodule MedEx.Storage.File do
       _ -> {:error, :untrusted_root}
     end
   catch
-    :exit, _ -> {:error, :root_owner_unavailable}
+    :exit, reason ->
+      MedEx.Storage.report_failure(:exit, reason, __STACKTRACE__)
+      {:error, :root_owner_unavailable}
   end
 
   defp root_ownership(_, _), do: {:error, :root_owner_required}

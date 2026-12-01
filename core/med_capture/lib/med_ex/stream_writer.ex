@@ -86,7 +86,9 @@ defmodule MedEx.StreamWriter do
   def retire(pid, fence, timeout) when is_pid(pid) and is_integer(timeout) and timeout > 0 do
     GenServer.call(pid, {fence, :retire}, timeout)
   catch
-    :exit, _ -> {:error, {:unknown, :retirement_unavailable}}
+    :exit, reason ->
+      MedEx.Storage.report_failure(:exit, reason, __STACKTRACE__)
+      {:error, {:unknown, :retirement_unavailable}}
   end
 
   def retire(_, _, _), do: {:error, :invalid_call}
@@ -135,7 +137,9 @@ defmodule MedEx.StreamWriter do
   defp authorize(pid, fence, cutoff, timeout) do
     GenServer.call(pid, {fence, :authorize, cutoff}, timeout)
   catch
-    :exit, _ -> {:error, {:not_committed, :writer_authorization_unavailable}}
+    :exit, reason ->
+      MedEx.Storage.report_failure(:exit, reason, __STACKTRACE__)
+      {:error, {:not_committed, :writer_authorization_unavailable}}
   end
 
   defp submitted(pid, fence, request, deadlines) do
@@ -147,11 +151,12 @@ defmodule MedEx.StreamWriter do
       {:error, {:not_committed, :expired}}
     end
   catch
-    :exit, _ ->
+    :exit, reason ->
       # This message queues behind any admitted physical effect. No caller kills
       # the writer or assumes that an OS operation was cancelled by its timeout.
       GenServer.cast(pid, {:invalidate, self(), fence})
-      unknown(deadlines.kind, :writer_call_failed)
+      MedEx.Storage.report_failure(:exit, reason, __STACKTRACE__)
+      {:error,
   end
 
   defp unknown(:stage, reason), do: {:error, {:staging_unknown, reason}}
@@ -676,8 +681,12 @@ defmodule MedEx.StreamWriter do
   defp safely(operation) do
     operation.()
   rescue
-    _ -> {:error, {:unknown, :storage_exception}}
+    error ->
+      MedEx.Storage.report_failure(:error, error, __STACKTRACE__)
+      {:error, {:unknown, :storage_exception}}
   catch
-    _, _ -> {:error, {:unknown, :storage_exception}}
+    kind, reason ->
+      MedEx.Storage.report_failure(kind, reason, __STACKTRACE__)
+      {:error, {:unknown, :storage_exception}}
   end
 end
