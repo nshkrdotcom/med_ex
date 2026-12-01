@@ -1,10 +1,10 @@
 # Host integration
 
-The host owns source authentication, root allocation, clinical and operational
-policy, durable authorization and source retention. MedEx owns technical typed
-values, a pure progression planner, one explicit staging writer and verification
-of its current file format. There is no dependency on Fabric or an application
-callback framework.
+Applications embedding MedEx must supply source authentication, root allocation,
+clinical and operational policy, authorization for durable effects and source
+retention. MedEx supplies typed values, a pure progression planner, explicit
+staging and verification of the current file format. It requires neither Fabric
+nor an application callback framework.
 
 Before starting a source, call `StreamSpec.new` and pure `StreamWriter.preflight`
 with actual profile bounds. Local values can exceed a transport's capacity; a
@@ -18,7 +18,8 @@ chosen cadence. Use `CheckpointSchedule` with one owner timer or immediate expli
 checkpoints. Preserve the first stage's deadline, keep an unchanged timer/token,
 and settle pressure synchronously before dequeueing another fresh pipelined
 frame. Stats expose oldest pending age and exact pending canonical body bytes.
-The SDK cannot rescue a negligent scheduler or decide whether a tail is acceptable.
+The host is responsible for scheduling checkpoints and deciding how to account
+for an uncommitted tail.
 
 The root guard holds actual `flock` and responds:
 
@@ -42,9 +43,9 @@ fact. Known noncommit leaves the group available for explicit policy; unknown
 outcome permanently invalidates the PID. Retire and monitor, retain gates to
 actual quiescence, then recover with the last known durable receipt.
 
-Exceptional import preparation is explicit: `Storage.File.prepare_successor`
-verifies/freezes/copies predecessor dependencies outside SQL and returns a local
-prepared RecoveredPrefix. Its destination, fence, exact receipt/descriptor and
+For hosts with protected SQL transactions, `Storage.File.prepare_successor`
+verifies, freezes and copies predecessor dependencies outside the transaction,
+returning a locally prepared `RecoveredPrefix`. Its destination, fence, exact receipt/descriptor and
 root incarnation/stamp are bound. Under freshly acquired authority the owner
 passes it as `predecessor` to `start_link`, which publishes only the current
 identity. Losing authority leaves unreachable prepared files; it does not permit
@@ -52,7 +53,7 @@ identity publication or destructive cleanup. Normal unprepared local imports use
 the same storage implementation and admission/closure rules.
 
 Closing is separate from verification. Finish requires empty pending bytes and
-nonempty waveform; interruption requires an exact reason. Both return Closed
+nonempty waveform; interruption requires an exact reason. Both return `Closed`
 after terminal sync and close. A bounded host worker independently verifies and
 installs the immutable index with `reconcile_terminal`, outside source admission
 locks while retaining its root/effect gate. A pending or failed verification

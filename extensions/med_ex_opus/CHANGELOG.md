@@ -5,28 +5,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.4.0] - 2026-11-28
+## [0.4.0] - 2026-11-30
 
 ### Breaking changes
 
-- Require consecutive positive u64 integer operation IDs, beginning at 1 for
-  each encoder incarnation. Old, skipped, string and invalid IDs are refused;
-  busy/known refusal consumes no ID.
-- Replace the lifetime ID MapSet and 100,000-operation ceiling with one last-ID
-  counter plus the existing single pending operation. Complete the maximum
-  u64 operation and retire instead of wrapping.
-- Remove production ExUnit/process-dictionary executable selection. Production
-  starts only the installed encoder; deterministic fixtures use explicit
-  test-only initialization.
+- Require consecutive positive uint64 operation IDs starting at 1 for each
+  encoder incarnation. Reject reused, skipped, string and otherwise invalid
+  IDs. Busy or known-refused offers do not consume an ID.
+- Remove production executable overrides based on ExUnit or the process
+  dictionary. Production startup selects the installed encoder; deterministic
+  fixtures use explicit test-only initialization.
 
-### Verification and preserved boundaries
+### Encoder lifecycle
 
-- Add constant-state admission regressions across 100,010 IDs and the exact
-  u64 exhaustion boundary, including busy and known refusal behavior.
-- Adapt owner/lifetime tests to integer IDs and explicit fixture startup.
-- Preserve native C framing, pinned libopus 1.5.2, actual codec-child cleanup,
-  owner authorization and monotonic startup/encode deadlines. RTC remains
-  independently released at 0.3.0 with no API or source change.
+- Replace the retained ID set and 100,000-operation ceiling with a single
+  last-admitted ID and one pending operation. Complete the maximum uint64
+  operation, then retire the encoder rather than wrap the counter.
+- Exercise long admission sequences and the exact exhaustion boundary, including
+  busy/refusal behavior, owner lifetimes and explicit fixture startup.
+
+Native framing, pinned libopus 1.5.2, codec-child cleanup, owner authorization
+and monotonic startup/encode deadlines remain in force. RTC is released
+independently; the coordinated release selects RTC 0.3.1.
 
 ## [0.3.0] - 2026-11-26
 

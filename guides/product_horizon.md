@@ -1,11 +1,13 @@
 # Product scope
 
-The supported release provides technical waveform/event evidence and independent
-optional codec/RTC packages. Fabric composes clinical authorization, review,
-manual pulse, paired audio/ECG, PLX events and browser microphone capture.
+MedEx provides durable waveform recording and typed measurement/status contracts,
+with separate optional Opus and RTC packages. Hosts own event retention. Fabric
+uses these contracts for authorized
+examination acquisition and review: manual pulse, paired audio/ECG, PLX events
+and browser microphone capture.
 
 Physical-device calibration, diagnostic interpretation, clinical readiness,
 browser offline durability, writable multi-node failover and additional storage
-backends are outside this release. Keep no dormant implementation for these
-features. A new use case must justify its ownership, actual behavior and tests.
-Synthetic/reference sources qualify software behavior only.
+backends are outside this release. These capabilities would require explicit
+ownership boundaries, implementation and qualification. Synthetic and reference
+sources qualify software behavior only.

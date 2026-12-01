@@ -9,10 +9,11 @@
   <a href="https://github.com/nshkrdotcom/med_ex/blob/main/extensions/med_ex_opus/LICENSE"><img src="https://img.shields.io/badge/license-MIT-458f8b" alt="MIT license" /></a>
 </p>
 
-`med_ex_opus` is an independent concrete encoder capability. It requires Elixir
-`~> 1.20` and `elixir_make`; it has no dependency on `med_ex`, `med_ex_rtc`,
-Phoenix, a host registry, or a provider behavior. Add `{:med_ex_opus, "~> 0.4.0"}`
-to the owning host. Build this package directly from `extensions/med_ex_opus`.
+`med_ex_opus` encodes mono PCM into Opus for applications that own their media
+pipeline. It uses a native Port and pinned libopus, and requires Elixir
+`~> 1.20` and `elixir_make`. It does not depend on `med_ex`, `med_ex_rtc`,
+Phoenix or a host registry. Add `{:med_ex_opus, "~> 0.4.0"}` to the host's
+dependencies. Build from `extensions/med_ex_opus` when working from source.
 
 ## One encoder, one owner
 
@@ -28,10 +29,10 @@ end
 
 The PCM contract is fixed: 48 kHz, mono, signed 16-bit little-endian, 960 samples
 and exactly 1,920 bytes per offer. Source sample and operation ID are supplied
-by the host. IDs are positive unsigned 64-bit integers, exactly the last admitted
-ID plus one, starting at `1` for each encoder incarnation. Busy, expired or known
-refused calls do not consume an ID. Reused, skipped, zero, string or overflowing
-IDs are refused before native submission. Source samples are unsigned 64-bit integers.
+by the host. Operation IDs are positive uint64 integers, consecutive from `1` in each
+encoder incarnation. Busy, expired or otherwise known-refused offers do not
+consume an ID. Reused, skipped, zero, string and overflowing IDs are refused
+before native submission. Source samples are uint64 integers.
 The provider does no resampling, source-clock conversion, storage or RTP work.
 
 One GenServer owns one native Port. The native executable owns and supervises
@@ -48,10 +49,10 @@ Native hello has a five-second monotonic deadline and OTP startup has a
 six-second outer deadline, including scheduling delay. Each encode and public
 call has a one-second bound. The provider reports
 `{:error, {:outcome_unknown, reason}}` when a call cannot prove its outcome.
-Native packets are 1–1,275 bytes. Nothing is queued behind a pending encode.
-Only the last admitted ID and one pending operation are retained. There is no
-ID-history MapSet, 100,000-operation cutoff, arbitrary string ID or wrapping.
-The maximum u64 operation can complete; the exhausted encoder then retires.
+Encoded packets are 1–1,275 bytes. No work is queued behind a pending encode.
+The provider retains only the last admitted ID and one pending operation.
+The maximum uint64 operation can complete, after which the encoder retires
+instead of wrapping.
 An owner must correlate provider incarnation/monitor lifetime as well as ID and
 sample, and must not accept an old queued completion after replacing an encoder.
 The owner admission handshake shares that same one-second call deadline. A
@@ -109,8 +110,9 @@ explicit test-only GenServer initialization fixtures; production startup always
 selects the installed `priv/opus_encoder`. There is no production ExUnit detection,
 process-dictionary executable override or start-at-ID option. Pure admission tests
 exercise more than 100,000 consecutive IDs and the u64 edge without billions of
-live encodes. These fixtures do not qualify the installed libopus artifact. The Python build suite uses a local configure/install
-fixture to test archive validation, reuse, failure recovery and concurrency.
+live encodes. These fixtures do not qualify the installed libopus artifact. The Python build
+suite uses a local configure/install fixture to test archive validation, reuse,
+failure recovery and concurrency.
 The native protocol suite independently decodes with a system libopus shared
 library and checks Linux supervisor/codec death using procfs and pidfds.
 Missing BEAM, toolchain, archive, decoder or kernel capability means the

@@ -1,6 +1,8 @@
 # Standalone owner with installed MedEx
 
-Copy this complete directory outside both SDK and Fabric repositories. Resolve
+This example records stereo PCM, persists a separate sparse event and exports
+verified WAV segments using only MedEx. Copy the complete directory outside both
+SDK and Fabric repositories. Resolve
 `med_ex ~> 0.5.0` against the exact authenticated candidate registry (or the
 qualified official artifact), retain the genuine generated lock, then run:
 
@@ -12,17 +14,16 @@ mix test
 mix run capture.exs -- /absolute/new/output-root /absolute/recorded-input.pcm
 ```
 
-The optional input is whole eight-row frames of interleaved signed little-endian
-16-bit, two-channel PCM at a declared 250 Hz. The acquisition boundary is the
-input file. The included 256-byte software trace is a recorded non-reference software source for integration,
-explicitly **not a physical sensor recording**; its exact producing process and
-digest are in `fixtures/SOURCE.md`. Supply and retain separately named hardware
+The optional input contains whole eight-row frames of interleaved, signed
+16-bit little-endian stereo PCM at a declared 250 Hz. The input file is the
+acquisition boundary. The included 256-byte recorded software trace is an
+integration fixture, not a physical sensor recording. Its generating process
+and digest are documented in `fixtures/SOURCE.md`. Supply and retain separately named hardware
 recording and provenance when qualifying a real OEM acquisition boundary.
 
-The caller is the owner; this example is not another SDK abstraction. It creates
-its own one-shot timer, uses the pure schedule, checkpoints synchronously on
-pressure before reading the next record, ignores stale timer tokens, and uses
-explicit discard and retirement. An independent guardian owns the Linux `flock`
+The caller owns the writer and its one-shot checkpoint timer. It uses the pure
+schedule, checkpoints synchronously on pressure before reading the next record,
+ignores stale timer tokens, and explicitly discards or retires staging. An independent guardian owns the Linux `flock`
 Port throughout capture and independent verification. It keeps the lock when the
 root owner dies and stops the entire VM, including detached filesystem workers.
 The root owner checks effective UID, trusted ancestors, the root directory inode,

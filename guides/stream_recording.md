@@ -1,8 +1,9 @@
 # Stream recording
 
-The recording sequence has four explicit boundaries: construct a verified
-immutable descriptor, stage a bounded group, checkpoint its exact durable
-receipt, then close and independently verify the terminal evidence.
+A host records waveform evidence by constructing an immutable validated
+descriptor, staging bounded groups, checkpointing each group to obtain a durable
+receipt, then closing and independently verifying the terminal artifact. The
+following example assumes that the caller already owns a trusted artifact root.
 
 ```elixir
 alias MedEx.{StreamSpec, StreamWriter}
@@ -35,7 +36,7 @@ The writer never flushes because a stage filled the buffer, changed configuratio
 reported a gap, found a conflict or outlived a timer. Source callers checkpoint
 before configuration/gap boundaries. Gaps are staged alone, cost one operation,
 and are committed explicitly. Repeated identical frames return a classified
-Staged value; conflicting content latches the attempt. `fail_conflict` is an
+`Staged` value; conflicting content latches the attempt. `fail_conflict` is an
 explicit effect and never flushes ambiguous volatile bytes first.
 
 `CheckpointSchedule` gives the owner a fixed oldest-group deadline and fresh
@@ -49,8 +50,8 @@ accounting by the owner. A finished terminal requires actual waveform evidence;
 an event-only application persists typed measurements/status with its own
 transaction and does not allocate a waveform writer.
 
-Every source-writable attempt reserves both ordinary and terminal-only closure
-paths, including five aggregate generations at admission and a future predecessor
-link. Durations are optional host policy, not part of the recording format.
+Every source-writable attempt reserves capacity for its ordinary terminal and
+a terminal-only recovery successor, including five aggregate generations at
+admission and a future predecessor link. Durations are optional host policy, not part of the recording format.
 See [technical_contract.md](technical_contract.md) for complete budgets and
 [current_format.md](current_format.md) for independent byte verification.

@@ -7,10 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.3.1] - 2026-11-30
 
-- Support an explicit owner-renewed peer lease independent of per-packet
-  freshness; retain integer-deadline behavior for existing callers.
-- Add real receiver tests for media gaps, renewal without media, stale-packet refusal and
-  expiry before any packet or during an attempted late renewal.
+### Peer lifetime and packet freshness
+
+- Accept an explicit `lease_deadline` on `answer/2` and owner-only renewal via
+  `renew_lease/2`. A leased peer can survive disposable media gaps, but expires
+  at its authority deadline even if no packet has been sent. Packet freshness
+  remains independently enforced at submission.
+- Preserve the existing integer-deadline behavior for callers that do not
+  configure a lease. A known stale packet does not renew or retire a current
+  leased peer; an unknown renewal outcome retires it.
+- Add independent receiver regressions for media gaps, renewal without media,
+  stale-packet refusal and expiry before the first packet or during late renewal.
 
 ## [0.3.0] - 2026-11-26
 

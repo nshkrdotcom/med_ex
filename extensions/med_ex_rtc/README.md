@@ -9,10 +9,11 @@
   <a href="https://github.com/nshkrdotcom/med_ex/blob/main/extensions/med_ex_rtc/LICENSE"><img src="https://img.shields.io/badge/license-MIT-458f8b" alt="MIT license" /></a>
 </p>
 
-`med_ex_rtc` is an independent concrete send-only Opus/WebRTC capability. It
-requires Elixir `~> 1.20`, ExWebRTC `~> 0.18.0` and ExRTP `~> 0.4`; it has no
+`med_ex_rtc` sends externally encoded Opus packets over WebRTC. It provides an
+owner-bound peer for hosts that manage their own signaling and authorization.
+It requires Elixir `~> 1.20`, ExWebRTC `~> 0.18.0` and ExRTP `~> 0.4.1`, with no
 dependency on `med_ex` or `med_ex_opus`. Add `{:med_ex_rtc, "~> 0.3.1"}` to the
-host and build directly from `extensions/med_ex_rtc`.
+host's dependencies. Build from `extensions/med_ex_rtc` when working from source.
 
 ## Owner-bound peer
 
@@ -41,8 +42,8 @@ The startup caller may differ from the owner; loss of either retires the peer.
 emitted-packet sequence, an unsigned 64-bit elapsed media tick and a local
 monotonic deadline in milliseconds. The media clock is 48 kHz. Dropping a
 preview frame advances elapsed media time but does not consume an emitted
-sequence number. The provider alone wraps sequence and timestamp to the RTP
-16-bit and 32-bit fields. It performs no source-clock conversion, packet
+sequence number. The provider maps the logical sequence and timestamp to the RTP 16-bit and
+32-bit fields, respectively. It performs no source-clock conversion, packet
 retention, replay or waveform storage.
 
 The deadline is checked in the caller and again at the concrete transport
@@ -58,10 +59,10 @@ retire a current leased peer. Only the owner may call `renew_lease/2` with a
 strictly later deadline before expiry. An unknown renewal outcome retires the
 peer. The host remains responsible for verifying and renewing actual authority.
 Lease expiry, transport failure, disconnect, owner loss and caller abandonment
-close the child peer. Hosts treat preview
-failure as a drop, never as failure of already committed source evidence.
-Negotiation is bounded to ten seconds with an eleven-second outer startup
-bound; ICE gathering is bounded to five seconds; sends, renewal and close are bounded
+close the child peer. A host using the peer for preview must treat media failure
+as a drop, not as failure of already committed source evidence.
+Negotiation has a ten-second bound and an eleven-second outer startup deadline.
+ICE gathering is bounded to five seconds. Sends, renewal and close are bounded
 to one second or the earlier supplied deadline.
 
 ## ICE policy and qualification

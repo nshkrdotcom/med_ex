@@ -1,14 +1,15 @@
 # Source development and independent consumption
 
-`build_support/composition.exs` declares the base membership, version, docs and
-assets once. The root Mix project is a development consumer of that declaration.
+Use this guide to develop the SDK and verify independently consumed packages.
+`build_support/composition.exs` is the shared declaration of base membership,
+version, documentation and assets; root Mix consumes it for development.
 Run `mix setup` and `mix quality` for combined SDK/providers plus independent
 Core/Capture boundaries, tooling regressions and compiled ownership. The root
 commands and precise scopes are documented in README. A focused standalone
 architecture rebuild is available as `build_support/check_architecture.sh`;
 consumer matrices use the already-built proof inventories from root quality
 and fail if they are absent. They do not repeat the ordinary source suites.
-Browser acquisition assets/tests live in Fabric; the SDK has no empty Node gate.
+Browser acquisition assets and their tests belong to Fabric.
 
 Only `med_ex` is projected/prepared/tracked by Weld. `extensions/med_ex_opus` and
 `extensions/med_ex_rtc` use their own `mix.exs`, package inventory, locks and
@@ -17,8 +18,8 @@ projection branch or generated project is a supported input.
 
 Supported source proof uses root/direct projects, exact Git refs with actual
 provider subdirs, base live/full/prepared/tracked views, detached archives and a
-signed candidate registry. Projection variants apply only to the base; do not
-multiply independent provider tests by every base projection form.
+signed candidate registry. Projection variants apply only to the base. Test each independent provider
+without repeating it for every base projection form.
 
 ```sh
 ./build_support/qualify_projects.sh sdk
