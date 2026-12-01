@@ -9,18 +9,19 @@
   <a href="https://github.com/nshkrdotcom/med_ex/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-458f8b" alt="MIT license" /></a>
 </p>
 
-MedEx 0.5.0 is an Elixir SDK for source-preserving waveform and measurement
-acquisition. It provides pure stream/frame/event contracts, a single fenced
-StreamWriter and immutable journal/index verification. The host supplies
-identity, authorization, exclusive root ownership and clinical interpretation.
+MedEx 0.5.0 is an Elixir SDK for recording native waveform samples and
+representing measurements and device status without changing their source values.
+It provides typed contracts, a fenced stream writer and verification of immutable
+journals and indexes. Applications supply source identity, authorization,
+exclusive filesystem ownership and clinical interpretation.
 
 ## Packages
 
 | Package | Version | Build | Runtime purpose |
 |---|---|---|---|
 | med_ex | 0.5.0 | Weld package projection | Technical contracts and durable streams |
-| med_ex_opus | 0.4.0 | Direct Mix | One owner-bound encoder and native Port |
-| med_ex_rtc | 0.3.1 | Direct Mix | Concrete owner-bound WebRTC/RTP peer |
+| med_ex_opus | 0.4.0 | Direct Mix | Owner-bound Opus encoder |
+| med_ex_rtc | 0.3.1 | Direct Mix | Owner-bound WebRTC/RTP peer |
 
 The optional providers have no dependency on this base package or on each other.
 The base starts no recording or media service and contains no browser assets.
@@ -29,11 +30,12 @@ The base starts no recording or media service and contains no browser assets.
 def deps, do: [{:med_ex, "~> 0.5.0"}]
 ```
 
-Use Elixir ~> 1.20; the checked-in toolchain pins Elixir 1.20.5 and OTP 29.1.2.
-See `.tool-versions` for exact development tooling. SDK API revision is 3.
-Journal and index identity are current v3; MEX1 and MEJ1 retain their binary
-encoding and hash domains. Fabric owns its acquisition protocol; no RPC codec
-or Fabric message vocabulary is part of this SDK. RTC 0.3.1 separates peer authority lifetime from packet freshness.
+Use Elixir `~> 1.20`. The source toolchain pins Elixir 1.20.5 and OTP 29.1.2
+in `.tool-versions`. SDK API revision 3 requires journal and index schema v3;
+MEX1 and MEJ1 retain their binary framing and hash domains. Fabric owns its
+acquisition protocol, including RPC encoding. See [Med Fabric](https://github.com/nshkrdotcom/med_fabric)
+for the reference host. RTC 0.3.1 separates peer authority
+from packet freshness.
 
 ## Recording
 
@@ -52,10 +54,10 @@ or Fabric message vocabulary is part of this SDK. RTC 0.3.1 separates peer autho
    actual quiescence, use `Storage.File.reconcile_terminal/2` to verify and
    install the exact current index. An open recovered prefix has no index.
 
-A submitted timeout makes that writer unusable for further recording. Retire
-without flushing, prove actual resource quiescence, confirm the surviving prefix
-and import it into a distinct successor. No timer, caller kill, guessed truncate
-or unverified file can stand in for that proof.
+If a submitted operation times out, retire the writer without flushing. Before
+opening a distinct successor, establish actual resource quiescence and confirm
+the surviving durable prefix. Killing a caller, waiting on a timer or truncating
+a file does not prove that an outstanding storage operation has stopped.
 
 The complete [standalone owner](examples/standalone_owner/README.md) is shipped
 with the base package. It has one ordinary Hex dependency, no Fabric code,
@@ -79,9 +81,21 @@ Use fresh current namespaces. No historical reader, compatibility layer or
 automatic data reset exists. Software qualification, physical durability and
 clinical readiness are separate claims.
 
+## Guides
+
+- [Technical contract](guides/technical_contract.md)
+- [Stream recording](guides/stream_recording.md)
+- [Durability](guides/durability_and_guarantees.md)
+- [Host integration](guides/host_integration.md)
+- [Source and package development](guides/source_development.md)
+- [Release gates](guides/releasing.md)
+- [Architecture](guides/architecture_and_roadmap.md)
+- [Current format](guides/current_format.md)
+- [Product scope](guides/product_horizon.md)
+
 ## Development and qualification
 
-The SDK root remains the real combined `med_ex` application. Its ordinary
+The SDK root is the combined `med_ex` application. Its ordinary
 matrix is `.`, `extensions/med_ex_opus`, and `extensions/med_ex_rtc`. Quality
 also compiles/tests `core/med_core`, `core/med_capture` and `tools/maintainer`
 independently, then checks compiled ownership and public API boundaries.
@@ -98,10 +112,10 @@ is imposed by the workspace runner.
 
 | Command | Default behavior |
 |---|---|
-| `mix setup` | Fetch genuine root tooling first, then each real project's dev/test/prod dependencies; no upgrade-all. |
+| `mix setup` | Fetch root tooling first, then each application's dev/test/prod dependencies; no upgrade-all. |
 | `mix test` | Run all ordinary application suites once, with test compilation and warnings as errors. |
-| `mix credo` | Strict Credo in every real application, with exact nonempty source-inventory comparison. |
-| `mix dialyzer` | Analyze each real application's nonempty own BEAM inventory using its existing PLT context. |
+| `mix credo` | Strict Credo in every application, with exact nonempty source-inventory comparison. |
+| `mix dialyzer` | Analyze each application's own nonempty BEAM inventory using its existing PLT context. |
 | `mix quality` | Format, warning-free dev/test compile, ordinary tests, strict Credo, Dialyzer and docs; include private boundary/root tooling checks. |
 | `mix docs` | Build root overview and application documentation with warnings as errors. |
 
@@ -121,17 +135,9 @@ A missing expected suite, empty BEAM set or incomplete Credo inventory fails.
 Cold PLTs can be slow; valid PLTs are not forcibly rebuilt. Root commands do not
 start PostgreSQL, HAPI, TURN, browsers, physical ENOSPC or long capture runs.
 
-The implementation environment lacked Elixir/Mix. The command contract and new
-Elixir regressions require real workstation compilation and execution before
-release; no source documentation asserts an unobserved passing gate.
-
-- [Technical contract](guides/technical_contract.md)
-- [Stream recording](guides/stream_recording.md)
-- [Durability](guides/durability_and_guarantees.md)
-- [Host integration](guides/host_integration.md)
-- [Source and package development](guides/source_development.md)
-- [Release gates](guides/releasing.md)
-- [Architecture](guides/architecture_and_roadmap.md)
+These commands require the pinned toolchain and must be executed before release
+qualification can be claimed. The [release gates](guides/releasing.md) specify
+the additional installed-artifact and native checks.
 
 See [CHANGELOG.md](CHANGELOG.md).
 

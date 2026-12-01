@@ -5,39 +5,51 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.5.0] - 2026-11-28
+## [0.5.0] - 2026-11-30
 
-### Current contract and explicit effects
+### Breaking changes
 
-- Adopt SDK API 3 and support only journal and index format v3. Remove the Fabric RPC codec and all accepted fields
-  from durable receipts; retain unchanged MEX1/MEJ1 byte framing/hash domains.
-- Separate pure Staged, nine-field Receipt and terminal-recorded Closed values.
-  Remove writer timers, implicit flushes and stage-path durable mutations.
-  Add explicit discard/retire and a pure owner CheckpointSchedule.
-- Enforce distinct absolute admission and outcome deadlines; preserve admitted
-  effects through caller/owner loss and require actual quiescence before reuse.
-- Add strong descriptor/typed-value binding, exact nested shapes, contextual
-  unknown values, canonical uint64 parsing, bounded exact clocks and padded WAVs.
-- Account for group encoding incrementally and conservatively reserve next-frame
-  headroom. Bound aggregate imported history and preserve ordinary and
-  terminal-only closure capacity before source admission.
-- Separate read-only recovery, confirmed surviving prefixes, independently
-  reconciled terminal indexes and generic verified segment reads. Prepare exact
-  successor imports outside host SQL before authorized identity publication.
+- Adopt SDK API revision 3 and require journal identity and index schema v3.
+  MEX1/MEJ1 binary framing and hash domains are unchanged; earlier schemas are
+  not supported. Use fresh current namespaces.
+- Remove the Fabric RPC codec. Fabric now owns its acquisition protocol.
+- Replace accepted-progress receipt fields with the nine-field durable-only
+  `Receipt`. Staging returns `Staged`; terminal recording returns `Closed`.
+  Neither substitutes for independent verification.
+- Remove autonomous writer timers and implicit flushes. Hosts must schedule
+  checkpoints explicitly, using `CheckpointSchedule` or their own cadence,
+  and explicitly discard known volatile staging. Retire a writer after an
+  unknown outcome without flushing it.
 
-### Independent consumption and qualification
+### Recording and recovery
 
-- Ship a standalone public-package owner with recorded stereo input, event-only
-  values, explicit timers, replay/recovery and verified WAV export.
-- Add one current golden corpus consumed by Elixir and independent Python/Node
-  checks, including BigInt, MEJ1 chains, objects, gaps, receipts and odd WAV data.
-- Add an independent current-format artifact/WAV reader and bounded ordering
-  model under qualification; neither becomes runtime architecture.
-- Replace obsolete fixtures/tests and public API inventory, update composition,
-  package requirements and all current integration/release guides.
-- Coordinate Opus 0.4.0 and Fabric 0.4.0 with the RTC 0.3.1 peer-lease correction.
-  Genuine dependency resolution, candidate Weld, Elixir/static/runtime gates and
-  complete installed/fault/soak qualification remain required before release.
+- Separate absolute admission and outcome-wait deadlines. Admitted effects may
+  settle after caller or owner loss; retire an uncertain writer and establish
+  actual resource quiescence before recovery or successor admission.
+- Verify descriptor bindings, exact typed field shapes and canonical uint64
+  values. Distinguish unknown sentinels from literal strings, bound exact clock
+  arithmetic and include the required RIFF pad in WAV projections.
+- Account for group encoding incrementally, including next-frame headroom.
+  Bound aggregate imported history and reserve both ordinary and terminal-only
+  closure capacity before source admission.
+- Distinguish read-only recovery from durability confirmation and independently
+  reconciled terminal indexes. Verify exact segment bytes for playback. Hosts
+  can prepare successor dependencies outside SQL before authorized publication
+  of the successor identity.
+
+### Integration and verification
+
+- Include a standalone owner example for recorded stereo input, event-only
+  values, explicit checkpoint scheduling, replay, recovery and verified WAV
+  export using only the installed SDK.
+- Add a shared golden corpus for Elixir, Python and Node, an independent
+  current-format artifact/WAV verifier and a bounded ordering model. These are
+  qualification tools, not production readers or additional recorders.
+- Update the public API inventory, package composition and integration guides
+  for MedEx 0.5.0, Opus 0.4.0, RTC 0.3.1 and Fabric 0.4.0.
+
+Dependency resolution, Weld candidate construction, Elixir and static checks,
+installed-artifact, fault and soak qualification remain required before release.
 
 ## [0.4.0] - 2026-11-26
 

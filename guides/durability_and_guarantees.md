@@ -1,9 +1,10 @@
 # Durability and guarantees
 
-`Staged` describes volatile accepted source coordinates. A nine-field `Receipt`
-records the last proven durable prefix. `Closed` proves terminal sync and known
-resource closure, while a verified installed index proves the independently read
-terminal artifact. These boundaries cannot substitute for each other.
+Recording exposes four distinct levels of evidence. `Staged` reports volatile
+accepted coordinates; the nine-field `Receipt` identifies the last proven
+durable prefix; `Closed` establishes terminal sync and known resource closure.
+Only an independently verified, installed index establishes the verified
+terminal artifact. Do not use one result in place of another.
 
 For each explicit nonempty checkpoint, File exclusively installs an immutable
 content-addressed object (temporary write, file sync, immutable install, directory
@@ -21,8 +22,8 @@ Admission and outcome waiting use separate absolute monotonic deadlines. The
 writer checks actual handling and physical admission; an admitted operation may
 settle later. If its outcome becomes unknown, the owner uses only retirement and
 monitoring, retains its effect gate and establishes actual resource/root/OS
-quiescence before recovery. A timeout does not kill a process or cancel a kernel
-operation. A local lock release or process DOWN alone is insufficient proof.
+quiescence before recovery. A timeout neither kills a process nor cancels a kernel operation. A local lock
+release or process `DOWN` alone does not establish quiescence.
 
 Recovery verifies the exact journal chain, canonical identity/records,
 end-exclusive coverage, all logical PCM occurrences and any imported history.
@@ -34,8 +35,8 @@ or truncated to hide a conflict or rollback.
 Read-only recovery is not a new durability ACK for surviving formerly uncertain
 writes. `confirm_prefix` reestablishes dependency file and directory barriers
 before journal sync and directory sync. `reconcile_terminal` does that same work
-and exclusively installs/verifies the exact terminal index. Index failure leaves
-terminal-recorded evidence pending; it never marks complete. Recovery and
+and exclusively installs/verifies the exact terminal index. If index installation or verification fails, the terminal-recorded evidence
+remains pending, not complete. Recovery and
 verification have bounded positive timeouts up to 300 seconds; workers retain
 ownership until actual quiescence after caller timeout.
 

@@ -1,10 +1,10 @@
 # Current byte and typed formats
 
-This document specifies the sole current MedEx 0.5.0 representation. It is
-sufficient to implement a read-only verifier without Elixir or Fabric. API
-revision 3 is independent of the unchanged MEX1 wire version. Journal identity
-is `medex.journal.v3`; StreamIndex schema is `3`. Wrong schemas are invalid.
-There is no compatibility decoder, conversion or migration.
+This specification defines the current MedEx 0.5.0 binary and typed formats for
+implementers of independent read-only verifiers. API revision 3, journal identity
+`medex.journal.v3` and `StreamIndex` schema `3` are distinct from the unchanged
+MEX1 wire version. Reject unsupported schemas; there is no compatibility decoder,
+conversion or migration.
 
 `qualification/verify_artifact.py` is an independent Python standard-library
 qualification oracle. `core/med_core/test/fixtures/current_format/golden_vectors.json` pins every byte of
@@ -14,7 +14,7 @@ service, writer, repair tool or assertion of physical power-loss durability.
 
 ## Canonical JSON
 
-All documents are UTF-8 with no whitespace. Object keys match
+Canonical JSON uses UTF-8 with no insignificant whitespace. Object keys match
 `[A-Za-z0-9_.:-]+` and sort by ASCII byte order; arrays retain their order.
 Values are strings, booleans, null, arrays or objects. JSON numeric primitives
 are forbidden. Fields with integer meaning contain canonical decimal strings:
@@ -27,8 +27,11 @@ Escape quotes and backslashes; use `\b`, `\f`, `\n`, `\r`, `\t` for those
 controls. Other code points below 32 use lowercase four-digit `\u` escapes.
 Keep every other valid Unicode character literal. Reject duplicate keys,
 noncanonical alternative encodings, numeric primitives, invalid UTF-8 and
-more than 16 nested containers before allocating decoded values. Record bodies
-are at most 65,424 bytes; encoded indexes at most 268,435,456 bytes.
+more than 16 nested containers before allocating decoded values. Bound each
+array to 100,000 entries in the same lexical prescan; quoted delimiters and
+escaped quotes do not alter depth or cardinality. Typed collections may impose
+smaller limits. Record bodies are at most 65,424 bytes; encoded indexes at
+most 268,435,456 bytes.
 
 A normal identifier is a nonempty UTF-8 string of at most 256 bytes. Digests
 are exactly 64 lowercase hexadecimal characters. SHA-256 always covers actual
@@ -265,7 +268,3 @@ completion. Neither option proves durability of unknown writes. Supply trusted
 expected identity and prior receipts from the owning host. The full qualification
 runner checks actual installed SDK output, not only these independent fixtures.
 
-The current decoder also bounds every array to 100,000 entries in a lexical
-prescan before JSON allocation, in addition to the byte and nesting limits.
-Typed collections impose their smaller limits afterward. Quoted delimiters and
-escaped quotes do not change lexical depth or array cardinality.

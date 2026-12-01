@@ -1,9 +1,9 @@
 # MedEx 0.5.0 technical contract
 
-The public artifact joins the private `med_core` functional core and
-`med_capture` effect layer with Weld. Runtime closure is OTP; Fabric, network
-transport, Phoenix, PostgreSQL, native media and clinical composition are outside
-this package. `Contract.api_revision/0` returns 3. The complete supported-function
+This contract defines the supported MedEx 0.5.0 host APIs and their technical
+limits. The public package combines the private `med_core` functional core and
+`med_capture` effect layer with Weld. It runs on OTP without Fabric, network
+transport, Phoenix, PostgreSQL, native media or clinical composition. `Contract.api_revision/0` returns 3. The complete supported-function
 inventory is `build_support/public_api.exs`; exported internal implementation
 seams are not supported host APIs or a storage plugin system.
 
@@ -46,8 +46,9 @@ accepts the exact typed receipt, canonical map or exact canonical bytes.
 in 0..2^64−1. No atoms are interned from input, JS numbers are not used for
 counters, and parse validates semantic round-trip equality. Byte decoding checks
 256 MiB maximum, at most 16 nested containers and at most 100,000 entries per
-array before JSON allocation; journal bodies have their smaller 65,424-byte limit. Index parse is structural, never
-proof of object bytes, authority or a terminal journal.
+array before JSON allocation. Journal bodies have a smaller 65,424-byte limit.
+Index parsing checks structure, not object bytes, authority or the terminal
+journal.
 
 The current byte-level specification and independent golden fixtures are in
 [current_format.md](current_format.md). MEX1's 48-byte header and MEJ1's 112-byte
@@ -183,9 +184,8 @@ can be represented in the bounded required index.
 them. Repeated stages preserve the oldest deadline. Owners keep an unchanged
 one-shot timer, synchronously checkpoint at pressure before accepting a fresh
 pipelined suffix, and ignore stale tokens. Stats expose exact pending body bytes,
-accepted coordinates, pressure and oldest pending age. Negligent owners are not
-silently rescued by a hidden SDK flush.
-The oldest timestamp and age are both nil when staging is empty.
+accepted coordinates, pressure and oldest pending age. The SDK never flushes on behalf of a late owner. The oldest timestamp and age
+are both nil when staging is empty.
 
 `Storage.File.recover/2` is read-only and verifies every referenced journal and
 logical object occurrence in one chain-order pass. Unterminated prefixes have
@@ -205,7 +205,8 @@ fence, descriptor, exact predecessor receipt, root incarnation and directory
 stamp. No journal identity is published. Fresh `start_link` admission checks
 those bindings and publishes only the preflighted identity. Unpublished files
 are unreachable evidence; losing authority does not justify publication or
-removal. This adds no process, durable ticket or storage implementation.
+removal. Preparation uses the same storage implementation; it creates no process or
+durable ticket.
 
 `read_verified_index(dir, digest, expected)` requires exactly root_owner,
 index_digest, stream_id, source_epoch, descriptor_ref, fence and journal_id. It

@@ -1,9 +1,9 @@
 # Architecture and composition
 
-The base SDK has two private source boundaries: pure `core/med_core` and effectful
-`core/med_capture`. Their closure becomes one `:med_ex` OTP application through
-Weld `:package_projection`. Root Mix compiles the same declared membership for
-development. It does not produce a second release candidate.
+The public `:med_ex` OTP application combines two private source components: the
+pure `core/med_core` contracts and the `core/med_capture` storage/writer layer.
+Weld constructs the package through `:package_projection`; root Mix compiles
+the same declared membership for development, not a second release candidate.
 
 | Fact | Owner |
 |---|---|
@@ -18,9 +18,9 @@ development. It does not produce a second release candidate.
 | RTP transport and opaque peer | med_ex_rtc concrete Provider |
 
 The providers are independent direct Mix packages. Neither imports base modules.
-The base imports neither provider nor Fabric. No provider discovery, VM-global
-selection, storage plugin surface, extra recorder or general workflow engine is
-part of the supported architecture. The host owns browser assets and signaling.
+The base imports neither provider nor Fabric. Applications select and own their providers explicitly, including browser
+assets and signaling. The SDK has no provider discovery, global selection,
+additional recorder, storage plugin API or workflow engine.
 
 `MedEx.Wire.Credit` counts exact outstanding records and encoded bytes for one
 binding; it is accounting, never authentication or proof of source durability.
@@ -44,7 +44,7 @@ confirmed prefix outside protected host SQL scope; identity publication remains
 the short authorized effect. This is an explicit operation on the same file
 adapter, not another backend or persistent job service.
 
-The current format guide, independent Python verifier, shared Python/JavaScript/
-Elixir golden corpus and installed standalone owner provide the S9 conformance
-surface. The bounded ordering model is confined to qualification and is never
+The [current format guide](current_format.md), independent Python verifier,
+shared Python/JavaScript/Elixir golden corpus and installed standalone owner
+provide the S9 conformance checks. The bounded ordering model is confined to qualification and is never
 loaded by a production application.
