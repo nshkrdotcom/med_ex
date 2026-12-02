@@ -1658,14 +1658,20 @@ defmodule MedEx.ConsumerCheck do
       else
         bootstrap = official_bootstrap!(ctx, Map.keys(archives))
 
-        locks =
-          [
-            Path.join(bootstrap, "mix.lock")
-            | Enum.map(
-                Map.take(direct(), Map.keys(archives)),
-                fn {_app, opts} -> Path.join(opts[:path], "mix.lock") end
-              )
-          ] ++ List.wrap(extra_lock)
+        lock = Path.join(bootstrap, "mix.lock")
+
+        # Mix writes no lock when the base SDK is the only path dependency.
+        bootstrap_locks =
+          if Map.keys(archives) == [:med_ex] and File.lstat(lock) == {:error, :enoent},
+            do: [],
+            else: [lock]
+
+        project_locks =
+          Enum.map(Map.take(direct(), Map.keys(archives)), fn {_app, opts} ->
+            Path.join(opts[:path], "mix.lock")
+          end)
+
+        locks = bootstrap_locks ++ project_locks ++ List.wrap(extra_lock)
 
         locked_registry_packages!(locks, Enum.map(Map.keys(archives), &to_string/1))
       end
