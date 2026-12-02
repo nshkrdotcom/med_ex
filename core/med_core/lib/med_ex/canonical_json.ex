@@ -61,7 +61,7 @@ defmodule MedEx.CanonicalJSON do
 
   defp emit(value) when is_binary(value) do
     unless String.valid?(value), do: raise(ArgumentError, "invalid UTF-8")
-    [34, for(<<cp::utf8 <- value>>, do: escape(cp)), 34]
+    [34, Regex.replace(~r/[\x00-\x1f"\\]/, value, fn <<byte>> -> escape(byte) end), 34]
   end
 
   defp emit(value) when is_list(value), do: [91, join(Enum.map(value, &emit/1)), 93]
@@ -94,6 +94,4 @@ defmodule MedEx.CanonicalJSON do
 
   defp escape(cp) when cp < 32,
     do: "\\u" <> String.pad_leading(Integer.to_string(cp, 16) |> String.downcase(), 4, "0")
-
-  defp escape(cp), do: <<cp::utf8>>
 end
