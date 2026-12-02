@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/med_ex_opus.svg" alt="MedEx Opus logo" width="200" />
+  <img src="https://raw.githubusercontent.com/nshkrdotcom/med_ex/main/extensions/med_ex_opus/assets/med_ex_opus.svg" alt="MedEx Opus logo" width="200" />
 </p>
 
 # MedEx Opus
@@ -99,6 +99,7 @@ and lifetime qualification before use. Windows is unsupported.
 
 ```sh
 mix test
+mix compile
 python3 test/build_test.py
 python3 test/native_io_test.py
 python3 test/native_protocol_test.py _build/dev/lib/med_ex_opus/priv/opus_encoder

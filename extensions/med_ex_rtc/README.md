@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/med_ex_rtc.svg" alt="MedEx RTC logo" width="200" />
+  <img src="https://raw.githubusercontent.com/nshkrdotcom/med_ex/main/extensions/med_ex_rtc/assets/med_ex_rtc.svg" alt="MedEx RTC logo" width="200" />
 </p>
 
 # MedEx RTC
@@ -61,16 +61,18 @@ peer. The host remains responsible for verifying and renewing actual authority.
 Lease expiry, transport failure, disconnect, owner loss and caller abandonment
 close the child peer. A host using the peer for preview must treat media failure
 as a drop, not as failure of already committed source evidence.
-Negotiation has a ten-second bound and an eleven-second outer startup deadline.
-ICE gathering is bounded to five seconds. Sends, renewal and close are bounded
-to one second or the earlier supplied deadline.
+Negotiation is bounded to ten seconds or the earlier lease deadline, with an
+eleven-second outer startup timeout. ICE gathering is bounded to five seconds.
+Send calls wait at most one second or until the earlier packet deadline. Lease
+renewal and close each have a one-second call timeout.
 
 ## ICE policy and qualification
 
 `validate_options/1` checks the same bounded owner and ICE policy used by
 `answer/2`, without opening a peer. Hosts can call it before activating a
 listener. Options are `:owner`, `:ice_servers`, `:ice_transport_policy` and the
-optional `:lease_deadline` (a future local monotonic millisecond deadline).
+optional `:lease_deadline` (a local monotonic deadline 1–4,294,967,295 ms
+in the future, also the range for renewal).
 The server list is bounded to eight entries and eight URLs per entry. Relay
 policy requires an explicit TURN URL. Configure TURN credentials in authorized
 runtime configuration, and select relay on both peers when qualifying relay

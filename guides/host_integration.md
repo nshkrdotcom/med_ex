@@ -64,8 +64,8 @@ exactly root_owner, index_digest, stream_id, source_epoch, descriptor_ref, fence
 and journal_id to the generic index reader. Verify each returned segment and
 project header + PCM + WAV pad. No manifest field enters the SDK token.
 
-The complete [standalone owner](../examples/standalone_owner/README.md) is a local
-Linux host with only the installed `med_ex` dependency. It records a reproducible
+The complete [standalone owner](https://github.com/nshkrdotcom/med_ex/blob/fd7f9d408022bdbaf04c5f01888b96d3c71e4df9/examples/standalone_owner/README.md)
+is a local Linux host with only the installed `med_ex` dependency. It records a reproducible
 non-reference software-source trace, supports supplied recorded stereo PCM,
 exercises sparse event-only use, owns the timer and root lock, and tests
 pressure/timer collisions, owner death, discard and successor replay. Qualification

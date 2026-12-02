@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.4.0] - 2026-11-30
+## [0.4.0] - 2026-12-01
 
 ### Breaking changes
 
@@ -23,10 +23,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   operation, then retire the encoder rather than wrap the counter.
 - Exercise long admission sequences and the exact exhaustion boundary, including
   busy/refusal behavior, owner lifetimes and explicit fixture startup.
-
-Native framing, pinned libopus 1.5.2, codec-child cleanup, owner authorization
-and monotonic startup/encode deadlines remain in force. RTC is released
-independently; the coordinated release selects RTC 0.3.1.
 
 ## [0.3.0] - 2026-11-26
 

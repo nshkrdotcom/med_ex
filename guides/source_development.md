@@ -32,7 +32,7 @@ mix credo --strict
 mix dialyzer
 mix docs --warnings-as-errors
 python3 test/build_test.py
-python3 test/native_protocol_test.py
+python3 test/native_protocol_test.py _build/dev/lib/med_ex_opus/priv/opus_encoder
 ```
 
 Ordinary `mix test` excludes only the two Opus `:startup_deadline` tests that

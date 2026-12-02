@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.3.1] - 2026-11-30
+## [0.3.1] - 2026-12-01
 
 ### Peer lifetime and packet freshness
 
@@ -16,6 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Preserve the existing integer-deadline behavior for callers that do not
   configure a lease. A known stale packet does not renew or retire a current
   leased peer; an unknown renewal outcome retires it.
+- Keep known pre-submission deadline refusals separate from unknown transport
+  outcomes when applying the peer lease. An unconfirmed submission retires
+  the peer.
 - Add independent receiver regressions for media gaps, renewal without media,
   stale-packet refusal and expiry before the first packet or during late renewal.
 

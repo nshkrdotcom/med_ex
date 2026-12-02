@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.5.0] - 2026-11-30
+## [0.5.0] - 2026-12-01
 
 ### Breaking changes
 
@@ -23,9 +23,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Recording and recovery
 
-- Report sanitized storage exception classes, exit codes and call locations
-  through Logger while preserving committed, refused and unknown outcomes.
-
 - Separate absolute admission and outcome-wait deadlines. Admitted effects may
   settle after caller or owner loss; retire an uncertain writer and establish
   actual resource quiescence before recovery or successor admission.
@@ -39,6 +36,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reconciled terminal indexes. Verify exact segment bytes for playback. Hosts
   can prepare successor dependencies outside SQL before authorized publication
   of the successor identity.
+- Return verified ancestor receipts in recovered journal provenance, from
+  immediate parent to oldest ancestor, so hosts can prove multi-hop handoff.
+- Report sanitized failure codes, exception classes and call locations through
+  Logger while preserving refused, committed and unknown outcomes.
 
 ### Integration and verification
 
@@ -50,9 +51,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   qualification tools, not production readers or additional recorders.
 - Update the public API inventory, package composition and integration guides
   for MedEx 0.5.0, Opus 0.4.0, RTC 0.3.1 and Fabric 0.4.0.
-
-Dependency resolution, Weld candidate construction, Elixir and static checks,
-installed-artifact, fault and soak qualification remain required before release.
 
 ## [0.4.0] - 2026-11-26
 
