@@ -1,13 +1,17 @@
 <p align="center">
-  <img src="assets/med_ex.svg" alt="MedEx logo" width="200" />
+  <img src="https://raw.githubusercontent.com/nshkrdotcom/med_ex/main/assets/med_ex.svg" alt="MedEx logo" width="200" />
 </p>
 
 # MedEx
 
 <p align="center">
-  <a href="https://github.com/nshkrdotcom/med_ex"><img src="https://img.shields.io/badge/GitHub-nshkrdotcom%2Fmed__ex-345366" alt="GitHub repository" /></a>
+  <a href="https://github.com/nshkrdotcom/med_ex"><img src="https://img.shields.io/badge/GitHub-med__ex-345366" alt="GitHub source" /></a>
   <a href="https://github.com/nshkrdotcom/med_ex/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-458f8b" alt="MIT license" /></a>
 </p>
+
+> **Release status.** MedEx is under active development. The planned 0.6.0
+> release will include breaking changes to recording APIs, storage formats,
+> and durability guarantees.
 
 MedEx 0.5.0 is an Elixir SDK for recording native waveform samples and
 representing measurements and device status without changing their source values.
@@ -59,8 +63,8 @@ opening a distinct successor, establish actual resource quiescence and confirm
 the surviving durable prefix. Killing a caller, waiting on a timer or truncating
 a file does not prove that an outstanding storage operation has stopped.
 
-The complete [standalone owner](examples/standalone_owner/README.md) is shipped
-with the base package. It has one ordinary Hex dependency, no Fabric code,
+The complete [standalone owner](https://github.com/nshkrdotcom/med_ex/blob/fd7f9d408022bdbaf04c5f01888b96d3c71e4df9/examples/standalone_owner/README.md)
+is shipped with the base package. It has one ordinary Hex dependency, no Fabric code,
 multichannel recorded-input capture, event-only values, explicit timer ownership,
 pressure handling, unknown-outcome recovery and verified WAV export:
 
@@ -106,7 +110,7 @@ development tooling, excluded from the Weld package's dependencies and files.
 ## Root command contract
 
 Both repositories expose the following source-development commands. They use
-released Blitz 0.5.0 with advisory CPU and memory admission based on the
+released Blitz 0.6.0 with advisory CPU and memory admission based on the
 available host resources. No fixed project-worker cap or scheduler override
 is imposed by the workspace runner.
 
