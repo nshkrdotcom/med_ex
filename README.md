@@ -9,6 +9,10 @@
   <a href="https://github.com/nshkrdotcom/med_ex/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-458f8b" alt="MIT license" /></a>
 </p>
 
+> **Release status.** MedEx is under active development. The planned 0.6.0
+> release will include breaking changes to recording APIs, storage formats,
+> and durability guarantees.
+
 MedEx 0.5.0 is an Elixir SDK for recording native waveform samples and
 representing measurements and device status without changing their source values.
 It provides typed contracts, a fenced stream writer and verification of immutable
