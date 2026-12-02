@@ -53,6 +53,18 @@ defmodule MedEx.MeasurementEvent do
 
   def validate(_), do: {:error, :invalid_measurement}
 
+  @doc "Validate exact observation content without manufacturing event or source identity."
+  @spec validate_observation(term()) :: :ok | {:error, :invalid_measurement}
+  def validate_observation(
+        %{metrics: _, raw: _, device_status: _, device_time: _, receipt_time: _, provenance: _} =
+          observation
+      )
+      when map_size(observation) == 6 do
+    if valid_observation?(observation), do: :ok, else: {:error, :invalid_measurement}
+  end
+
+  def validate_observation(_), do: {:error, :invalid_measurement}
+
   defp valid_identity?(e) do
     e.schema_version == 1 and
       Enum.all?([e.event_id, e.acquisition_id, e.source_ref, e.boot_id, e.stream_id], &R.id?/1) and

@@ -1,6 +1,6 @@
-# MedEx 0.5.0 technical contract
+# MedEx 0.6.0 technical contract
 
-This contract defines the supported MedEx 0.5.0 host APIs and their technical
+This contract defines the supported MedEx 0.6.0 host APIs and their technical
 limits. The public package combines the private `med_core` functional core and
 `med_capture` effect layer with Weld. It runs on OTP without Fabric, network
 transport, Phoenix, PostgreSQL, native media or clinical composition. `Contract.api_revision/0` returns 3. The complete supported-function
@@ -131,7 +131,7 @@ write; host gates remain settling until actual resource/root quiescence is known
 
 ## Composition and cumulative limits
 
-`StreamWriter.preflight/1` is pure and runs before creating any artifact. It
+`RecordingPlan.preflight/1` is pure and runs before creating any artifact. It
 checks strong descriptor identity, feasible aligned declared maximum frame,
 selected group capacity, exact escaped identity, worst legal one-frame record,
 aggregate history and both closure paths. It returns the selected limits and
@@ -208,7 +208,9 @@ are unreachable evidence; losing authority does not justify publication or
 removal. Preparation uses the same storage implementation; it creates no process or
 durable ticket.
 
-`read_verified_index(dir, digest, expected)` requires exactly root_owner,
+`read_verified_index(dir, digest, expected, max_bytes)` requires an explicit
+positive byte cap no larger than `RecordingLimits.maximum().index_bytes`. The
+expected map contains exactly root_owner,
 index_digest, stream_id, source_epoch, descriptor_ref, fence and journal_id. It
 checks actual immutable index bytes/digest and provenance. The returned
 `VerifiedIndex` holds index identity, stamp/root token and segment lookup, with

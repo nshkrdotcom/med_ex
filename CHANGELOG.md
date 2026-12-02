@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.6.0] - Unreleased
+
+- Extract SignalFormat and pure observation validation; centralize recording
+  planning in RecordingPlan and bind decoded frames without repeated descriptor
+  hashing. Remove StreamWriter.preflight/1 and the old width helper.
+- Support strict EffectiveUID and RootAuthority helpers; distinguish immutable
+  read proof from tracked writable ownership. Migrate the standalone owner.
+- Require an explicit verified-index read cap and retain exact storage formats,
+  receipts, journal recovery and bounded segment provenance checks.
+- Add independent package qualification, exact selected v3 archive provenance,
+  shared native/relay provisioning and installed export/behavior checks.
+- Preserve six package boundaries and revision-3 wire/data contracts. New locks,
+  Weld artifacts and runtime qualification remain local release gates.
+
 All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),

@@ -6,7 +6,7 @@ retention. MedEx supplies typed values, a pure progression planner, explicit
 staging and verification of the current file format. It requires neither Fabric
 nor an application callback framework.
 
-Before starting a source, call `StreamSpec.new` and pure `StreamWriter.preflight`
+Before starting a source, call `StreamSpec.new` and pure `RecordingPlan.preflight`
 with actual profile bounds. Local values can exceed a transport's capacity; a
 remote adapter must separately size its complete hello/open/descriptor/gap/event
 messages including escaping and Base64. A larger valid raw event must not be
@@ -24,12 +24,29 @@ for an uncommitted tail.
 The root guard holds actual `flock` and responds:
 
 ```elixir
+# Writable effects/recovery enlist the actual caller as a physical consumer.
 GenServer.call(root_owner, {:med_ex_root_ownership, absolute_attempt_dir}, 1_000)
-# {:ok, %{root: absolute_service_root, token: stable_reference}}
+# Immutable index/segment reads check the same authority without write tracking.
+GenServer.call(root_owner, {:med_ex_read_root_ownership, absolute_attempt_dir}, 1_000)
+# Both return {:ok, %{root: absolute_service_root, token: stable_reference}}
 ```
 
-It answers only while the lock lives and the requested path is under its trusted
-root. Root loss fences surviving writers; no transparent reacquisition around
+It answers both messages only while the lock lives and the requested canonical
+absolute path is under its trusted root. `MedEx.Storage.RootAuthority.request/2`
+is the checked writable client; `check/3` rechecks an exact prior root/token proof.
+It rejects noncanonical spelling, malformed proofs, sibling paths and untrusted
+ancestors, and resolves fresh effective identity with
+`MedEx.Storage.EffectiveUID.resolve/0`. The immutable SDK readers hardwire the
+read request; hosts must implement it without a tracked-request fallback.
+A read does not remove any existing writable obligation of that same process.
+
+The standalone owner's `stop/1` returns `{:error, :root_busy}` while tracked
+consumers remain and `{:error, :root_quiescence_unknown}` after uncertain cleanup.
+Its serialized creator retries only after known retirement. A live immutable
+reader does not prevent standalone stop; hosts that must drain live responses
+own their separate request lifetime and quotas.
+
+ Root loss fences surviving writers; no transparent reacquisition around
 surviving OS work. A supervisor may start a temporary writer for a distinct local
 owner. Stage/read calls check caller/fence/lifecycle and do no filesystem work;
 physical effects check full current root/path trust before mutation and again
@@ -61,7 +78,13 @@ never promotes evidence. Host finalization/manifests remain host code.
 
 For later playback, authenticate the actor and manifest in the host, then supply
 exactly root_owner, index_digest, stream_id, source_epoch, descriptor_ref, fence
-and journal_id to the generic index reader. Verify each returned segment and
+and journal_id to the generic index reader, plus the byte cap as its fourth
+argument. Use `MedEx.RecordingLimits.maximum().index_bytes` for the full SDK
+ceiling or a smaller host-proven budget. The reader rejects oversized regular
+files before opening or allocating their contents. Segment reads stat the index
+again and reject changed provenance without rereading enlarged bytes. These
+checks rely on the existing trusted-root model; plain file opens are not a
+hostile same-UID/FIFO sandbox. Verify each returned segment and
 project header + PCM + WAV pad. No manifest field enters the SDK token.
 
 The complete [standalone owner](https://github.com/nshkrdotcom/med_ex/blob/fd7f9d408022bdbaf04c5f01888b96d3c71e4df9/examples/standalone_owner/README.md)
@@ -70,3 +93,28 @@ non-reference software-source trace, supports supplied recorded stereo PCM,
 exercises sparse event-only use, owns the timer and root lock, and tests
 pressure/timer collisions, owner death, discard and successor replay. Qualification
 must copy it outside the repository and run against exact installed artifact bytes.
+
+## Pure projections without a recorder
+
+A format and observation need no artificial recording identity:
+
+```elixir
+format = %{modality: "research:pressure", layout: :interleaved,
+  encoding: :s24le, sample_rate: {250, 1},
+  channels: [%{id: "p", label: "Pressure", unit: :unknown,
+    calibration: :unknown}]}
+:ok = MedEx.SignalFormat.validate(format)
+3 = MedEx.SignalFormat.bytes_per_value(format.encoding)
+:ok = MedEx.MeasurementEvent.validate_observation(%{
+  metrics: %{"pressure" => {:missing, "sensor_unavailable"}},
+  raw: {:bytes, <<1>>}, device_status: :unknown,
+  device_time: :unknown, receipt_time: :unknown, provenance: []})
+```
+
+`SignalFormat.from_stream/1` projects a validated `StreamSpec` without creating a
+new descriptor or digest. These maps are not recorded contracts and do not change
+canonical descriptor/event serialization. Recorded events still require identity.
+For a registered source, validate and authenticate its descriptor once, decode
+MEX1, then use `MedEx.Wire.FrameV1.bind(frame, expected_number, spec)`. The binder
+checks bounded wire/binding shape and sample semantics without a descriptor hash
+per frame. The writer independently validates its own immutable binding.

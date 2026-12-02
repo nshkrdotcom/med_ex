@@ -12,3 +12,7 @@ doc/
 erl_crash.dump
 
 .blitz/
+
+# Python qualification intermediates
+__pycache__/
+*.pyc

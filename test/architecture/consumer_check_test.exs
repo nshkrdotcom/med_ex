@@ -29,7 +29,7 @@ defmodule MedEx.ConsumerCheckTest do
           [],
           [projected_packages: true],
           [prepared_packages: true],
-          [registry_manifest: "candidate-inputs.json"]
+          [registry_manifest: "candidate-inputs.json", registry_expectations: "expectations.json"]
         ] do
       assert :ok =
                MedEx.ConsumerCheck.validate_options!([registry: true] ++ selection, ["true"])
@@ -63,6 +63,36 @@ defmodule MedEx.ConsumerCheckTest do
     end
   end
 
+  test "selected registry rejects mismatched and duplicate selectors before executing tools" do
+    assert :ok =
+             MedEx.ConsumerCheck.validate_options!(
+               [registry: true, projected_packages: true, package: "med_ex"],
+               ["true"]
+             )
+
+    assert :ok =
+             MedEx.ConsumerCheck.validate_options!(
+               [
+                 registry: true,
+                 registry_manifest: "inputs.json",
+                 registry_expectations: "expected.json",
+                 verify_installed: true
+               ],
+               []
+             )
+
+    for opts <- [
+          [registry: true, registry_manifest: "inputs.json"],
+          [registry: true, registry_expectations: "expected.json"],
+          [registry: true, package: "mf_exam"],
+          [registry: true, package: "med_ex", package: "med_ex"],
+          [package: "med_ex"],
+          [registry: true, verify_installed: true]
+        ] do
+      assert_raise ArgumentError, fn -> MedEx.ConsumerCheck.validate_options!(opts, ["true"]) end
+    end
+  end
+
   @tag :tmp_dir
   test "candidate registry uses pinned third-party locks, never an official family fallback", %{
     tmp_dir: root
@@ -77,6 +107,18 @@ defmodule MedEx.ConsumerCheckTest do
 
     assert MedEx.ConsumerCheck.locked_registry_packages!([first, second], ["mf_exam"]) ==
              [{"jason", "1.4.5", "hexpm", checksum}]
+
+    assert {"mf_exam", "0.2.0", "hexpm", checksum} in MedEx.ConsumerCheck.locked_registry_packages!(
+             [first],
+             []
+           )
+
+    changed_family = put_elem(family, 7, String.duplicate("f", 64))
+    File.write!(second, inspect(%{mf_exam: changed_family}))
+
+    assert_raise RuntimeError, ~r/Conflicting registry locks for mf_exam 0.2.0/, fn ->
+      MedEx.ConsumerCheck.locked_registry_packages!([first, second], [])
+    end
 
     File.write!(second, inspect(%{jason: put_elem(entry, 7, String.duplicate("b", 64))}))
 
@@ -135,7 +177,7 @@ defmodule MedEx.ConsumerCheckTest do
       {"name", "med_ex"},
       {"optional", false},
       {"repository", "hexpm"},
-      {"requirement", "~> 0.5.0"}
+      {"requirement", "~> 0.6.0"}
     ]
 
     expected = %{"med_ex" => Map.new(properties)}

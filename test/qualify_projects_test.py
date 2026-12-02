@@ -91,6 +91,8 @@ printf '%s\\n' "$name $*" >> "$TRACE"
         result, commands = self.run_dispatch("sdk", "--checks-only")
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertTrue(any("native_io_test.py" in line for line in commands))
+        self.assertIn("python3 build_support/release_launcher_test.py", commands)
+        self.assertIn("python3 build_support/stage_srtp_payload_test.py", commands)
         self.assertFalse(any(line.startswith("mix ") for line in commands))
 
     def test_removed_jobs_option_never_runs_tools(self):

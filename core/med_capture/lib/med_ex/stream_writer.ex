@@ -13,48 +13,25 @@ defmodule MedEx.StreamWriter do
     ContractRules,
     Receipt,
     RecordingLimits,
+    RecordingPlan,
     Serialization,
     Staged,
     StreamCursor
   }
 
-  alias MedEx.Storage.{File, Preflight, Records, RecoveredPrefix, Transfer, Usage}
+  alias MedEx.Storage.{File, Records, RecoveredPrefix, Transfer, Usage}
 
-  @options [
-    :owner,
-    :fence,
-    :stream,
-    :artifact_dir,
-    :limits,
-    :predecessor,
-    :root_owner,
-    :terminal_only,
-    :admit_by,
-    :wait_until
-  ]
-
-  @doc "Pure composition validation; no process, ownership query or filesystem allocation."
-  def preflight(opts) when is_list(opts) do
-    if Keyword.keyword?(opts) and length(opts) == length(Enum.uniq_by(opts, &elem(&1, 0))) and
-         Enum.all?(Keyword.keys(opts), &(&1 in @options)),
-       do: Preflight.run(opts),
-       else: {:error, :invalid_options}
-  end
-
-  def preflight(_), do: {:error, :invalid_options}
   def start_link(opts), do: start_link_internal(opts, File, nil)
 
   @doc false
   def start_link_internal(opts, storage, hook) when is_list(opts) do
-    with true <-
-           Keyword.keyword?(opts) and length(opts) == length(Enum.uniq_by(opts, &elem(&1, 0))) and
-             Enum.all?(Keyword.keys(opts), &(&1 in @options)),
+    with true <- RecordingPlan.valid_options?(opts),
          {:ok, deadline} <- effect_options(Keyword.take(opts, [:admit_by, :wait_until])),
          true <- now() < deadline.admit_by,
          true <-
            local_owner?(opts[:owner]) and local_owner?(opts[:root_owner]) and
              is_binary(opts[:artifact_dir]),
-         {:ok, plan} <- preflight(opts),
+         {:ok, plan} <- RecordingPlan.preflight(opts),
          {:ok, pid} <- GenServer.start_link(__MODULE__, {opts, storage, hook, plan, self()}) do
       case submitted(pid, opts[:fence], :open, Map.put(deadline, :kind, :effect)) do
         {:ok, _receipt} -> {:ok, pid}

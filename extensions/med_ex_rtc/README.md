@@ -12,7 +12,7 @@
 `med_ex_rtc` sends externally encoded Opus packets over WebRTC. It provides an
 owner-bound peer for hosts that manage their own signaling and authorization.
 It requires Elixir `~> 1.20`, ExWebRTC `~> 0.18.0` and ExRTP `~> 0.4.1`, with no
-dependency on `med_ex` or `med_ex_opus`. Add `{:med_ex_rtc, "~> 0.3.1"}` to the
+dependency on `med_ex` or `med_ex_opus`. Add `{:med_ex_rtc, "~> 0.3.2"}` to the
 host's dependencies. Build from `extensions/med_ex_rtc` when working from source.
 
 ## Owner-bound peer
@@ -62,9 +62,25 @@ Lease expiry, transport failure, disconnect, owner loss and caller abandonment
 close the child peer. A host using the peer for preview must treat media failure
 as a drop, not as failure of already committed source evidence.
 Negotiation is bounded to ten seconds or the earlier lease deadline, with an
-eleven-second outer startup timeout. ICE gathering is bounded to five seconds.
-Send calls wait at most one second or until the earlier packet deadline. Lease
-renewal and close each have a one-second call timeout.
+thirteen-second outer startup timeout, including two one-second peer cleanup
+waits and a delivery margin. ICE gathering is bounded to five seconds. Each
+synchronous negotiation step checks the original cutoff before and after the
+call; a dependency stall cannot authorize a late answer. Send calls wait at most
+one second or until the earlier packet deadline. Lease renewal has a one-second
+call timeout.
+
+`close/1` has one three-second observation budget. The Provider requests peer
+shutdown, waits for its exact monitor, then escalates to kill and waits again if
+needed. It records completion only after that PeerConnection DOWN. The caller
+also monitors the exact Provider and returns `:ok` only when both proofs exist.
+A repeated close uses the same per-handle completion cell, including after the
+Provider has already exited. Provider death alone returns
+`{:error, {:outcome_unknown, :rtc_close_failed}}`; it is never proof of peer
+cleanup. An unknown close suppresses the cleanup-complete `:closed` notification
+and the host must keep its capacity quarantined. Negotiation refusal is known
+only after cleanup; an unresolved startup watchdog is an unknown cleanup result.
+PeerConnection and transport lifetime qualification remains separate from local
+notification ordering or a remote delivery guarantee.
 
 ## ICE policy and qualification
 
@@ -99,3 +115,43 @@ also be qualified in the deployment environment. A source/static check does
 not establish WebRTC, native DTLS, browser or relay qualification.
 
 **License:** [MIT](LICENSE).
+
+### Pinned dependency review
+
+The reviewed ExWebRTC 0.18.0 `peer_connection.ex` implements `send_rtp/4` as a
+cast and `get_stats/1` as a call to the same process. Its RTP sender increments
+`packets_sent` after packet encoding; its PeerConnection then casts bytes to the
+DTLS transport. The DTLS transport may still discard a packet when its state is
+not connected. Consequently the ordered counter check establishes local packet
+processing only. It does not establish UDP delivery, remote decoding or hearing.
+ExRTP 0.4.1 `Packet.new/2` preserves the provided sequence/timestamp; the provider
+continues to own their modulo conversion.
+
+ExWebRTC starts its ICE and DTLS transports linked to the PeerConnection and its
+normal `terminate/2` calls both stop operations. The ICE adapter delegates to
+ExICE. The supplied reference sources do not independently establish every
+ExICE/native socket lifetime. Tests monitor the concrete peer and transport PIDs
+under normal exit, forced close and Provider kill; direct and relay qualification
+must observe actual cleanup. The RTC lock resolves ExWebRTC 0.18.0 and ExRTP
+0.4.1. Its optional ExSCTP declaration has no resolved lock entry and this
+send-only package adds no SCTP dependency.
+
+### Deterministic lifecycle characterization
+
+Run `MIX_ENV=test mix test test/characterization/lifecycle_faults.exs` in an
+isolated test VM. Test-only exact-source barriers hold a real synchronous PC
+call at the original negotiation cutoff, force shutdown then kill, and withhold
+the actual matching DOWN from the second cleanup receive. A separate case holds
+the actual initializer while its dependency call is queued to exercise the
+13-second watchdog. That case explicitly models scheduler suspension; the
+ordinary ExWebRTC synchronous call itself has a five-second timeout. Provider,
+PC, ICE and DTLS exits are monitored independently. A PC completion flag cannot
+acknowledge a still-live Provider, and missing cleanup proof stays unknown on a
+repeat close.
+
+`MED_EX_RTC_FAULT_SOURCE_ROOT=/absolute/pinned/med_ex` selects the pinned
+Provider source for comparison. The helper instruments actual operations in
+that source and restores the loaded module afterward. Changed/missing anchors
+fail the scenario; they are not successful evidence. These explicit tests emit
+measured `RTC_FAULT` records only after their assertions execute. Source parsing
+does not substitute for running them on the pinned OTP and native dependencies.

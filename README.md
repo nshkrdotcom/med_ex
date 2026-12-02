@@ -9,11 +9,11 @@
   <a href="https://github.com/nshkrdotcom/med_ex/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-458f8b" alt="MIT license" /></a>
 </p>
 
-> **Release status.** MedEx is under active development. The planned 0.6.0
-> release will include breaking changes to recording APIs, storage formats,
-> and durability guarantees.
+> **Release status.** The 0.6.0 source release is awaiting local qualification.
+> It changes SDK APIs while retaining revision-3 storage, receipt and wire bytes
+> and the existing durability/unknown-outcome contract.
 
-MedEx 0.5.0 is an Elixir SDK for recording native waveform samples and
+MedEx 0.6.0 is an Elixir SDK for recording native waveform samples and
 representing measurements and device status without changing their source values.
 It provides typed contracts, a fenced stream writer and verification of immutable
 journals and indexes. Applications supply source identity, authorization,
@@ -23,28 +23,28 @@ exclusive filesystem ownership and clinical interpretation.
 
 | Package | Version | Build | Runtime purpose |
 |---|---|---|---|
-| med_ex | 0.5.0 | Weld package projection | Technical contracts and durable streams |
+| med_ex | 0.6.0 | Weld package projection | Technical contracts and durable streams |
 | med_ex_opus | 0.4.0 | Direct Mix | Owner-bound Opus encoder |
-| med_ex_rtc | 0.3.1 | Direct Mix | Owner-bound WebRTC/RTP peer |
+| med_ex_rtc | 0.3.2 | Direct Mix | Owner-bound WebRTC/RTP peer |
 
 The optional providers have no dependency on this base package or on each other.
 The base starts no recording or media service and contains no browser assets.
 
 ```elixir
-def deps, do: [{:med_ex, "~> 0.5.0"}]
+def deps, do: [{:med_ex, "~> 0.6.0"}]
 ```
 
 Use Elixir `~> 1.20`. The source toolchain pins Elixir 1.20.5 and OTP 29.1.2
 in `.tool-versions`. SDK API revision 3 requires journal and index schema v3;
 MEX1 and MEJ1 retain their binary framing and hash domains. Fabric owns its
 acquisition protocol, including RPC encoding. See [Med Fabric](https://github.com/nshkrdotcom/med_fabric)
-for the reference host. RTC 0.3.1 separates peer authority
+for the reference host. RTC 0.3.2 separates peer authority
 from packet freshness.
 
 ## Recording
 
 1. Establish exclusive OS ownership of a trusted artifact root, source identity
-   and a unique fence. Call pure `StreamWriter.preflight/1` before allocation.
+   and a unique fence. Call pure `RecordingPlan.preflight/1` before allocation.
 2. Open one writer with an explicit owner, root owner and absolute monotonic
    `admit_by` and `wait_until` deadlines. Admission and waiting are distinct.
 3. Stage frames or gaps. `MedEx.Staged` reports a volatile cursor, group pressure

@@ -129,7 +129,75 @@ defmodule MedEx.RTC.ProviderTest do
 
     assert_receive {:DOWN, ^monitor, :process, _, :killed}, 1000
     refute_receive {:ex_webrtc, ^receiver, {:rtp, _, _, _}}, 200
+    assert {:error, {:outcome_unknown, :rtc_close_failed}} = Provider.close(peer)
+    assert {:error, {:outcome_unknown, :rtc_close_failed}} = Provider.close(peer)
+  end
+
+  test "close observes the exact Provider and PC exits and preserves repeat proof" do
+    {peer, _receiver} = connected()
+    pc = :sys.get_state(peer.pid).pc
+    provider_ref = Process.monitor(peer.pid)
+    pc_ref = Process.monitor(pc)
     assert :ok = Provider.close(peer)
+    assert_receive {:DOWN, ^provider_ref, :process, pid, :normal} when pid == peer.pid
+    assert_receive {:DOWN, ^pc_ref, :process, ^pc, _}
+    assert :atomics.get(peer.completion, 1) == 1
+    assert :ok = Provider.close(peer)
+  end
+
+  test "forced PC close retains its monitor until kill is observed" do
+    {peer, _receiver} = connected()
+    pc = :sys.get_state(peer.pid).pc
+    transports = :sys.get_state(pc) |> Map.take([:ice_pid, :dtls_transport]) |> Map.values()
+    refs = for pid <- [pc | transports], do: {Process.monitor(pid), pid}
+
+    :sys.replace_state(pc, fn state ->
+      Process.flag(:trap_exit, true)
+      state
+    end)
+
+    :ok = :sys.suspend(pc)
+    started = now()
+    assert :ok = Provider.close(peer)
+    elapsed = now() - started
+    assert elapsed >= 1_000 and elapsed < 3_000
+    assert :atomics.get(peer.completion, 1) == 1
+
+    for {ref, pid} <- refs do
+      assert_receive {:DOWN, ^ref, :process, ^pid, _}, 1_000
+    end
+
+    assert :ok = Provider.close(peer)
+  end
+
+  test "a killed Provider does not turn dependency death into a fabricated close proof" do
+    {peer, _receiver} = connected()
+    %{pc: pc} = :sys.get_state(peer.pid)
+    transports = :sys.get_state(pc) |> Map.take([:ice_pid, :dtls_transport]) |> Map.values()
+    refs = for pid <- [peer.pid, pc | transports], do: {Process.monitor(pid), pid}
+    Process.unlink(peer.pid)
+    Process.exit(peer.pid, :kill)
+
+    for {ref, pid} <- refs do
+      assert_receive {:DOWN, ^ref, :process, ^pid, _}, 2_000
+    end
+
+    assert :atomics.get(peer.completion, 1) == 0
+    assert {:error, {:outcome_unknown, :rtc_close_failed}} = Provider.close(peer)
+    refute_receive {:med_ex_rtc, ref, :closed} when ref == peer.ref
+  end
+
+  test "a suspended Provider close uses one budget and remains unknown on repeat" do
+    {peer, _receiver} = connected()
+    pc = :sys.get_state(peer.pid).pc
+    pc_ref = Process.monitor(pc)
+    :ok = :sys.suspend(peer.pid)
+    started = now()
+    assert {:error, {:outcome_unknown, :rtc_close_failed}} = Provider.close(peer)
+    assert now() - started >= 3_000
+    assert now() - started < 3_500
+    assert_receive {:DOWN, ^pc_ref, :process, ^pc, _}, 1_000
+    assert {:error, {:outcome_unknown, :rtc_close_failed}} = Provider.close(peer)
   end
 
   test "deadline expiry and owner death close concrete ExWebRTC children" do

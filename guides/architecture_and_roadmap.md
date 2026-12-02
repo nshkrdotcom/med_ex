@@ -7,10 +7,13 @@ the same declared membership for development, not a second release candidate.
 
 | Fact | Owner |
 |---|---|
-| Frame admissibility and source coordinates | StreamSpec, SampleFrame, StreamCursor |
+| Generic signal width, format and observation content | SignalFormat, MeasurementEvent |
+| Frame admissibility and source coordinates | StreamSpec, FrameV1.bind, SampleFrame, StreamCursor |
+| Pure recording composition | RecordingPlan |
 | Receipt identity, durable progression and terminal comparison | Receipt |
 | Technical and configured recording budgets | RecordingLimits |
 | Immutable bytes, journal and verified terminal index | Storage.File |
+| Fresh POSIX identity and checked host proof | Storage.EffectiveUID, Storage.RootAuthority |
 | Speculative pending cursor and current storage handle | StreamWriter |
 | Pure oldest-pending deadline and pressure decision | CheckpointSchedule |
 | Clinical and transport authority | External host |

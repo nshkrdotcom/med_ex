@@ -1,6 +1,7 @@
 Code.require_file("qualification_scope.exs", __DIR__)
 Code.require_file("ecosystem_graph.exs", __DIR__)
 Code.require_file("qualification_sources.exs", __DIR__)
+Code.require_file("release_inputs.exs", __DIR__)
 
 defmodule MedEx.Build.EcosystemQC do
   @moduledoc false
@@ -8,6 +9,7 @@ defmodule MedEx.Build.EcosystemQC do
   alias MedEx.Build.QualificationReceipt, as: Receipt
   alias MedEx.Build.QualificationScope, as: Scope
   alias MedEx.Build.QualificationSources, as: Sources
+  alias MedEx.Build.ReleaseInputs
 
   @default_root Path.expand("../..", __DIR__)
   @switches [
@@ -21,10 +23,25 @@ defmodule MedEx.Build.EcosystemQC do
     keep_failure: :boolean,
     volume: :string,
     enospc_root: :string,
-    artifacts: :string
+    artifacts: :string,
+    package: :string,
+    all: :boolean,
+    preflight: :boolean,
+    turnserver: :string,
+    expectations: :string,
+    released: :string
   ]
   @usage """
   Usage: build_support/qualify_ecosystem.sh plan|dev|fast|full|resume|status [options]
+         build_support/qualify_ecosystem.sh release (--package NAME | --all)
+           --evidence NEW_DIRECTORY [--preflight] [--turnserver ABSOLUTE]
+           [--artifacts MANIFEST --expectations EXPECTATIONS] [--released MANIFEST]
+         build_support/qualify_ecosystem.sh verify-proof --evidence SDK_EVIDENCE
+           --artifacts CONSUMING_MANIFEST --expectations CONSUMING_EXPECTATIONS
+  SDK release --all selects only the three SDK packages. Retained Opus 0.4.0
+  requires its original archive, genuine lock and independently trusted source
+  evidence; pass --released and --expectations. No release gate rebuilds that
+  unchanged identity. See guides/releasing.md for provisioning and provenance.
     --repos DIR      Parent directory of med_ex and med_fabric
     --base REV       Change base for plan/dev (default HEAD in each repo)
     --evidence DIR   Private receipt directory, required for resume/status
@@ -35,7 +52,8 @@ defmodule MedEx.Build.EcosystemQC do
     --keep-failure   Retain private intermediate diagnostics where supported
     --volume DIR     Existing disposable ext4 volume for both 1740-second soaks
     --enospc-root DIR Dedicated marked ext4 loop mount for physical SDK ENOSPC
-    --artifacts FILE Exact six-tar manifest for detached candidate/official proof
+    --artifacts FILE Exact selected manifest (six packages for integrated full)
+    --expectations FILE Independently resolved package origins and source proof
   Bootstrap genuine dependencies once before fast/full: mix setup in each repo.
   Fast runs ordinary mix test in both repositories, with separate test receipts.
   Dev runs source tests for changed repositories (SDK changes also test Fabric).
@@ -58,7 +76,10 @@ defmodule MedEx.Build.EcosystemQC do
       ["--help"] ->
         IO.puts(@usage)
 
-      [mode | switches] when mode in ~w(plan dev fast full resume status) ->
+      ["verify-proof" | switches] ->
+        verify_proof(switches)
+
+      [mode | switches] when mode in ~w(plan dev fast full resume status release) ->
         {opts, [], []} = OptionParser.parse(switches, strict: @switches)
         config = configuration(mode, opts)
 
@@ -96,7 +117,11 @@ defmodule MedEx.Build.EcosystemQC do
     }
 
     nodes =
-      if mode in ~w(fast dev), do: Graph.fast(), else: Graph.select(graph(config), opts[:gate])
+      cond do
+        mode == "release" -> release_graph(config)
+        mode in ~w(fast dev) -> Graph.fast()
+        true -> Graph.select(graph(config), opts[:gate])
+      end
 
     required = nodes |> Enum.map(&elem(&1, 1)) |> Enum.uniq()
 
@@ -112,10 +137,36 @@ defmodule MedEx.Build.EcosystemQC do
 
   defp validate_options!(mode, opts, jobs) do
     unless jobs in 1..4, do: raise("--jobs must be between 1 and 4")
-    if mode in ~w(status resume) and is_nil(opts[:evidence]), do: raise("--evidence is required")
+
+    if mode in ~w(status resume release) and is_nil(opts[:evidence]),
+      do: raise("--evidence is required")
 
     if mode in ~w(fast dev status) and opts[:gate],
       do: raise("--gate is supported by plan, full and resume; #{mode} has a fixed scope")
+
+    if mode == "release" do
+      allowed =
+        ~w(evidence package all preflight turnserver enospc_root artifacts expectations released)a
+
+      unless Enum.all?(Keyword.keys(opts), &(&1 in allowed)) and
+               length(Keyword.keys(opts)) == length(Enum.uniq(Keyword.keys(opts))),
+             do: raise("Unknown, duplicate or inapplicable release option")
+
+      unless not is_nil(opts[:package]) != (opts[:all] == true),
+        do: raise("Select exactly one of --package and --all")
+
+      if opts[:preflight], do: raise("Run --preflight through the shell entry point")
+
+      if (opts[:artifacts] || opts[:released]) && is_nil(opts[:expectations]),
+        do: raise("Archive inputs require independently resolved --expectations")
+
+      if opts[:artifacts] && opts[:released], do: raise("Select --artifacts or --released")
+
+      for key <- [:artifacts, :expectations, :released], path = opts[key], path do
+        unless Path.type(path) == :absolute and File.lstat!(path).type == :regular,
+          do: raise("--#{key} requires an absolute regular file")
+      end
+    end
   end
 
   defp print_plan(config, opts) do
@@ -162,6 +213,7 @@ defmodule MedEx.Build.EcosystemQC do
         case mode do
           "dev" -> dev_gates(config, opts)
           "fast" -> Graph.fast()
+          "release" -> release_graph(config)
           _ -> graph(config) |> Graph.select(opts[:gate])
         end
 
@@ -239,6 +291,229 @@ defmodule MedEx.Build.EcosystemQC do
     end
   end
 
+  defp release_identity(%{mode: "release"} = config) do
+    root = config.repos["med_ex"]
+
+    matrix =
+      root |> Path.join("build_support/release_matrix.json") |> File.read!() |> JSON.decode!()
+
+    scope = Scope.release(matrix, "med_ex", config.opts[:package], config.opts[:all])
+    selection = %{"all" => config.opts[:all] == true, "package" => config.opts[:package]}
+    native = if "med_ex_rtc" in scope.expected_keys, do: ReleaseInputs.native_payload!()
+
+    {ReleaseInputs.preflight!(root, config.evidence, scope, selection),
+     ReleaseInputs.external!(config.opts), native}
+  end
+
+  defp release_identity(_), do: nil
+
+  defp release_graph(config) do
+    root = config.repos["med_ex"]
+    matrix_path = Path.join(root, "build_support/release_matrix.json")
+    matrix = matrix_path |> File.read!() |> JSON.decode!()
+    scope = Scope.release(matrix, "med_ex", config.opts[:package], config.opts[:all])
+    plan_path = Path.join(config.evidence, "release-plan.json")
+    report = plan_path |> File.read!() |> JSON.decode!()
+
+    unless report["expected_keys"] == scope.expected_keys and report["stages"] == scope.stages and
+             report["inputs"] == scope.inputs and
+             report["selection"] == %{
+               "all" => config.opts[:all] == true,
+               "package" => config.opts[:package]
+             },
+           do: raise("Release selection differs from preflight")
+
+    unless String.trim(Receipt.git!(root, ["status", "--porcelain"])) == "",
+      do: raise("Commit reviewed SDK source and genuine locks before release qualification")
+
+    frozen_options = config.opts |> Keyword.put(:evidence, config.evidence) |> Map.new()
+
+    freeze_input!(
+      config,
+      Path.join(config.evidence, "runner-options.json"),
+      JSON.encode!(%{mode: "release", options: frozen_options})
+    )
+
+    repositories = Path.join(config.evidence, "source-repositories.json")
+    freeze_input!(config, repositories, JSON.encode!(%{"med_ex" => root}))
+    expectations = config.opts[:expectations] || Path.join(config.evidence, "expectations.json")
+    candidates = Path.join(config.evidence, "candidates")
+    manifest = config.opts[:artifacts] || Path.join(candidates, "candidate-inputs.json")
+    if config.opts[:expectations], do: validate_release_expectations!(config, scope, expectations)
+
+    nodes =
+      Graph.release(matrix, scope, %{
+        root: root,
+        evidence: config.evidence,
+        plan: plan_path,
+        repositories: repositories,
+        expectations: Path.expand(expectations),
+        expectations_ready?: not is_nil(config.opts[:expectations]),
+        candidates: candidates,
+        manifest: Path.expand(manifest),
+        artifacts_ready?: not is_nil(config.opts[:artifacts]),
+        released: config.opts[:released],
+        enospc_root: config.opts[:enospc_root],
+        turnserver: config.opts[:turnserver]
+      })
+
+    commands =
+      Enum.map(nodes, fn {id, repo, parents, args} ->
+        %{id: id, repository: repo, prerequisites: parents, cwd: root, command: args}
+      end)
+
+    freeze_input!(config, Path.join(config.evidence, "command-plan.json"), JSON.encode!(commands))
+    nodes
+  end
+
+  defp freeze_input!(%{verify_only: true}, path, bytes) do
+    unless File.read!(path) == bytes, do: raise("Frozen qualification input changed: #{path}")
+  end
+
+  defp freeze_input!(_config, path, bytes) do
+    case File.read(path) do
+      {:ok, ^bytes} -> :ok
+      {:error, :enoent} -> File.write!(path, bytes, [:exclusive])
+      _ -> raise "Frozen qualification input changed: #{path}"
+    end
+  end
+
+  defp verify_proof(switches) do
+    {opts, [], []} =
+      OptionParser.parse(switches,
+        strict: [evidence: :string, artifacts: :string, expectations: :string]
+      )
+
+    unless Enum.sort(Keyword.keys(opts)) == Enum.sort([:evidence, :artifacts, :expectations]),
+      do: raise("verify-proof requires one evidence, artifacts and expectations input")
+
+    evidence = Path.expand(opts[:evidence])
+
+    %{"mode" => "release", "options" => frozen} =
+      evidence |> Path.join("runner-options.json") |> File.read!() |> JSON.decode!()
+
+    frozen = Enum.map(frozen, fn {key, value} -> {String.to_existing_atom(key), value} end)
+
+    unless Path.expand(frozen[:evidence]) == evidence,
+      do: raise("SDK proof evidence location differs")
+
+    validate_options!("release", frozen, 2)
+    root = Path.expand("..", __DIR__)
+
+    config = %{
+      repos: %{"med_ex" => root},
+      evidence: evidence,
+      opts: frozen,
+      jobs: 2,
+      mode: "release",
+      verify_only: true
+    }
+
+    nodes = release_graph(config)
+
+    receipts =
+      Enum.reduce(nodes, %{}, fn {id, repository, parents, args}, previous ->
+        checkout = Map.fetch!(config.repos, repository)
+        input = gate_input(config, checkout, id, args, Map.take(previous, parents))
+        receipt = Path.join(evidence, id <> ".receipt.json")
+        files = gate_outputs(config, checkout, id, log_path(config, id))
+
+        case reusable_gate(config, id, receipt, input, files) do
+          {:ok, _details} -> Map.put(previous, id, ReleaseInputs.file_digest!(receipt))
+          :miss -> raise("SDK source proof is incomplete or stale at #{id}")
+        end
+      end)
+
+    installed = evidence |> Path.join("verified-inputs.json") |> File.read!() |> JSON.decode!()
+    manifest = opts[:artifacts] |> File.read!() |> JSON.decode!()
+    expected = opts[:expectations] |> File.read!() |> JSON.decode!()
+
+    names =
+      manifest["expected_keys"] |> Enum.filter(&String.starts_with?(&1, "med_ex")) |> Enum.sort()
+
+    unless manifest["schema"] == "medfabric.detached_inputs.v3" and
+             expected["schema"] == "medfabric.release_expectations.v1" and
+             manifest["expected_keys"] == expected["expected_keys"] and
+             manifest["selection"] == expected["selection"] and
+             names == installed["expected_keys"],
+           do: raise("Consuming lane differs from the completed SDK proof scope")
+
+    _current_files = ReleaseInputs.manifest_files!(opts[:artifacts])
+
+    for name <- names do
+      actual = installed["packages"][name]
+      entry = manifest["packages"][name]
+      approved = expected["packages"][name]
+
+      unless Map.take(actual, ~w(origin source_revision version requirement build sha256)) ==
+               Map.take(entry, ~w(origin source_revision version requirement build sha256)) and
+               Map.take(actual, ~w(origin source_revision)) ==
+                 Map.take(approved, ~w(origin source_revision)),
+             do: raise("SDK proof identifies different #{name} bytes or provenance")
+
+      if entry["build"] == "weld" do
+        prepared =
+          Path.expand(entry["prepared_release"], Path.dirname(Path.expand(opts[:artifacts])))
+
+        unless ReleaseInputs.file_digest!(prepared) == actual["prepared"]["release_sha256"],
+          do: raise("SDK prepared archive proof changed")
+      end
+    end
+
+    IO.puts(
+      JSON.encode!(%{
+        schema: "medex.sdk_source_proof.v1",
+        expected_keys: names,
+        sdk_source_revision: root |> Receipt.git!(["rev-parse", "HEAD"]) |> String.trim(),
+        manifest_sha256: ReleaseInputs.file_digest!(opts[:artifacts]),
+        expectations_sha256: ReleaseInputs.file_digest!(opts[:expectations]),
+        gate_receipts: receipts
+      })
+    )
+  end
+
+  defp validate_release_expectations!(config, scope, path) do
+    document = path |> File.read!() |> JSON.decode!()
+
+    selection = %{
+      "repository" => "med_ex",
+      "all" => config.opts[:all] == true,
+      "package" => config.opts[:package]
+    }
+
+    unless document["schema"] == "medfabric.release_expectations.v1" and
+             document["selection"] == selection and
+             document["expected_keys"] == scope.expected_keys and
+             Enum.sort(Map.keys(document["packages"])) == scope.expected_keys,
+           do: raise("Independent expectations differ from the selected SDK closure")
+
+    head = config.repos["med_ex"] |> Receipt.git!(["rev-parse", "HEAD"]) |> String.trim()
+
+    matrix =
+      config.repos["med_ex"]
+      |> Path.join("build_support/release_matrix.json")
+      |> File.read!()
+      |> JSON.decode!()
+
+    catalog = Map.new(matrix["packages"], &{&1["name"], &1})
+
+    for {name, entry} <- document["packages"], entry["origin"] == "candidate" do
+      unless entry["source_revision"] == head,
+        do: raise("Candidate source differs from committed SDK HEAD")
+
+      declaration = Map.fetch!(catalog, name)
+      version_path = Path.join(declaration["path"], "VERSION") |> String.trim_leading("./")
+
+      previous =
+        config.repos["med_ex"]
+        |> Receipt.git!(["show", "b55724ea3c48fe570e4e45bfe4eae954d70703c0:" <> version_path])
+        |> String.trim()
+
+      unless previous != declaration["version"],
+        do: raise("Unchanged #{name} version requires original released archive provenance")
+    end
+  end
+
   defp graph(config) do
     evidence = config.evidence
 
@@ -298,7 +573,13 @@ defmodule MedEx.Build.EcosystemQC do
     keep = if config.opts[:keep_failure], do: ["--keep-failure"], else: []
 
     ["./ops/qc_native.sh", "--evidence", Path.join(config.evidence, label <> "-" <> run_token())] ++
-      args ++ ["--artifacts", config.opts[:artifacts] || ""] ++ keep
+      args ++
+      [
+        "--artifacts",
+        config.opts[:artifacts] || "",
+        "--expectations",
+        config.opts[:expectations] || ""
+      ] ++ keep
   end
 
   defp soak_command(config, preview) do
@@ -371,44 +652,44 @@ defmodule MedEx.Build.EcosystemQC do
 
   defp artifact_identity(config) do
     manifest = config.opts[:artifacts]
-    bytes = File.read!(manifest)
-    %{"schema" => "medfabric.detached_inputs.v2", "packages" => packages} = JSON.decode!(bytes)
+    expected_path = config.opts[:expectations] || raise("Detached proof requires --expectations")
+    document = manifest |> File.read!() |> JSON.decode!()
+    expected = expected_path |> File.read!() |> JSON.decode!()
+    family = Enum.sort(~w(med_ex med_ex_opus med_ex_rtc mf_exam mf_handheld mf_preview))
 
-    unless Enum.sort(Map.keys(packages)) ==
-             Enum.sort(~w(med_ex med_ex_opus med_ex_rtc mf_exam mf_handheld mf_preview)),
-           do: raise("Detached manifest must identify exactly the six public packages")
+    unless document["schema"] == "medfabric.detached_inputs.v3" and
+             expected["schema"] == "medfabric.release_expectations.v1" and
+             expected["expected_keys"] == family and
+             document["expected_keys"] == family and
+             document["selection"] == expected["selection"] and
+             Enum.sort(Map.keys(document["packages"])) == family and
+             Enum.sort(Map.keys(expected["packages"])) == family,
+           do:
+             raise(
+               "Integrated proof requires exact six-package v3 inputs and independent expectations"
+             )
 
-    files =
-      for {name, entry} <- Enum.sort(packages) do
+    for {name, entry} <- document["packages"] do
+      approved = expected["packages"][name]
+
+      unless entry["origin"] == approved["origin"] and
+               entry["source_revision"] == approved["source_revision"],
+             do: raise("Archive origin/source differs from independent expectations")
+
+      if entry["origin"] == "candidate" do
         repository =
           if name in ~w(med_ex med_ex_opus med_ex_rtc), do: "med_ex", else: "med_fabric"
 
         checkout = config.repos[repository]
         revision = checkout |> Receipt.git!(["rev-parse", "HEAD"]) |> String.trim()
 
-        unless entry["source_revision"] == revision,
-          do: raise("Archive source differs from frozen #{repository} HEAD")
-
-        unless String.trim(Receipt.git!(checkout, ["status", "--porcelain"])) == "",
-          do: raise("Archive qualification requires a clean #{repository} checkout")
-
-        archive = Path.expand(Map.fetch!(entry, "archive"), Path.dirname(manifest))
-        hash = archive |> File.read!() |> Receipt.sha256()
-        unless hash == entry["sha256"], do: raise("Detached archive digest differs for #{name}")
-
-        release =
-          if entry["build"] == "weld" do
-            entry
-            |> Map.fetch!("prepared_release")
-            |> Path.expand(Path.dirname(manifest))
-            |> File.read!()
-            |> Receipt.sha256()
-          end
-
-        {name, hash, release}
+        unless entry["source_revision"] == revision and
+                 String.trim(Receipt.git!(checkout, ["status", "--porcelain"])) == "",
+               do: raise("Candidate archive differs from clean frozen #{repository} HEAD")
       end
+    end
 
-    {Receipt.sha256(bytes), files}
+    ReleaseInputs.external!(config.opts)
   end
 
   defp stable_native_args(["--evidence", _ | rest]), do: stable_native_args(rest)
@@ -513,7 +794,8 @@ defmodule MedEx.Build.EcosystemQC do
     stable_args = stable_args(config, id, args)
 
     Receipt.fingerprint({
-      2,
+      4,
+      release_identity(config),
       id,
       source_scope(config, root, id),
       Receipt.toolchain(),
@@ -522,7 +804,7 @@ defmodule MedEx.Build.EcosystemQC do
       official_registry(System.get_env("HEX_HOME") || Path.join(System.user_home!(), ".hex")),
       fixture_identity(config),
       fabric_selection(config, id),
-      executable_identity(id),
+      executable_identity(config, id),
       native_inputs(),
       stable_args,
       parents,
@@ -655,8 +937,27 @@ defmodule MedEx.Build.EcosystemQC do
         "medex-matrix" ->
           pointer_outputs(config, id, "*.{json,log,pem}")
 
-        "medex-prepare" ->
+        id when id in ["medex-prepare", "sdk-package-prepare"] ->
           prepared_outputs(root, "med_ex")
+
+        "rtc-source:" <> _ ->
+          for environment <- ~w(dev test prod),
+              do: Path.join(config.evidence, id <> "-srtp-" <> environment <> ".json")
+
+        "release-expectations" ->
+          [Path.join(config.evidence, "expectations.json")]
+
+        "release-artifacts" ->
+          release_artifact_outputs(config)
+
+        "release-verify" ->
+          [Path.join(config.evidence, "verified-inputs.json")]
+
+        "release-installed" ->
+          release_installed_outputs(config)
+
+        "sdk-package-" <> transport when transport in ~w(direct live full prepared tracked) ->
+          consumer_outputs(Path.join(config.evidence, id), ["base"])
 
         id when id in ~w(fabric-native fabric-soak-off fabric-soak-isolated) ->
           native_pointer_outputs(config, id)
@@ -669,6 +970,96 @@ defmodule MedEx.Build.EcosystemQC do
       end
 
     Map.new([log | extras], &{&1, &1})
+  end
+
+  defp release_artifact_outputs(config) do
+    directory = Path.join(config.evidence, "candidates")
+    manifest = Path.join(directory, "candidate-inputs.json")
+
+    referenced =
+      if File.regular?(manifest),
+        do: Enum.map(ReleaseInputs.manifest_files!(manifest), &elem(&1, 0)),
+        else: []
+
+    [manifest, Path.join(directory, "verified-inputs.json") | referenced]
+  end
+
+  defp release_installed_outputs(config) do
+    matrix =
+      config.repos["med_ex"]
+      |> Path.join("build_support/release_matrix.json")
+      |> File.read!()
+      |> JSON.decode!()
+
+    scope = Scope.release(matrix, "med_ex", config.opts[:package], config.opts[:all])
+
+    profiles =
+      for {profile, names} <- [
+            base: ["med_ex"],
+            opus: ["med_ex_opus"],
+            rtc: ["med_ex_rtc"],
+            both: ~w(med_ex med_ex_opus med_ex_rtc)
+          ],
+          Enum.all?(names, &(&1 in scope.expected_keys)),
+          do: to_string(profile)
+
+    directory = Path.join(config.evidence, "installed")
+
+    common =
+      for file <- ~w(verified-inputs.json expectations.json registry.json),
+          do: Path.join(directory, file)
+
+    roles =
+      for profile <- profiles,
+          file <- ["installed-#{profile}.json", "installed-#{profile}.log"],
+          do: Path.join(directory, file)
+
+    standalone =
+      if "med_ex" in scope.expected_keys do
+        [
+          Path.join(directory, "installed-standalone.log"),
+          Path.join(directory, "standalone-installed/installed-mix.lock"),
+          Path.join(directory, "standalone-installed/recorded-software-source.pcm")
+        ]
+      else
+        []
+      end
+
+    native =
+      if "med_ex_rtc" in scope.expected_keys do
+        inputs =
+          for profile <- profiles,
+              profile in ["rtc", "both"],
+              do: Path.join(directory, "registry-#{profile}-srtp-input.json")
+
+        reports =
+          for file <-
+                ~w(srtp-source-input.json srtp-source.log srtp-source-test.log
+                              srtp-source-modules.json srtp-source.mix.lock installed-srtp-source.json),
+              do: Path.join(directory, file)
+
+        inputs ++ reports
+      else
+        []
+      end
+
+    common ++ roles ++ standalone ++ native ++ consumer_outputs(directory, profiles, "registry")
+  end
+
+  defp consumer_outputs(directory, profiles, transport \\ nil) do
+    transport = transport || String.replace_prefix(Path.basename(directory), "sdk-package-", "")
+
+    Enum.flat_map(profiles, fn profile ->
+      logs =
+        for suffix <- ~w(resolve.log tree.log compile.log test.log inputs.json),
+            do: Path.join(directory, "#{transport}-#{profile}-#{suffix}")
+
+      logs ++
+        [
+          Path.join(directory, "#{transport}-#{profile}.mix.lock"),
+          Path.join(directory, "modules-#{profile}.json")
+        ]
+    end)
   end
 
   defp prepared_outputs(root, app) do
@@ -737,7 +1128,8 @@ defmodule MedEx.Build.EcosystemQC do
       )
 
     env = [
-      {"PATH", postgres_path()},
+      {"PATH",
+       if(config.mode == "release", do: System.fetch_env!("PATH"), else: postgres_path())},
       {"MED_QC_KEEP_FAILURE", if(config.opts[:keep_failure], do: "1", else: "0")}
       | removed
     ]
@@ -838,7 +1230,7 @@ defmodule MedEx.Build.EcosystemQC do
   defp generated_inputs(config, id) do
     paths =
       case id do
-        "medex-prepare" -> [".weld/v2/live/med_ex"]
+        id when id in ["medex-prepare", "sdk-package-prepare"] -> [".weld/v2/live/med_ex"]
         "medex-matrix" -> [".weld/v2/live/med_ex", ".weld/v2/full/med_ex/project"]
         _ -> []
       end
@@ -881,14 +1273,20 @@ defmodule MedEx.Build.EcosystemQC do
   defp native_inputs do
     settings = ~w(CC CXX CPPFLAGS CFLAGS CXXFLAGS LDFLAGS ERL_COMPILER_OPTIONS
       MAKEFLAGS MIX_REBAR3 CMAKE_TOOLCHAIN_FILE PKG_CONFIG_PATH MED_EX_OPUS_TARBALL
-      AR RANLIB MED_EX_OPUS_CONFIGURE_FLAGS)
+      AR RANLIB MED_EX_OPUS_CONFIGURE_FLAGS LD_LIBRARY_PATH MED_EX_SRTP_PREBUILT_EXPECTATIONS)
     archive = System.get_env("MED_EX_OPUS_TARBALL")
 
+    srtp =
+      if System.get_env("MED_EX_SRTP_PREBUILT_EXPECTATIONS"),
+        do: ReleaseInputs.native_payload!()
+
     {Enum.map(settings, &{&1, System.get_env(&1)}),
-     if(archive, do: {archive, File.read(archive)})}
+     if(archive, do: {archive, File.read(archive)}), srtp}
   end
 
-  defp executable_identity(id) do
+  defp executable_identity(%{mode: "release"}, _id), do: :recorded_selected_preflight
+
+  defp executable_identity(_config, id) do
     tools = ~w(git bash python3 node cc pkg-config mix elixir)
 
     tools =

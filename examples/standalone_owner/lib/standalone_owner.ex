@@ -60,7 +60,7 @@ defmodule StandaloneOwner do
       predecessor: opts[:predecessor]
     ]
 
-    with {:ok, _} <- StreamWriter.preflight(writer_opts),
+    with {:ok, _} <- MedEx.RecordingPlan.preflight(writer_opts),
          {:ok, schedule} <- CheckpointSchedule.new(interval),
          {:ok, writer} <- StreamWriter.start_link(writer_opts ++ Map.to_list(effect())),
          {:ok, receipt} <- StreamWriter.receipt(writer, fence, 1000) do

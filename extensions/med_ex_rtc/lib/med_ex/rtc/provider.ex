@@ -11,12 +11,19 @@ defmodule MedEx.RTC.Provider do
   use GenServer, restart: :temporary
   alias ExRTP.Packet
   alias ExWebRTC.{MediaStreamTrack, PeerConnection, SessionDescription}
-  @enforce_keys [:pid, :ref, :owner]
+  @enforce_keys [:pid, :ref, :owner, :completion]
   defstruct @enforce_keys
-  @opaque t :: %__MODULE__{pid: pid(), ref: reference(), owner: pid()}
+
+  @opaque t :: %__MODULE__{
+            pid: pid(),
+            ref: reference(),
+            owner: pid(),
+            completion: reference()
+          }
   @negotiation_ms 10_000
   @gathering_ms 5_000
   @operation_ms 1_000
+  @close_ms 3_000
   @max_sdp 65_536
 
   def answer(offer, opts) when is_binary(offer) and is_list(opts) do
@@ -24,16 +31,18 @@ defmodule MedEx.RTC.Provider do
          :ok <- offer(offer),
          owner = opts[:owner],
          ref = make_ref(),
+         completion = :atomics.new(1, signed: false),
          {:ok, pid} <-
            start_peer(%{
              owner: owner,
              caller: self(),
              ref: ref,
+             completion: completion,
              offer: offer,
              options: opts,
              deadline: startup_deadline(opts)
            }) do
-      handle = %__MODULE__{pid: pid, ref: ref, owner: owner}
+      handle = %__MODULE__{pid: pid, ref: ref, owner: owner, completion: completion}
 
       try do
         case GenServer.call(pid, {:answer, ref}, @operation_ms) do
@@ -42,12 +51,12 @@ defmodule MedEx.RTC.Provider do
 
           _ ->
             retire(handle)
-            {:error, :negotiation_failed}
+            {:error, {:outcome_unknown, :rtc_close_failed}}
         end
       catch
         :exit, _ ->
           retire(handle)
-          {:error, :negotiation_failed}
+          {:error, {:outcome_unknown, :rtc_close_failed}}
       end
     end
   end
@@ -98,20 +107,24 @@ defmodule MedEx.RTC.Provider do
   def renew_lease(%__MODULE__{}, _), do: {:error, :not_owner}
   def renew_lease(_, _), do: {:error, :invalid_peer}
 
+  @doc "Close locally only after the peer and Provider exits have both been observed."
   def close(%__MODULE__{owner: owner} = peer) when owner == self() do
-    if Process.alive?(peer.pid),
-      do: GenServer.call(peer.pid, {:close, peer.ref}, @operation_ms),
-      else: :ok
-  catch
-    :exit, {:noproc, _} ->
-      :ok
+    deadline = now() + @close_ms
+    monitor = Process.monitor(peer.pid)
 
-    :exit, {:normal, _} ->
-      :ok
+    try do
+      result =
+        try do
+          GenServer.call(peer.pid, {:close, peer.ref}, max(1, deadline - now()))
+        catch
+          :exit, _ -> :unknown
+        end
 
-    :exit, _ ->
-      retire(peer)
-      {:error, {:outcome_unknown, :rtc_close_failed}}
+      if result != :ok and Process.alive?(peer.pid), do: retire(peer)
+      observe_close(peer, monitor, deadline)
+    after
+      Process.demonitor(monitor, [:flush])
+    end
   end
 
   def close(%__MODULE__{}), do: {:error, :not_owner}
@@ -123,10 +136,14 @@ defmodule MedEx.RTC.Provider do
   end
 
   defp start_peer(initial) do
-    case GenServer.start_link(__MODULE__, initial, timeout: @negotiation_ms + 1_000) do
+    # The watchdog includes negotiation, both physical stop waits and delivery.
+    case GenServer.start_link(__MODULE__, initial, timeout: @negotiation_ms + @close_ms) do
       {:error, {:shutdown, reason}} -> {:error, reason}
+      {:error, :timeout} -> {:error, {:outcome_unknown, :rtc_close_failed}}
       result -> result
     end
+  catch
+    :exit, _ -> {:error, {:outcome_unknown, :rtc_close_failed}}
   end
 
   @impl true
@@ -161,11 +178,11 @@ defmodule MedEx.RTC.Provider do
 
       case PeerConnection.start_link(options, timeout: @operation_ms) do
         {:ok, pc} -> initialize_peer(pc, initial, owner_ref, caller_ref)
-        _ -> {:stop, :peer_start_failed}
+        _ -> {:stop, {:outcome_unknown, :rtc_close_failed}}
       end
     end
   rescue
-    _ -> {:stop, :negotiation_failed}
+    _ -> {:stop, {:outcome_unknown, :rtc_close_failed}}
   end
 
   defp initialize_peer(pc, initial, owner_ref, caller_ref) do
@@ -177,6 +194,8 @@ defmodule MedEx.RTC.Provider do
           caller: initial.caller,
           caller_ref: caller_ref,
           ref: initial.ref,
+          completion: initial.completion,
+          cleanup: :pending,
           pc: pc,
           track_id: track_id,
           answer: answer,
@@ -192,8 +211,10 @@ defmodule MedEx.RTC.Provider do
          )}
 
       {:error, reason} ->
-        stop_pc(pc)
-        {:stop, reason}
+        case stop_pc(pc, initial.completion) do
+          :ok -> {:stop, reason}
+          error -> {:stop, elem(error, 1)}
+        end
     end
   end
 
@@ -201,16 +222,21 @@ defmodule MedEx.RTC.Provider do
     track = MediaStreamTrack.new(:audio)
 
     with :ok <-
-           PeerConnection.set_remote_description(pc, %SessionDescription{
-             type: :offer,
-             sdp: initial.offer
-           }),
-         {:ok, sender} <- PeerConnection.add_track(pc, track),
-         [transceiver] <- PeerConnection.get_transceivers(pc),
+           startup_call(initial, fn ->
+             PeerConnection.set_remote_description(pc, %SessionDescription{
+               type: :offer,
+               sdp: initial.offer
+             })
+           end),
+         {:ok, sender} <- startup_call(initial, fn -> PeerConnection.add_track(pc, track) end),
+         [transceiver] <- startup_call(initial, fn -> PeerConnection.get_transceivers(pc) end),
          true <- transceiver.sender.id == sender.id,
-         :ok <- PeerConnection.set_transceiver_direction(pc, transceiver.id, :sendonly),
-         {:ok, answer} <- PeerConnection.create_answer(pc),
-         :ok <- PeerConnection.set_local_description(pc, answer),
+         :ok <-
+           startup_call(initial, fn ->
+             PeerConnection.set_transceiver_direction(pc, transceiver.id, :sendonly)
+           end),
+         {:ok, answer} <- startup_call(initial, fn -> PeerConnection.create_answer(pc) end),
+         :ok <- startup_call(initial, fn -> PeerConnection.set_local_description(pc, answer) end),
          :ok <-
            await_gathering(
              pc,
@@ -219,10 +245,8 @@ defmodule MedEx.RTC.Provider do
              owner_ref,
              caller_ref
            ),
-         true <-
-           now() < initial.deadline and Process.alive?(initial.owner) and
-             Process.alive?(initial.caller),
-         %SessionDescription{sdp: sdp} <- PeerConnection.get_local_description(pc),
+         %SessionDescription{sdp: sdp} <-
+           startup_call(initial, fn -> PeerConnection.get_local_description(pc) end),
          true <- String.contains?(sdp, "a=sendonly") and byte_size(sdp) <= @max_sdp do
       {:ok, track.id, sdp}
     else
@@ -234,18 +258,34 @@ defmodule MedEx.RTC.Provider do
     :exit, _ -> {:error, :negotiation_failed}
   end
 
+  defp startup_call(initial, fun) do
+    if startup_current?(initial) do
+      result = fun.()
+      if startup_current?(initial), do: result, else: {:error, :negotiation_abandoned}
+    else
+      {:error, :negotiation_abandoned}
+    end
+  end
+
+  defp startup_current?(initial),
+    do:
+      now() < initial.deadline and Process.alive?(initial.owner) and
+        Process.alive?(initial.caller)
+
   defp await_gathering(pc, deadline, initial, owner_ref, caller_ref) do
     cond do
       now() >= deadline ->
         {:error, :ice_gathering_timeout}
 
-      PeerConnection.get_ice_gathering_state(pc) == :complete ->
-        :ok
+      startup_call(initial, fn -> PeerConnection.get_ice_gathering_state(pc) end) == :complete ->
+        if now() < deadline, do: :ok, else: {:error, :ice_gathering_timeout}
 
       true ->
         receive do
           {:ex_webrtc, ^pc, {:ice_gathering_state_change, :complete}} ->
-            :ok
+            if now() < deadline and startup_current?(initial),
+              do: :ok,
+              else: {:error, :ice_gathering_timeout}
 
           {:ex_webrtc, ^pc, {:connection_state_change, state}} when state in [:failed, :closed] ->
             {:error, :connection_failed}
@@ -275,7 +315,11 @@ defmodule MedEx.RTC.Provider do
   end
 
   def handle_call(_, {caller, _}, s) when caller != s.owner, do: {:reply, {:error, :not_owner}, s}
-  def handle_call({:close, ref}, _, %{ref: ref} = s), do: {:stop, :normal, :ok, s}
+
+  def handle_call({:close, ref}, _, %{ref: ref} = s) do
+    result = stop_pc(s.pc, s.completion)
+    {:stop, :normal, result, %{s | cleanup: result}}
+  end
 
   def handle_call({:renew_lease, ref, deadline}, _, %{ref: ref, leased: true} = s) do
     cond do
@@ -368,7 +412,8 @@ defmodule MedEx.RTC.Provider do
 
   @impl true
   def handle_info({:ex_webrtc, pc, {:connection_state_change, state}}, %{pc: pc} = s) do
-    send(s.owner, {:med_ex_rtc, s.ref, state})
+    # Transport closure is not the cleanup-complete notification.
+    if state != :closed, do: send(s.owner, {:med_ex_rtc, s.ref, state})
 
     if state in [:failed, :closed, :disconnected],
       do: {:stop, :normal, %{s | state: state}},
@@ -406,26 +451,49 @@ defmodule MedEx.RTC.Provider do
   @impl true
   def terminate(_, s) do
     if s.expiry, do: Process.cancel_timer(elem(s.expiry, 0))
-    stop_pc(s.pc)
-    if Process.alive?(s.owner), do: send(s.owner, {:med_ex_rtc, s.ref, :closed})
+    result = if s.cleanup == :pending, do: stop_pc(s.pc, s.completion), else: s.cleanup
+
+    if result == :ok and Process.alive?(s.owner),
+      do: send(s.owner, {:med_ex_rtc, s.ref, :closed})
+
     :ok
   end
 
-  defp stop_pc(pc) do
+  defp stop_pc(pc, completion) do
     monitor = Process.monitor(pc)
-    # Keep the child linked while cleanup is pending: the outer startup timeout
-    # must still retire it if this initializer dies before the kill fallback.
+    # Keep the link until cleanup finishes, including initializer watchdog exit.
     if Process.alive?(pc), do: Process.exit(pc, :shutdown)
 
-    receive do
-      {:DOWN, ^monitor, :process, ^pc, _} -> :ok
-    after
-      @operation_ms ->
-        Process.exit(pc, :kill)
-        Process.demonitor(monitor, [:flush])
-    end
+    result =
+      receive do
+        {:DOWN, ^monitor, :process, ^pc, _} -> :ok
+      after
+        @operation_ms ->
+          Process.exit(pc, :kill)
 
-    :ok
+          receive do
+            {:DOWN, ^monitor, :process, ^pc, _} -> :ok
+          after
+            @operation_ms -> {:error, {:outcome_unknown, :rtc_close_failed}}
+          end
+      end
+
+    if result == :ok, do: :atomics.put(completion, 1, 1)
+    Process.demonitor(monitor, [:flush])
+    result
+  end
+
+  defp observe_close(peer, monitor, deadline) do
+    receive do
+      {:DOWN, ^monitor, :process, pid, _} when pid == peer.pid ->
+        if now() <= deadline and :atomics.get(peer.completion, 1) == 1,
+          do: :ok,
+          else: {:error, {:outcome_unknown, :rtc_close_failed}}
+    after
+      max(0, deadline - now()) ->
+        if Process.alive?(peer.pid), do: retire(peer)
+        {:error, {:outcome_unknown, :rtc_close_failed}}
+    end
   end
 
   defp retire(peer) do

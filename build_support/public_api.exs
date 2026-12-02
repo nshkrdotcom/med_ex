@@ -4,14 +4,15 @@ defmodule MedEx.Build.PublicAPI do
   # checked separately; they are never storage plugins or production selectors.
   @supported %{
     MedEx.Contract => [api_revision: 0],
-    MedEx.StreamSpec => [new: 1, validate: 1, bytes_per_value: 1],
+    MedEx.StreamSpec => [new: 1, validate: 1],
+    MedEx.SignalFormat => [validate: 1, from_stream: 1, bytes_per_value: 1],
     MedEx.SampleFrame => [validate: 2],
     MedEx.StreamCursor => [new: 1, plan: 2],
     MedEx.FrameFingerprint => [of: 1],
     MedEx.IntegritySpan => [validate: 1],
     MedEx.SegmentRef => [validate: 1],
     MedEx.StreamIndex => [validate: 1],
-    MedEx.MeasurementEvent => [validate: 1],
+    MedEx.MeasurementEvent => [validate: 1, validate_observation: 1],
     MedEx.StatusEvent => [validate: 1],
     MedEx.ClockAlign => [fit: 2, at_device_time: 2, interval: 3],
     MedEx.ControlInterlock => [request: 3, step: 2, device_decide: 4],
@@ -56,8 +57,10 @@ defmodule MedEx.Build.PublicAPI do
       terminal_receipt: 3
     ],
     MedEx.CheckpointSchedule => [new: 1, plan: 4, matches?: 2],
+    MedEx.RecordingPlan => [preflight: 1],
+    MedEx.Storage.EffectiveUID => [resolve: 0],
+    MedEx.Storage.RootAuthority => [request: 2, check: 3],
     MedEx.StreamWriter => [
-      preflight: 1,
       start_link: 1,
       push: 4,
       record_gap: 4,
@@ -75,11 +78,11 @@ defmodule MedEx.Build.PublicAPI do
       confirm_prefix: 2,
       prepare_successor: 2,
       reconcile_terminal: 2,
-      read_verified_index: 3,
+      read_verified_index: 4,
       read_verified_segment: 3
     ],
     MedEx.Format.Wav => [header: 4],
-    MedEx.Wire.FrameV1 => [encode: 1, decode: 1],
+    MedEx.Wire.FrameV1 => [encode: 1, decode: 1, bind: 3],
     MedEx.Wire.Credit => [
       new: 1,
       new: 2,
@@ -102,6 +105,16 @@ defmodule MedEx.Build.PublicAPI do
     ]
   }
   @internal %{
+    MedEx.SignalFormat => [valid_modality?: 1, validate_samples: 1],
+    MedEx.RecordingPlan => [valid_options?: 1],
+    MedEx.Storage.EffectiveUID => [
+      resolve: 2,
+      resolve: 3,
+      parse_status: 1,
+      parse_output: 1,
+      read_port: 2
+    ],
+    MedEx.Storage.RootAuthority => [request_read: 2],
     MedEx.StreamWriter => [
       start_link_internal: 3,
       child_spec: 1,

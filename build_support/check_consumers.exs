@@ -1,10 +1,14 @@
 Code.require_file("qualification_scope.exs", __DIR__)
+Code.require_file("archive_registry.exs", __DIR__)
+Code.require_file("release_inputs.exs", __DIR__)
 
 defmodule MedEx.ConsumerCheck do
   @moduledoc false
 
   alias MedEx.Build.QualificationReceipt, as: Receipt
   alias MedEx.Build.QualificationScope, as: Scope
+  alias MedEx.Build.ArchiveRegistry, as: Registry
+  alias MedEx.Build.ReleaseInputs
 
   @repo Path.expand("..", __DIR__)
   @apps [:med_ex, :med_ex_opus, :med_ex_rtc]
@@ -30,8 +34,11 @@ defmodule MedEx.ConsumerCheck do
     registry: :boolean,
     registry_lock: :keep,
     registry_manifest: :string,
+    registry_expectations: :string,
+    verify_installed: :boolean,
     prepared_packages: :boolean,
     projected_packages: :boolean,
+    package: :keep,
     weld_invoker: :string,
     transport: :string,
     profile: :string,
@@ -41,10 +48,6 @@ defmodule MedEx.ConsumerCheck do
     help: :boolean
   ]
   @mix_paths ~w(MIX_BUILD_PATH MIX_BUILD_ROOT MIX_DEPS_PATH MIX_LOCKFILE MIX_EXS MIX_TARGET)
-  @hex_overrides ~w(HEX_API_KEY HEX_TOKEN HEX_API_URL HEX_MIRROR HEX_TRUSTED_MIRROR
-                    HEX_MIRROR_URL HEX_TRUSTED_MIRROR_URL HEX_OFFLINE
-                    HEX_UNSAFE_HTTPS HEX_UNSAFE_REGISTRY HEX_NO_VERIFY_REPO_ORIGIN
-                    HEX_HTTP_PROXY HEX_HTTPS_PROXY HTTP_PROXY HTTPS_PROXY http_proxy https_proxy)
   @usage """
   Usage: build_support/check_consumers.sh [--quick | --full | --transport TRANSPORT]
                                         [--profile base|opus|rtc|both]
@@ -75,9 +78,14 @@ defmodule MedEx.ConsumerCheck do
   Use --prepared-packages to read verified CURRENT
   archives afterward. These selections are mutually exclusive. Repeat --registry-lock
   PATH to include genuine third-party dependencies from consumer lockfiles.
-  --registry-manifest FILE serves the exact six candidate archives verified by
-  the sibling MedFabric release verifier, with third-party tarballs from the
-  committed SDK/provider and Fabric app/core locks. It never rebuilds packages.
+  --registry-manifest FILE --registry-expectations FILE serves the exact selected
+  archives after independent v3 closure and per-origin provenance verification.
+  Add --verify-installed without a COMMAND to test those exact SDK archives,
+  their exports, historical golden evidence and the shipped standalone owner.
+  It uses only selected SDK/package locks plus explicit --registry-lock inputs;
+  an SDK-only lane needs no Fabric checkout. It never rebuilds released inputs.
+  Repeat --package NAME with projected/prepared SDK registry input to restrict
+  builds to those independent SDK packages.
   """
 
   def main(argv) do
@@ -165,6 +173,10 @@ defmodule MedEx.ConsumerCheck do
     end
   end
 
+  defp run_registry_command(ctx, opts, []) do
+    run_manifest_registry(ctx, Path.expand(opts[:registry_manifest]), opts, nil, [])
+  end
+
   defp run_registry_command(ctx, opts, [program | args]) do
     if manifest = opts[:registry_manifest] do
       run_manifest_registry(ctx, Path.expand(manifest), opts, program, args)
@@ -174,29 +186,34 @@ defmodule MedEx.ConsumerCheck do
   end
 
   defp run_manifest_registry(ctx, manifest, opts, program, args) do
-    fabric = Path.expand("../med_fabric", @repo)
     verified = Path.join(ctx.stage, "verified-inputs.json")
+    expectations = Path.expand(opts[:registry_expectations])
+    matrix = Path.join(__DIR__, "release_matrix.json")
 
     command!(
       ctx,
-      "verify-candidate-inputs",
+      "verify-selected-inputs",
       "elixir",
       [
-        Path.join(fabric, "ops/detached_artifacts.exs"),
+        Path.join(__DIR__, "detached_artifacts.exs"),
         "inputs",
-        Path.join(fabric, "build_support/release_matrix.json"),
+        matrix,
         manifest,
+        expectations,
         verified
       ],
       ctx.stage
     )
 
     inputs = read_json!(verified)
+    expected = read_json!(expectations)
 
-    unless inputs["schema"] == "medfabric.detached_verified.v2" and
-             inputs["registry"] == "candidate" and
-             inputs["manifest_sha256"] == digest(File.read!(manifest)),
-           do: raise("Expected verified, unchanged candidate archive manifest")
+    unless inputs["schema"] == "medfabric.detached_verified.v3" and
+             inputs["registry"] in ["candidate", "official"] and
+             inputs["manifest_sha256"] == digest(File.read!(manifest)) and
+             inputs["expected_keys"] == expected["expected_keys"] and
+             inputs["selection"] == expected["selection"],
+           do: raise("Expected verified, unchanged selected archive manifest")
 
     archives =
       Map.new(inputs["packages"], fn {name, entry} ->
@@ -209,34 +226,171 @@ defmodule MedEx.ConsumerCheck do
       end)
 
     locks =
-      Enum.map(direct(), fn {_app, spec} -> Path.join(spec[:path], "mix.lock") end) ++
-        Path.wildcard(Path.join(fabric, "apps/*/mix.lock")) ++
-        Path.wildcard(Path.join(fabric, "core/*/mix.lock")) ++
+      selected_manifest_locks(manifest, read_json!(matrix)) ++
         Keyword.get_values(opts, :registry_lock)
 
     packages = locked_registry_packages!(locks, Map.keys(archives))
-    ctx = Map.put(ctx, :manifest_packages, packages)
+    ctx = ctx |> Map.put(:manifest_packages, packages) |> Map.put(:verified_inputs, verified)
+
+    if ctx.evidence do
+      File.cp!(verified, Path.join(ctx.evidence, "verified-inputs.json"))
+      File.cp!(expectations, Path.join(ctx.evidence, "expectations.json"))
+    end
 
     with_registry(ctx, archives, fn env, _packages ->
-      # The release driver owns its gate logs. Stream its progress rather than
-      # buffering the entire command for the duration of a native or soak gate.
-      {_, status} =
-        System.cmd(program, args,
-          cd: File.cwd!(),
-          env: env,
-          stderr_to_stdout: true,
-          into: IO.stream(:stdio, :line)
-        )
+      if opts[:verify_installed] do
+        verify_manifest_consumers!(ctx, inputs, manifest, env)
+      else
+        {_, status} =
+          System.cmd(program, args,
+            cd: File.cwd!(),
+            env: env,
+            stderr_to_stdout: true,
+            into: IO.stream(:stdio, :line)
+          )
 
-      if status != 0, do: raise("Candidate registry command exited #{status}")
+        if status != 0, do: raise("Selected registry command exited #{status}")
+      end
+    end)
+  end
+
+  defp verify_manifest_consumers!(ctx, inputs, manifest, env) do
+    keys = inputs["expected_keys"]
+
+    unless Enum.all?(keys, &(&1 in Enum.map(@apps, fn app -> to_string(app) end))),
+      do: raise("SDK installed verification accepts only the selected SDK closure")
+
+    apps = Enum.map(keys, &String.to_existing_atom/1)
+
+    profiles =
+      Enum.filter(@profiles, fn {_profile, wanted} ->
+        Enum.all?(wanted, &(&1 in apps))
+      end)
+
+    archives =
+      Map.new(inputs["packages"], fn {name, entry} ->
+        app = String.to_existing_atom(name)
+        {app, inspect_archive!(ctx, app, entry["archive"])}
+      end)
+
+    consumer_matrix!(ctx, "registry", registry_specs(), profiles, env, archives)
+
+    for {profile, _apps} <- profiles do
+      role = if profile == :both, do: "sdk", else: to_string(profile)
+      work = Path.join([ctx.stage, "consumers", "registry-#{profile}"])
+      output = Path.join(ctx.evidence || ctx.stage, "installed-#{profile}.json")
+
+      command!(
+        ctx,
+        "installed-#{profile}",
+        "elixir",
+        [
+          Path.join(__DIR__, "detached_artifacts.exs"),
+          "installed",
+          ctx.verified_inputs,
+          work,
+          role,
+          output
+        ],
+        ctx.stage
+      )
+    end
+
+    if :med_ex_rtc in apps do
+      project = Path.join([ctx.stage, "consumers", "registry-rtc"])
+      target = Path.join(ctx.evidence || ctx.stage, "srtp-source-consumer")
+      report = Path.join(ctx.evidence || ctx.stage, "srtp-source-input.json")
+
+      command!(
+        ctx,
+        "srtp-source",
+        "bash",
+        [
+          Path.join(@repo, "build_support/check_srtp_source.sh"),
+          project,
+          target,
+          report
+        ],
+        @repo,
+        env
+      )
+
+      mix!(ctx, "srtp-source-test", target, ["test", "--warnings-as-errors"], [
+        {"SDK_PROFILE", "rtc"},
+        {"SDK_TRANSPORT", "registry"},
+        {"SDK_SOURCE_ROOT", @repo},
+        {"SDK_MODULE_INVENTORY", Path.join(ctx.evidence || ctx.stage, "srtp-source-modules.json")}
+        | env
+      ])
+
+      command!(
+        ctx,
+        "installed-srtp-source",
+        "elixir",
+        [
+          Path.join(__DIR__, "detached_artifacts.exs"),
+          "installed",
+          ctx.verified_inputs,
+          target,
+          "rtc",
+          Path.join(ctx.evidence || ctx.stage, "installed-srtp-source.json")
+        ],
+        ctx.stage
+      )
+
+      File.cp!(
+        Path.join(target, "mix.lock"),
+        Path.join(ctx.evidence || ctx.stage, "srtp-source.mix.lock")
+      )
+
+      File.rm_rf!(target)
+    end
+
+    if :med_ex in apps do
+      target = Path.join(ctx.evidence || ctx.stage, "standalone-installed")
+
+      command!(
+        ctx,
+        "installed-standalone",
+        "bash",
+        [
+          Path.join(@repo, "qualification/check_installed.sh"),
+          target,
+          manifest
+        ],
+        @repo,
+        env
+      )
+    end
+  end
+
+  defp selected_manifest_locks(manifest, matrix) do
+    catalog = Map.new(matrix["packages"], &{&1["name"], &1})
+    document = read_json!(manifest)
+
+    Enum.map(document["expected_keys"], fn name ->
+      entry = document["packages"][name]
+
+      if entry["origin"] == "released" do
+        Path.expand(entry["released_lock"], Path.dirname(manifest))
+      else
+        declaration = Map.fetch!(catalog, name)
+
+        root =
+          if declaration["repository"] == "med_ex",
+            do: @repo,
+            else: Path.expand("../med_fabric", @repo)
+
+        Path.join([root, declaration["path"], "mix.lock"])
+      end
     end)
   end
 
   defp run_sdk_registry(ctx, opts, program, args) do
     archives =
       if opts[:prepared_packages],
-        do: prepared_archives!(ctx),
-        else: projected_archives!(ctx, opts[:weld_invoker])
+        do: prepared_archives!(ctx, selected_registry_apps(opts)),
+        else: projected_archives!(ctx, opts[:weld_invoker], selected_registry_apps(opts))
 
     with_registry(
       ctx,
@@ -301,12 +455,24 @@ defmodule MedEx.ConsumerCheck do
 
   defp registry_options?(opts, command) do
     selections = ~w(prepared_packages projected_packages registry_manifest)a
-    needs_registry = Enum.any?(selections ++ [:registry_lock], &opts[&1])
+
+    needs_registry =
+      Enum.any?(
+        selections ++ [:registry_lock, :registry_expectations, :package, :verify_installed],
+        &opts[&1]
+      )
 
     (!needs_registry or opts[:registry] == true) and
       Enum.count(selections, &opts[&1]) <= 1 and
       valid_invoker?(opts[:weld_invoker], opts[:projected_packages]) and
-      opts[:registry] == true == (command != [])
+      is_nil(opts[:registry_manifest]) == is_nil(opts[:registry_expectations]) and
+      (is_nil(opts[:registry_manifest]) or Keyword.get_values(opts, :package) == []) and
+      Enum.all?(Keyword.get_values(opts, :package), &(&1 in ~w(med_ex med_ex_opus med_ex_rtc))) and
+      length(Keyword.get_values(opts, :package)) ==
+        length(Enum.uniq(Keyword.get_values(opts, :package))) and
+      (!opts[:verify_installed] or is_binary(opts[:registry_manifest])) and
+      opts[:registry] == true == (command != [] or opts[:verify_installed] == true) and
+      (!opts[:verify_installed] or command == [])
   end
 
   defp valid_invoker?(nil, _), do: true
@@ -446,7 +612,7 @@ defmodule MedEx.ConsumerCheck do
     ]
 
     if ctx.optimized do
-      official_bootstrap!(ctx)
+      official_bootstrap!(ctx, @apps)
       optimized_cells!(ctx, [hd(transports)], nil, %{})
       optimized_cells!(ctx, tl(transports), nil, %{})
     else
@@ -636,21 +802,38 @@ defmodule MedEx.ConsumerCheck do
   end
 
   defp single_transport!(ctx, "registry", profiles) do
-    with_registry(ctx, build_family!(ctx, direct(), "registry"), fn env, packages ->
+    with_registry(ctx, build_family!(ctx, direct(), "registry", profile_apps(profiles)), fn env,
+                                                                                            packages ->
       consumer_matrix!(ctx, "registry", registry_specs(), profiles, env, packages)
     end)
   end
 
   defp single_transport!(ctx, name, profiles) do
-    consumer_matrix!(ctx, name, transport_specs!(ctx, name), profiles)
+    consumer_matrix!(ctx, name, transport_specs!(ctx, name, profile_apps(profiles)), profiles)
   end
 
-  defp transport_specs!(ctx, name) do
+  defp profile_apps(profiles), do: profiles |> Enum.flat_map(&elem(&1, 1)) |> Enum.uniq()
+
+  defp selected_registry_apps(opts) do
+    case Keyword.get_values(opts, :package) do
+      [] ->
+        @apps
+
+      names ->
+        unless length(names) == length(Enum.uniq(names)) and
+                 Enum.all?(names, &(&1 in Enum.map(@apps, fn app -> to_string(app) end))),
+               do: raise("Select known SDK packages without duplicates")
+
+        Enum.filter(@apps, &(to_string(&1) in names))
+    end
+  end
+
+  defp transport_specs!(ctx, name, apps \\ @apps) do
     case name do
       "direct" -> direct()
       "git" -> git_family!(ctx, :root)
       "tracked" -> git_family!(ctx, :tracked)
-      "archive" -> archive_paths(ctx, build_family!(ctx, direct(), "direct"))
+      "archive" -> archive_paths(ctx, build_family!(ctx, direct(), "direct", apps))
       projected -> projected!(ctx, projected)
     end
   end
@@ -935,10 +1118,15 @@ defmodule MedEx.ConsumerCheck do
   defp cell_outputs(ctx, label) do
     names = Enum.map(~w(resolve tree compile test inputs lock modules), &{"#{label}-#{&1}", &1})
 
-    Map.new(names, fn {key, step} ->
-      suffix = if step in ~w(inputs lock modules), do: ".json", else: ".log"
-      {step, Path.join(ctx.evidence, key <> suffix)}
-    end)
+    files =
+      Map.new(names, fn {key, step} ->
+        suffix = if step in ~w(inputs lock modules), do: ".json", else: ".log"
+        {step, Path.join(ctx.evidence, key <> suffix)}
+      end)
+
+    if String.ends_with?(label, ["-rtc", "-both"]),
+      do: Map.put(files, "srtp", Path.join(ctx.evidence, "#{label}-srtp-input.json")),
+      else: files
   end
 
   defp cell_input(ctx, name, specs, profile, apps, env, archives) do
@@ -959,7 +1147,8 @@ defmodule MedEx.ConsumerCheck do
         "official-hexpm"
       end
 
-    Receipt.fingerprint({ctx.source_input, name, profile, selection, trust})
+    native = if :med_ex_rtc in apps, do: ReleaseInputs.native_payload!()
+    Receipt.fingerprint({ctx.source_input, name, profile, selection, trust, native})
   end
 
   defp normalize_git(url, stage) do
@@ -1002,12 +1191,47 @@ defmodule MedEx.ConsumerCheck do
         {"SDK_TRANSPORT", name},
         {"SDK_SOURCE_ROOT", @repo},
         {"SDK_MODULE_INVENTORY", inventory},
-        {"SDK_EFFECTIVE_INPUTS", outputs["inputs"]}
+        {"SDK_EFFECTIVE_INPUTS",
+         outputs["inputs"] ||
+           if(ctx.evidence, do: Path.join(ctx.evidence, "#{label}-inputs.json"))}
       ] ++ env
 
     mix!(ctx, "#{label}-resolve", work, ["deps.get"], test_env)
     assert_lock!(ctx, work, apps, specs, archives)
+
+    if ctx.evidence,
+      do:
+        File.cp!(
+          Path.join(work, "mix.lock"),
+          Path.join(ctx.evidence, "#{label}.mix.lock")
+        )
+
     mix!(ctx, "#{label}-tree", work, ["deps.tree"], test_env)
+
+    if :med_ex_rtc in apps do
+      report = Path.join(ctx.stage, "#{label}-srtp-input.json")
+
+      command!(
+        ctx,
+        "#{label}-srtp-input",
+        "bash",
+        [
+          Path.join(@repo, "build_support/prepare_srtp_input.sh"),
+          work,
+          report
+        ],
+        @repo,
+        [{"MIX_ENV", "test"} | test_env]
+      )
+
+      if ctx.evidence,
+        do:
+          File.cp!(
+            report,
+            Path.join(ctx.evidence, "#{label}-srtp-input.json")
+          )
+    end
+
     mix!(ctx, "#{label}-compile", work, ["compile", "--warnings-as-errors"], test_env)
 
     if ctx.optimized && name != "direct" do
@@ -1102,6 +1326,23 @@ defmodule MedEx.ConsumerCheck do
     )
 
     if :med_ex in apps do
+      File.cp!(Path.join(__DIR__, "public_api.exs"), Path.join(tests, "public_api.exs"))
+      File.mkdir_p!(Path.join(tests, "support"))
+
+      File.cp!(
+        Path.join(@repo, "core/med_capture/test/support/fixture_helper.exs"),
+        Path.join(tests, "support/fixture_helper.exs")
+      )
+
+      File.cp_r!(Path.join(@repo, "core/med_core/test/fixtures"), Path.join(tests, "fixtures"))
+
+      for relative <- ~w(core/med_capture/test/storage_conformance_test.exs
+                         core/med_core/test/signal_format_test.exs
+                         core/med_core/test/frame_binding_test.exs
+                         core/med_core/test/contracts_test.exs) do
+        File.cp!(Path.join(@repo, relative), Path.join(tests, Path.basename(relative)))
+      end
+
       example = "examples/standalone_owner"
 
       for file <- ["tools/cli_recorder.exs", example <> "/capture.exs"] do
@@ -1122,6 +1363,11 @@ defmodule MedEx.ConsumerCheck do
         File.cp_r!(Path.join([@repo, "extensions", to_string(app), "test"]), destination)
         "Code.require_file(\"providers/#{app}/test_helper.exs\", __DIR__)\n"
       end
+
+    helpers =
+      if :med_ex in apps,
+        do: ["Code.require_file(\"support/fixture_helper.exs\", __DIR__)\n" | helpers],
+        else: helpers
 
     File.write!(Path.join(tests, "test_helper.exs"), ["ExUnit.start()\n" | helpers])
   end
@@ -1175,10 +1421,10 @@ defmodule MedEx.ConsumerCheck do
   defp assert_dependency_lock!(_, app, _, _, _, work),
     do: raise("Unexpected Mix source in lock for #{app} at #{work}")
 
-  defp projected_archives!(ctx, invoker) do
+  defp projected_archives!(ctx, invoker, apps) do
     revision = clean_source_revision!(ctx, "projected-registry")
-    projects = projected!(ctx, "full", revision, invoker)
-    archives = build_family!(ctx, projects, "projected")
+    projects = if :med_ex in apps, do: projected!(ctx, "full", revision, invoker), else: direct()
+    archives = build_family!(ctx, projects, "projected", apps)
     verify_source_revision!(ctx, revision, "projected-registry-finish")
     archives
   end
@@ -1189,7 +1435,13 @@ defmodule MedEx.ConsumerCheck do
     weld_evidence!(ctx, invoker, root, app, "full")
   end
 
-  defp prepared_archives!(ctx) do
+  defp prepared_archives!(ctx, apps) do
+    if :med_ex in apps,
+      do: prepared_base_archives!(ctx, apps),
+      else: build_family!(ctx, direct(), "direct-providers", apps)
+  end
+
+  defp prepared_base_archives!(ctx, apps) do
     revision = clean_source_revision!(ctx, "registry")
     evidence = projection_evidence!(ctx, "prepared", Path.join(@repo, "tools/maintainer"))
     check_projection_identity!(evidence, :med_ex, "prepared", revision)
@@ -1202,7 +1454,10 @@ defmodule MedEx.ConsumerCheck do
 
     File.mkdir_p!(Path.dirname(path))
     File.cp!(source, path)
-    providers = build_family!(ctx, direct(), "direct-providers", [:med_ex_opus, :med_ex_rtc])
+
+    providers =
+      build_family!(ctx, direct(), "direct-providers", Enum.reject(apps, &(&1 == :med_ex)))
+
     Map.put(providers, :med_ex, inspect_archive!(ctx, :med_ex, path))
   end
 
@@ -1397,207 +1652,63 @@ defmodule MedEx.ConsumerCheck do
   end
 
   defp with_registry(ctx, archives, action, extra_lock \\ nil) do
-    public = Path.join(ctx.stage, "registry")
-    tarballs = Path.join(public, "tarballs")
-    File.mkdir_p!(tarballs)
+    packages =
+      if ctx[:manifest_packages] do
+        ctx.manifest_packages
+      else
+        bootstrap = official_bootstrap!(ctx, Map.keys(archives))
 
-    if packages = ctx[:manifest_packages] do
-      for package <- packages, do: fetch_official_tar!(ctx, tarballs, package)
-    else
-      bootstrap = official_bootstrap!(ctx)
-      fetch_third_party!(ctx, bootstrap, tarballs, extra_lock, archives)
+        locks =
+          [
+            Path.join(bootstrap, "mix.lock")
+            | Enum.map(
+                Map.take(direct(), Map.keys(archives)),
+                fn {_app, opts} -> Path.join(opts[:path], "mix.lock") end
+              )
+          ] ++ List.wrap(extra_lock)
+
+        locked_registry_packages!(locks, Enum.map(Map.keys(archives), &to_string/1))
+      end
+
+    callback = fn label, program, args, cwd, env ->
+      command!(ctx, label, program, args, cwd, env)
     end
 
-    for {_app, archive} <- archives do
-      target = Path.join(tarballs, archive[:registry_name] || Path.basename(archive.archive))
-      File.cp!(archive.archive, target)
+    Registry.run!(Map.put(ctx, :command, callback), archives, packages, fn env, supplied, url ->
+      if ctx[:verified_inputs] do
+        command!(
+          ctx,
+          "registry-origin",
+          "elixir",
+          [
+            Path.join(__DIR__, "detached_artifacts.exs"),
+            "registry",
+            ctx.verified_inputs,
+            url,
+            Path.join(ctx.evidence || ctx.stage, "registry.json")
+          ],
+          ctx.stage
+        )
+      end
 
-      unless digest(File.read!(target)) == archive.sha256,
-        do: raise("Candidate archive changed: #{archive.archive}")
-    end
-
-    key = registry_key!(ctx)
-
-    mix!(
-      ctx,
-      "registry-build",
-      ctx.stage,
-      ["hex.registry", "build", public, "--name=hexpm", "--private-key=#{key}"],
-      official_env(ctx),
-      "dev"
-    )
-
-    {:ok, _} = Application.ensure_all_started(:inets)
-
-    {:ok, server} =
-      :inets.start(:httpd,
-        port: 0,
-        bind_address: {127, 0, 0, 1},
-        server_name: ~c"localhost",
-        server_root: String.to_charlist(ctx.stage),
-        document_root: String.to_charlist(public)
-      )
-
-    try do
-      {:httpd, ^server, info} = List.keyfind(:inets.services_info(), server, 1)
-      port = Keyword.fetch!(info, :port)
-      url = "http://127.0.0.1:#{port}"
-      env = registry_env(ctx)
-
-      mix!(
-        ctx,
-        "registry-configure",
-        ctx.stage,
-        [
-          "hex.repo",
-          "set",
-          "hexpm",
-          "--url",
-          url,
-          "--public-key",
-          Path.join(public, "public_key")
-        ],
-        env,
-        "dev"
-      )
-
-      configured =
-        mix!(ctx, "registry-url", ctx.stage, ["hex.repo", "show", "hexpm", "--url"], env, "dev")
-
-      unless String.trim(configured) == url,
-        do: raise("Hex is not using the temporary loopback repo")
-
-      action.(env, archives)
-    after
-      :inets.stop(:httpd, server)
-    end
+      action.(env, supplied)
+    end)
   end
 
-  defp official_bootstrap!(ctx) do
+  defp official_bootstrap!(ctx, apps) do
     bootstrap = Path.join(ctx.stage, "official-resolution")
 
     unless File.regular?(Path.join(bootstrap, "mix.lock")) do
-      create_consumer!(ctx, bootstrap, @apps, direct(), true)
+      create_consumer!(ctx, bootstrap, apps, direct(), true)
       mix!(ctx, "official-resolve", bootstrap, ["deps.get"], official_env(ctx))
     end
 
     bootstrap
   end
 
-  defp registry_key!(ctx) do
-    retained? = ctx.optimized
-    key = Path.join(if(retained?, do: ctx.evidence, else: ctx.stage), "registry-key.pem")
-
-    case File.lstat(key) do
-      {:ok, %{type: :regular, mode: mode}} when retained? and Bitwise.band(mode, 0o077) == 0 ->
-        key
-
-      {:error, :enoent} ->
-        command!(ctx, "registry-key", "openssl", ["genrsa", "-out", key, "2048"], ctx.stage)
-        File.chmod!(key, 0o600)
-        key
-
-      _ ->
-        raise "Unsafe qualification registry key"
-    end
-  end
-
   @doc false
-  def locked_registry_packages!(locks, candidates) do
-    for path <- locks do
-      unless File.lstat!(path).type == :regular,
-        do: raise("Expected regular registry lock: #{path}")
-    end
-
-    packages =
-      for path <- locks,
-          {_, {:hex, package, version, _, _, _, repo, checksum}} <- read_lock(path),
-          to_string(package) not in candidates,
-          do: {to_string(package), version, repo, checksum}
-
-    packages = Enum.uniq(packages)
-
-    for {{name, version}, entries} <-
-          Enum.group_by(packages, fn {name, version, _, _} ->
-            {name, version}
-          end),
-        length(entries) != 1 do
-      raise "Conflicting registry locks for #{name} #{version}"
-    end
-
-    Enum.sort(packages)
-  end
-
-  defp fetch_third_party!(ctx, bootstrap, tarballs, extra_lock, archives) do
-    locks = [
-      Path.join(bootstrap, "mix.lock")
-      | Enum.map(direct(), fn {_app, opts} -> Path.join(opts[:path], "mix.lock") end)
-    ]
-
-    packages =
-      for path <- locks,
-          {app, {:hex, package, version, _, _, _, repo, checksum}} <- read_lock(path),
-          app not in @apps,
-          do: {to_string(package), version, repo, checksum}
-
-    candidates = MapSet.new(archives, fn {app, _} -> {to_string(app), ctx.versions[app]} end)
-
-    additional =
-      for path <- List.wrap(extra_lock),
-          {_, {:hex, package, version, _, _, _, repo, checksum}} <- read_lock(path),
-          to_string(package) not in Enum.map(@apps, &to_string/1) and
-            not MapSet.member?(candidates, {to_string(package), version}),
-          do: {to_string(package), version, repo, checksum}
-
-    for package <- Enum.uniq(packages ++ additional),
-        do: fetch_official_tar!(ctx, tarballs, package)
-  end
-
-  defp fetch_official_tar!(ctx, tarballs, {package, version, repo, checksum}) do
-    unless repo == "hexpm" and Regex.match?(~r/\A[a-z][a-z0-9_]*\z/, package) and
-             match?({:ok, _}, Version.parse(version)) and
-             Regex.match?(~r/\A[0-9a-f]{64}\z/, checksum),
-           do: raise("Unsupported or unchecked official dependency #{package} #{version}")
-
-    name = "#{package}-#{version}.tar"
-    target = Path.join(tarballs, name)
-
-    unless File.exists?(target),
-      do: fetch_missing_tar!(ctx, target, tarballs, name, package, version, repo, checksum)
-
-    unless digest(File.read!(target)) == checksum, do: raise("Checksum mismatch for #{target}")
-  end
-
-  defp fetch_missing_tar!(ctx, target, tarballs, name, package, version, repo, checksum) do
-    # Reuse only checksum-identical bytes. The caller's Hex configuration and
-    # caches remain read-only; a different candidate at the same version is not
-    # an acceptable substitute for an official archive.
-    home = System.get_env("HEX_HOME") || Path.join(System.user_home!(), ".hex")
-
-    cached =
-      [ctx.hex_home, home]
-      |> Enum.map(&Path.join([&1, "packages", repo, name]))
-      |> Enum.find(fn path ->
-        case File.lstat(path) do
-          {:ok, %{type: :regular}} -> digest(File.read!(path)) == checksum
-          _ -> false
-        end
-      end)
-
-    if cached do
-      File.cp!(cached, target)
-      IO.puts("Reusing official tarball: #{package}-#{version}")
-    else
-      mix!(
-        ctx,
-        "fetch-#{package}-#{version}",
-        tarballs,
-        ["hex.package", "fetch", package, version, "--repo", repo],
-        official_env(ctx),
-        "dev"
-      )
-    end
-  end
+  def locked_registry_packages!(locks, candidates),
+    do: Registry.locked_registry_packages!(locks, candidates)
 
   defp standalone_extensions!(ctx, full, env, _archives) do
     for app <- @apps -- [:med_ex] do
@@ -1636,18 +1747,7 @@ defmodule MedEx.ConsumerCheck do
     end
   end
 
-  defp official_env(ctx) do
-    preserve_proxies = ~w(HTTP_PROXY HTTPS_PROXY http_proxy https_proxy)
-    [{"HEX_HOME", ctx.hex_home} | Enum.map(@hex_overrides -- preserve_proxies, &{&1, nil})]
-  end
-
-  defp registry_env(ctx) do
-    [
-      {"HEX_HOME", Path.join(ctx.stage, "registry-hex")},
-      {"NO_PROXY", "127.0.0.1,localhost"},
-      {"no_proxy", "127.0.0.1,localhost"} | Enum.map(@hex_overrides, &{&1, nil})
-    ]
-  end
+  defp official_env(ctx), do: Registry.official_env(ctx)
 
   defp mix!(ctx, label, cwd, args, env, mix_env \\ "test") do
     clean = Enum.map(@mix_paths, &{&1, nil})

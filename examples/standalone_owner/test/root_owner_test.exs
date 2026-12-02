@@ -59,6 +59,40 @@ defmodule StandaloneOwner.RootOwnerTest do
              """)
   end
 
+  test "immutable read proof does not enlist a live reader for writable fail-stop" do
+    assert {_, 0} =
+             child("""
+             {:ok, guard} = StandaloneOwner.RootOwner.start_link(root)
+             parent = self()
+             {reader, monitor} = spawn_monitor(fn ->
+               {:ok, _} = MedEx.Storage.RootAuthority.request_read(guard, root)
+               send(parent, :reader_admitted)
+               receive do :done -> :ok end
+             end)
+             receive do :reader_admitted -> :ok after 1_000 -> System.halt(41) end
+             :ok = StandaloneOwner.RootOwner.stop(guard)
+             send(reader, :done)
+             receive do {:DOWN, ^monitor, :process, ^reader, :normal} -> :ok end
+             """)
+  end
+
+  test "a process using both read and write authority keeps its write obligation" do
+    assert {_, 0} =
+             child("""
+             {:ok, guard} = StandaloneOwner.RootOwner.start_link(root)
+             parent = self()
+             spawn(fn ->
+               {:ok, write} = MedEx.Storage.RootAuthority.request(guard, root)
+               {:ok, ^write} = MedEx.Storage.RootAuthority.request_read(guard, root)
+               send(parent, :both_admitted)
+               Process.sleep(:infinity)
+             end)
+             receive do :both_admitted -> :ok after 1_000 -> System.halt(41) end
+             {:error, :root_busy} = StandaloneOwner.RootOwner.stop(guard)
+             System.halt(0)
+             """)
+  end
+
   test "an abnormal authority-consumer exit cannot justify graceful release" do
     assert {_, 0} =
              child("""
@@ -88,11 +122,22 @@ defmodule StandaloneOwner.RootOwnerTest do
     root = Path.join(System.tmp_dir!(), "standalone-root-#{System.unique_integer([:positive])}")
     source = Path.expand("../lib/root_owner.ex", __DIR__)
     executable = System.find_executable("elixir") || flunk("elixir executable is required")
+    Code.ensure_loaded!(MedEx.Storage.EffectiveUID)
+    sdk_ebin = MedEx.Storage.EffectiveUID |> :code.which() |> List.to_string() |> Path.dirname()
 
     try do
       System.cmd(
         executable,
-        ["--erl", "+S 2:2", "-r", source, "-e", "root = #{inspect(root)}\n" <> body],
+        [
+          "--erl",
+          "+S 2:2",
+          "-pa",
+          sdk_ebin,
+          "-r",
+          source,
+          "-e",
+          "root = #{inspect(root)}\n" <> body
+        ],
         stderr_to_stdout: true
       )
     after

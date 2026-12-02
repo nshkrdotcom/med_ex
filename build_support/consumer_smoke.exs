@@ -82,6 +82,16 @@ defmodule ExternalDeviceDriverTest do
     )
   end
 
+  test "installed base exposes exactly the current supported contracts" do
+    if System.fetch_env!("SDK_PROFILE") in ["base", "both"] do
+      Code.require_file("public_api.exs", __DIR__)
+      assert :ok = apply(MedEx.Build.PublicAPI, :check!, [])
+      refute function_exported?(MedEx.StreamWriter, :preflight, 1)
+      refute function_exported?(MedEx.StreamSpec, :bytes_per_value, 1)
+      refute function_exported?(MedEx.Storage.File, :read_verified_index, 3)
+    end
+  end
+
   defp effective_inputs(modules, paths, source) do
     lock = Lock.read()
 

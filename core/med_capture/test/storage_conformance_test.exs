@@ -249,6 +249,38 @@ defmodule MedEx.StorageConformanceTest do
     end
   end
 
+  test "index cap is enforced before allocation and segment provenance checks enlarged files",
+       f do
+    prefix = sealed(f)
+    expected = F.expected(prefix)
+    path = Path.join(f.dir, prefix.index_digest <> ".index.mej1")
+    bytes = File.read!(path)
+    size = byte_size(bytes)
+    assert {:ok, verified} = Store.read_verified_index(f.dir, prefix.index_digest, expected, size)
+
+    assert {:error, :invalid_index_file} =
+             Store.read_verified_index(f.dir, prefix.index_digest, expected, size - 1)
+
+    for cap <- [0, -1, nil, 1.0, MedEx.RecordingLimits.maximum().index_bytes + 1] do
+      assert {:error, :unverified_index} =
+               Store.read_verified_index(f.dir, prefix.index_digest, expected, cap)
+    end
+
+    File.write!(path, bytes <> " ")
+
+    assert {:error, :verification_provenance_changed} =
+             Store.read_verified_segment(verified, 0, expected)
+
+    # Sparse growth exceeds the SDK ceiling without allocating or reading it.
+    {:ok, fd} = :file.open(path, [:raw, :binary, :read, :write])
+    {:ok, _} = :file.position(fd, MedEx.RecordingLimits.maximum().index_bytes)
+    :ok = :file.write(fd, <<0>>)
+    :ok = :file.close(fd)
+    assert {:error, :invalid_index_file} = Store.read_verified_segment(verified, 0, expected)
+    File.write!(path, <<>>)
+    assert {:error, :invalid_index_file} = Store.read_verified_segment(verified, 0, expected)
+  end
+
   test "N bounded segment reads reuse immutable index provenance without N journal scans", f do
     {:ok, writer} = F.start(f)
 
@@ -415,7 +447,7 @@ defmodule MedEx.StorageConformanceTest do
        f do
     assert {:error, :insufficient_budget} = F.start(f, limits: %{generations: 3})
     refute File.exists?(f.dir)
-    {:ok, plan} = StreamWriter.preflight(F.opts(f))
+    {:ok, plan} = MedEx.RecordingPlan.preflight(F.opts(f))
 
     for bytes <- [plan.identity_bytes + plan.closure_reserve_bytes - 1, plan.identity_bytes] do
       assert {:error, :insufficient_budget} = F.start(f, limits: %{journal_bytes: bytes})
@@ -443,5 +475,59 @@ defmodule MedEx.StorageConformanceTest do
     terminal = F.finish_and_verify(writer, fixture)
     assert {:ok, %{receipt: receipt}} = F.recover(fixture)
     assert terminal.receipt == receipt
+  end
+end
+
+defmodule MedEx.IndexCapAdmissionTest do
+  use ExUnit.Case, async: false
+  alias MedEx.CaptureFixture, as: F
+  alias MedEx.Storage.File, as: Store
+
+  test "oversized index admission does not open or read the index" do
+    fixture = F.root()
+    on_exit(fn -> F.cleanup(fixture) end)
+    {:ok, writer} = F.start(fixture)
+    {:ok, _} = MedEx.StreamWriter.push(writer, "f1", F.frame(0), 1_000)
+    prefix = F.finish_and_verify(writer, fixture).recovered
+    path = Path.join(fixture.dir, prefix.index_digest <> ".index.mej1")
+    cap = File.stat!(path).size - 1
+    expected = F.expected(prefix)
+    parent = self()
+
+    worker =
+      spawn(fn ->
+        receive do
+          :read ->
+            send(
+              parent,
+              {:read_result,
+               Store.read_verified_index(fixture.dir, prefix.index_digest, expected, cap)}
+            )
+
+            receive do
+              :stop -> :ok
+            end
+        end
+      end)
+
+    functions = [{:file, :open, 2}, {:file, :read_file, 1}]
+    Enum.each(functions, &:erlang.trace_pattern(&1, true, [:local]))
+    :erlang.trace(worker, true, [:call])
+
+    try do
+      send(worker, :read)
+      assert_receive {:read_result, {:error, :invalid_index_file}}, 2_000
+      delivered = :erlang.trace_delivered(worker)
+      assert_receive {:trace_delivered, ^worker, ^delivered}
+      characters = String.to_charlist(path)
+      refute_receive {:trace, ^worker, :call, {:file, :open, [^path, _]}}
+      refute_receive {:trace, ^worker, :call, {:file, :open, [^characters, _]}}
+      refute_receive {:trace, ^worker, :call, {:file, :read_file, [^path]}}
+      refute_receive {:trace, ^worker, :call, {:file, :read_file, [^characters]}}
+    after
+      Enum.each(functions, &:erlang.trace_pattern(&1, false, [:local]))
+      :erlang.trace(worker, false, [:call])
+      send(worker, :stop)
+    end
   end
 end

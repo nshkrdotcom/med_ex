@@ -75,7 +75,7 @@ defmodule MedEx.SampleFrame do
         {:error, :payload_limit}
 
       byte_size(f.payload) !=
-          f.sample_count * length(s.channels) * StreamSpec.bytes_per_value(s.encoding) ->
+          f.sample_count * length(s.channels) * MedEx.SignalFormat.bytes_per_value(s.encoding) ->
         {:error, :stride_mismatch}
 
       true ->

@@ -76,6 +76,46 @@ defmodule MedEx.Opus.ProviderTest do
     assert :ok = Provider.stop(pid)
   end
 
+  test "real stalled encoder remains single-flight and its guardian retires the child" do
+    assert :os.type() == {:unix, :linux}
+    {:ok, provider} = Provider.start_link(owner: self())
+    port = :sys.get_state(provider).port
+    {:os_pid, guardian} = Port.info(port, :os_pid)
+    children = "/proc/#{guardian}/task/#{guardian}/children"
+    [worker] = File.read!(children) |> String.split() |> Enum.map(&String.to_integer/1)
+    assert {_, 0} = System.cmd("kill", ["-STOP", "--", to_string(worker)])
+    monitor = Process.monitor(provider)
+
+    try do
+      assert :ok = Provider.offer(provider, 1, 0, pcm())
+      assert {:error, :busy} = Provider.offer(provider, 2, 960, pcm())
+      assert_receive {:med_ex_encode_failed, 1, :encode_timeout}, 2_000
+      assert_receive {:DOWN, ^monitor, :process, ^provider, :normal}, 1_000
+      assert Port.info(port) == nil
+      refute_receive {:med_ex_encoded, 1, _, _}
+      # Guardian completion is checked independently of Provider DOWN.
+      deadline = System.monotonic_time(:millisecond) + 2_000
+      await_native_exit(worker, deadline)
+      IO.puts("OPUS_REAL_STALL single_flight=true submit=accepted busy_port_reached=false")
+    after
+      if Process.alive?(provider), do: Provider.stop(provider)
+
+      if File.exists?("/proc/#{worker}"),
+        do: System.cmd("kill", ["-CONT", "--", to_string(worker)])
+    end
+  end
+
+  defp await_native_exit(pid, deadline) do
+    if File.exists?("/proc/#{pid}") do
+      assert System.monotonic_time(:millisecond) < deadline, "native worker survived retirement"
+
+      receive do
+      after
+        10 -> await_native_exit(pid, deadline)
+      end
+    end
+  end
+
   test "owner death closes the one provider Port", %{tmp_dir: _} do
     test = self()
 

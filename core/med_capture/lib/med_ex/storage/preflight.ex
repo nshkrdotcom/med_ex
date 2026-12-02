@@ -26,7 +26,7 @@ defmodule MedEx.Storage.Preflight do
   def run(_), do: {:error, :invalid_writer_options}
 
   defp payload(stream, limits) do
-    width = length(stream.channels) * StreamSpec.bytes_per_value(stream.encoding)
+    width = length(stream.channels) * MedEx.SignalFormat.bytes_per_value(stream.encoding)
 
     n =
       min(

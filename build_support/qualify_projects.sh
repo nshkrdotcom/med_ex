@@ -43,7 +43,7 @@ else
     echo 'Release source gates require the default locked Fabric checkout.' >&2
     exit 2
   fi
-  medex_receipt_fixture "$root/../med_ex/core/med_core/test/fixtures/receipt_vectors_v3.json"
+  medex_receipt_fixture "$root/apps/exam/test/fixtures/receipt_vectors_v3.json"
 fi
 failures=0
 run() {
@@ -60,11 +60,21 @@ if [[ "$mode" == sdk ]]; then
   run python3 test/prepare_candidates_test.py
   run python3 extensions/med_ex_opus/test/build_test.py
   run python3 extensions/med_ex_opus/test/native_io_test.py
+  run python3 extensions/med_ex_opus/test/decoder_input_test.py
+  run python3 build_support/host_inputs_test.py
+  run python3 build_support/release_launcher_test.py
+  run python3 build_support/stage_srtp_payload_test.py
 else
   run node --test ops/docs_hook_test.mjs
   run node --test apps/exam/test/browser_acquisition_test.mjs apps/exam/test/browser_acquisition_recovery_test.mjs
   run python3 ops/qc_native_test.py
   run python3 ops/verify_soak_report_test.py
+  run python3 build_support/host_inputs_test.py
+  run python3 build_support/stage_srtp_payload_test.py
+  run python3 ops/local_services_test.py
+  run python3 ops/qualify_release_test.py
+  run python3 apps/exam/integration/support/slow_playback_measurement_test.py
+  run python3 apps/exam/integration/support/prepare_playback_fixture_test.py
 fi
 if "$checks_only"; then
   printf 'QC summary mode=%s independent_failures=%s\n' "$mode" "$failures"

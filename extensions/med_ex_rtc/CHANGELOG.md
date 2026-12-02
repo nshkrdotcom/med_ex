@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.3.2] - Unreleased
+
+- Require both exact PeerConnection DOWN proof and Provider DOWN before close
+  succeeds, using one absolute 3-second caller budget and retained proof state.
+- Preserve unknown/repeated-close semantics and bound startup with the original
+  negotiation cutoff plus cleanup watchdog. Check synchronous calls on both sides.
+- Add actual lifecycle, dependency-call stall, missing-DOWN and relay tests.
+  RTP submission remains local processing evidence, never remote delivery proof.
+
 All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),

@@ -35,7 +35,8 @@ defmodule MedEx.TestRootOwner do
     end
   end
 
-  def handle_call({:med_ex_root_ownership, path}, _, state) do
+  def handle_call({operation, path}, _, state)
+      when operation in [:med_ex_root_ownership, :med_ex_read_root_ownership] do
     if Port.info(state.port) != nil and
          (path == state.root or String.starts_with?(path, state.root <> "/")),
        do: {:reply, {:ok, Map.take(state, [:root, :token])}, state},
@@ -174,7 +175,12 @@ defmodule MedEx.CaptureFixture do
   end
 
   def verified(prefix) do
-    Store.read_verified_index(prefix.artifact_dir, prefix.index_digest, expected(prefix))
+    Store.read_verified_index(
+      prefix.artifact_dir,
+      prefix.index_digest,
+      expected(prefix),
+      MedEx.RecordingLimits.maximum().index_bytes
+    )
   end
 
   def retire(pid, fence \\ "f1") do

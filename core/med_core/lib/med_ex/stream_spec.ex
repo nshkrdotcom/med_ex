@@ -117,7 +117,7 @@ defmodule MedEx.StreamSpec do
       not valid_revision?(s) ->
         {:error, :invalid_revision}
 
-      not valid_modality?(s.modality) ->
+      not MedEx.SignalFormat.valid_modality?(s.modality) ->
         {:error, :invalid_modality}
 
       true ->
@@ -126,27 +126,13 @@ defmodule MedEx.StreamSpec do
   end
 
   defp validate_format(s) do
-    cond do
-      s.encoding not in [:s16le, :s24le, :s32le] ->
-        {:error, :unsupported_encoding}
-
-      not R.rational?(s.sample_rate) ->
-        {:error, :invalid_sample_rate}
-
-      not channels?(s.channels) ->
-        {:error, :invalid_channels}
-
-      not capabilities?(s.capabilities, s.encoding) ->
-        {:error, :invalid_capabilities}
-
-      not clock?(s.clock) ->
-        {:error, :invalid_clock}
-
-      not valid_processing?(s.source_processing) ->
-        {:error, :invalid_processing}
-
-      true ->
-        :ok
+    with :ok <- MedEx.SignalFormat.validate_samples(s) do
+      cond do
+        not capabilities?(s.capabilities, s.encoding) -> {:error, :invalid_capabilities}
+        not clock?(s.clock) -> {:error, :invalid_clock}
+        not valid_processing?(s.source_processing) -> {:error, :invalid_processing}
+        true -> :ok
+      end
     end
   end
 
@@ -155,37 +141,8 @@ defmodule MedEx.StreamSpec do
 
   defp valid_revision?(s), do: R.uint?(s.source_epoch, 0xFFFFFFFF) and R.digest?(s.descriptor_ref)
 
-  defp valid_modality?(value),
-    do: R.id?(value) and Regex.match?(~r/\A[a-z][a-z0-9_.-]*:[a-z][a-z0-9_.-]*\z/, value)
-
   defp valid_processing?(:unknown), do: true
   defp valid_processing?(value), do: R.list?(value, 32, &R.fact?/1)
-  def bytes_per_value(:s16le), do: 2
-  def bytes_per_value(:s24le), do: 3
-  def bytes_per_value(:s32le), do: 4
-  def bytes_per_value(_), do: {:error, :unsupported_encoding}
-
-  defp channels?(xs) do
-    R.list?(xs, 32, &channel?/1) and xs != [] and
-      length(Enum.uniq_by(xs, & &1.id)) == length(xs)
-  end
-
-  defp channel?(%{id: id, label: label, unit: unit, calibration: calibration} = m)
-       when map_size(m) == 4 do
-    R.id?(id) and R.id?(label) and (unit == :unknown or (unit != "unknown" and R.id?(unit))) and
-      calibration?(calibration, unit)
-  end
-
-  defp channel?(_), do: false
-  defp calibration?(:unknown, _unit), do: true
-
-  defp calibration?(%{zero: z, scale_num: n, scale_den: d, reference: ref} = m, unit)
-       when map_size(m) == 4 do
-    unit != "unknown" and R.id?(unit) and R.signed?(z) and R.signed?(n) and n != 0 and
-      R.uint?(d, 0xFFFFFFFFFFFFFFFF) and d > 0 and R.id?(ref)
-  end
-
-  defp calibration?(_, _), do: false
 
   defp capabilities?(
          %{

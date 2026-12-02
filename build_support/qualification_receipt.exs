@@ -61,12 +61,14 @@ defmodule MedEx.Build.QualificationReceipt do
   # Enumerate required files even when absent, so missing proof fails closed.
   def native_outputs(directory, gate)
       when gate in ~w(fabric-native fabric-soak-off fabric-soak-isolated) do
-    common = ~w(exit-status run.log native.json) ++ role_outputs("installed")
+    common = ~w(exit-status run.log native.json installed/preview-srtp-prod.json
+                installed/preview-srtp-test.json) ++ role_outputs("installed")
 
     specific =
       if gate == "fabric-native" do
         ["detached.json" | role_outputs("detached.json.inputs")] ++
-          ~w(detached.json.inputs/combined-installed.json detached.json.inputs/combined-mix.lock detached.json.inputs/combined-tests.log)
+          ~w(detached.json.inputs/combined-installed.json detached.json.inputs/combined-mix.lock
+             detached.json.inputs/combined-tests.log detached.json.inputs/combined-srtp-test.json)
       else
         ["filesystem.txt"]
       end

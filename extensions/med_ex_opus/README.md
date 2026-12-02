@@ -120,3 +120,25 @@ Missing BEAM, toolchain, archive, decoder or kernel capability means the
 applicable gate was **NOT RUN**, never a passing native qualification.
 
 **License:** [MIT](LICENSE).
+
+## Submission characterization for the breaking ecosystem release
+
+The encoder remains the 0.4.0 single-flight production implementation until the
+pinned OTP host establishes the non-suspending submission gate. From this source
+project, run `mix test test/characterization/port_submit.exs` to compile the
+**test-only** busy-port driver and exercise real ERTS `Port.command/3` refusal.
+It verifies that a false result delivers no command and that an unblocked Port
+accepts the same payload. The emitted `OPUS_BUSY_PORT` record identifies OTP,
+ERTS and the observed delivery counts. This does not substitute for the real
+encoder stall test in `test/provider_test.exs` or prove the production provider's
+new refusal/error/operation-ID contract. Complete both branches before applying
+the conditional `:nosuspend` change and choosing a 0.4.1 candidate.
+
+The independent Python decoder honors the exact absolute
+`MED_EX_OPUS_DECODER` shared-library override. A missing, invalid or unloadable
+explicit override fails without falling back to the system library. Without an
+override, the oracle resolves the system libopus. Provision a private decoder
+with `python3 build_support/host_inputs.py prepare opus-decoder` from either
+repository root. `python3 test/decoder_input_test.py` covers input refusal and
+selection; `python3 test/native_protocol_test.py PATH_TO_ENCODER` performs the
+real native protocol and decode checks. A mocked input test is not codec proof.

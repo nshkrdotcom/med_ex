@@ -408,7 +408,7 @@ defmodule MedEx.StreamWriterTest do
 
   test "source admission reserves five generations and terminal-only consumes final two", f do
     assert {:error, :insufficient_budget} =
-             StreamWriter.preflight(F.opts(f, limits: %{generations: 4}))
+             MedEx.RecordingPlan.preflight(F.opts(f, limits: %{generations: 4}))
 
     refute File.exists?(f.dir)
     {:ok, writer} = F.start(f, limits: %{generations: 5})

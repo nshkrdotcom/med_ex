@@ -3,7 +3,7 @@
 This example records stereo PCM, persists a separate sparse event and exports
 verified WAV segments using only MedEx. Copy the complete directory outside both
 SDK and Fabric repositories. Resolve
-`med_ex ~> 0.5.0` against the exact authenticated candidate registry (or the
+`med_ex ~> 0.6.0` against the exact authenticated candidate registry (or the
 qualified official artifact), retain the genuine generated lock, then run:
 
 ```sh

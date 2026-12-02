@@ -6,11 +6,11 @@ receipt, then closing and independently verifying the terminal artifact. The
 following example assumes that the caller already owns a trusted artifact root.
 
 ```elixir
-alias MedEx.{StreamSpec, StreamWriter}
+alias MedEx.{RecordingPlan, StreamSpec, StreamWriter}
 alias MedEx.Storage.File, as: Store
 
 {:ok, stream} = StreamSpec.new(descriptor_fields)
-{:ok, plan} = StreamWriter.preflight(stream: stream, fence: fence, limits: limits)
+{:ok, plan} = RecordingPlan.preflight(stream: stream, fence: fence, limits: limits)
 now = System.monotonic_time(:millisecond)
 {:ok, writer} = StreamWriter.start_link(owner: self(), stream: stream,
   fence: fence, artifact_dir: attempt_dir, root_owner: root_guard,

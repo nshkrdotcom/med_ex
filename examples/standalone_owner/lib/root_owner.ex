@@ -58,7 +58,8 @@ defmodule StandaloneOwner.RootOwner do
   end
 
   @impl true
-  def handle_call({:med_ex_root_ownership, path}, {caller, _}, state) when is_binary(path) do
+  def handle_call({operation, path}, {caller, _}, state)
+      when operation in [:med_ex_root_ownership, :med_ex_read_root_ownership] and is_binary(path) do
     unless trusted?(state), do: System.halt(1)
     path = Path.expand(path)
 
@@ -67,9 +68,10 @@ defmodule StandaloneOwner.RootOwner do
       # SDK bounded filesystem workers outlive caller timeouts. Track the actual
       # process asking for authority, rather than the process awaiting its reply.
       consumers =
-        if caller == state.creator or Map.has_key?(state.consumers, caller),
-          do: state.consumers,
-          else: Map.put(state.consumers, caller, Process.monitor(caller))
+        if operation == :med_ex_read_root_ownership or caller == state.creator or
+             Map.has_key?(state.consumers, caller),
+           do: state.consumers,
+           else: Map.put(state.consumers, caller, Process.monitor(caller))
 
       {:reply, {:ok, Map.take(state, [:root, :token])}, %{state | consumers: consumers}}
     else
@@ -273,14 +275,10 @@ defmodule StandaloneOwner.RootOwner do
   end
 
   defp effective_uid do
-    with {output, 0} <- System.cmd("id", ["-u"], stderr_to_stdout: true),
-         {uid, ""} when uid >= 0 <- Integer.parse(String.trim(output)) do
-      {:ok, uid}
-    else
-      _ -> {:error, :effective_uid_unavailable}
+    case MedEx.Storage.EffectiveUID.resolve() do
+      {:ok, uid} -> {:ok, uid}
+      {:error, _} -> {:error, :effective_uid_unavailable}
     end
-  rescue
-    _ -> {:error, :effective_uid_unavailable}
   end
 
   defp path_identity(path, type, uid) do

@@ -4,7 +4,7 @@ set -euo pipefail
 umask 077
 sdk=$(cd "$(dirname "$0")/.." && pwd -P)
 fabric=$(realpath -m -- "$sdk/../med_fabric")
-[[ $# == 2 ]] || { echo 'Usage: qualification/check_installed.sh NEW_EVIDENCE SIX_ARCHIVE_MANIFEST' >&2; exit 2; }
+[[ $# == 2 ]] || { echo 'Usage: qualification/check_installed.sh NEW_EVIDENCE SELECTED_ARCHIVE_MANIFEST' >&2; exit 2; }
 out=$(realpath -m -- "$1")
 manifest=$(realpath -e -- "$2")
 case "$out/" in "$sdk/"*|"$fabric/"*) echo 'Use a fresh external consumer directory.' >&2; exit 2;; esac

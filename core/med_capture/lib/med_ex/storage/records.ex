@@ -449,7 +449,7 @@ defmodule MedEx.Storage.Records do
   defp verify_frames(s, seg, [raw | rest], data) do
     count = n(raw["sample_count"])
     spec = s.cursor.stream
-    length = count * length(spec.channels) * MedEx.StreamSpec.bytes_per_value(spec.encoding)
+    length = count * length(spec.channels) * MedEx.SignalFormat.bytes_per_value(spec.encoding)
 
     with true <- is_map(raw) and map_size(raw) == 5 and length > 0 and length <= byte_size(data),
          <<bytes::binary-size(^length), tail::binary>> <- data,

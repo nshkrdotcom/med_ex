@@ -22,6 +22,7 @@ class PrepareCandidatesTest(unittest.TestCase):
         self.sdk = self.root / "med_ex"
         self.fabric = self.root / "med_fabric"
         self.out = self.root / "evidence"
+        self.with_fabric = True
         self.bin = self.root / "bin"
         self.bin.mkdir()
         matrix = SOURCE / "build_support/release_matrix.json"
@@ -38,7 +39,18 @@ class PrepareCandidatesTest(unittest.TestCase):
             (repo / "mix.lock").write_text("[]")
             shutil.copy2(matrix, repo / "build_support/release_matrix.json")
             self.git(repo, "init", "-q")
-        shutil.copy2(SOURCE / "build_support/prepare_candidates.sh", self.sdk / "build_support")
+        for name in ("prepare_candidates.sh", "host_inputs.py"):
+            shutil.copy2(SOURCE / "build_support" / name, self.sdk / "build_support")
+        (self.sdk / "build_support/detached_artifacts.exs").write_text("# External verifier boundary\n")
+        (self.sdk / ".gitignore").write_text("__pycache__/\n")
+        self.plan = self.root / "selection.json"
+        plan = subprocess.check_output(["python3", str(SOURCE / "build_support/host_inputs.py"), "plan", "--repo", "med_fabric", "--all"], text=True)
+        self.plan.write_text(plan)
+        self.expectations = self.root / "expectations.json"
+        self.released = self.root / "released.json"
+        for name in ("med_ex_opus", "med_ex_rtc"):
+            (self.sdk / "extensions" / name).mkdir(parents=True)
+            (self.sdk / "extensions" / name / "mix.lock").write_text("[]")
         for project in PROJECTS + ("core/interop",):
             path = self.fabric / project
             path.mkdir(parents=True)
@@ -46,7 +58,7 @@ class PrepareCandidatesTest(unittest.TestCase):
             entries = [["jason", "1.4.5", "hexpm", "c" * 64]]
             entries.extend([name, self.versions[name], "hexpm", "a" * 64] for name in names)
             (path / "mix.lock").write_text(json.dumps(sorted(entries)))
-        self.write(self.sdk / "build_support/qualify_ecosystem.sh", "#!/bin/sh\nexit 0\n")
+        self.write(self.sdk / "build_support/prepare_qualification.sh", '#!/bin/sh\nmkdir "$1"\n')
         self.write(self.sdk / "build_support/check_consumers.sh", """#!/bin/bash
 set -eu
 while [[ $1 != -- ]]; do shift; done
@@ -56,8 +68,8 @@ exec "$@"
 """)
         self.write(self.fabric / "build_support/prepare_qualification.sh", """#!/bin/bash
 set -eu
-mkdir "$2"
-printf '%s\\n' "$TEST_ROOT/exam-bundle" > "$2/bundle-path"
+mkdir "$1"
+printf '%s\\n' "$TEST_ROOT/exam-bundle" > "$1/bundle-path"
 """)
         self.write(self.bin / "curl", """#!/bin/bash
 set -eu
@@ -75,7 +87,7 @@ if [[ -n "$output" ]]; then cp "$source" "$output"; else cat "$source"; fi
 """)
         self.write(self.bin / "mix", """#!/bin/bash
 set -eu
-[[ "$TEST_REGISTRY_ACTIVE" == 1 ]]
+printf '%s %s\n' "$PWD" "$*" >> "$TEST_ROOT/tool-calls.log"
 case "$1" in
   hex.repo) echo http://127.0.0.1:12345 ;;
   weld) echo "$TEST_ROOT/sdk-bundle" ;;
@@ -99,18 +111,52 @@ case "$1" in
   *) exit 90 ;;
 esac
 """)
-        self.write(self.bin / "elixir", """#!/bin/bash
-set -eu
-if [[ $1 == -r ]]; then cat "${@: -1}"; else
-  [[ $2 == inputs ]]
-  jq -e '.schema == "medfabric.detached_inputs.v2" and (.packages | length == 6)' "$4" >/dev/null
-  echo '{}' > "$5"
-fi
+        self.write(self.bin / "elixir", """#!/usr/bin/env python3
+import hashlib,json,sys
+from pathlib import Path
+args=sys.argv[1:]
+if args[0]=='-r':
+ before,after,manifest=map(Path,args[-3:]); a=json.loads(before.read_text()); b=json.loads(after.read_text()); family=json.loads(manifest.read_text())['packages']
+ if [x for x in a if x[0] not in family]!=[x for x in b if x[0] not in family]:raise SystemExit('Unrelated lock entries changed')
+ for name,version,repo,digest in b:
+  if name in family:assert version==family[name]['version'] and repo=='hexpm' and digest==family[name]['sha256']
+else:
+ assert args[1]=='inputs'
+ manifest,expected,output=map(Path,args[3:6]); data=json.loads(manifest.read_text()); ex=json.loads(expected.read_text())
+ assert data['schema']=='medfabric.detached_inputs.v3' and data['expected_keys']==ex['expected_keys']
+ for name,entry in data['packages'].items():
+  if hashlib.sha256(Path(entry['archive']).read_bytes()).hexdigest()!=entry['sha256']:raise SystemExit('Archive checksum differs')
+  assert entry['source_revision']==ex['packages'][name]['source_revision']
+ output.write_text('{}')
 """)
+        declarations = json.loads(matrix.read_text())["packages"]
+        for declaration in declarations:
+            repo = self.sdk if declaration["repository"] == "med_ex" else self.fabric
+            (repo / declaration["path"] / "VERSION").write_text(declaration["version"] + "\n")
+        # Baseline source lookup is an external boundary in these tiny fixture repos.
+        # All current HEAD/status/lock operations still use real Git.
+        real_git = shutil.which("git")
+        self.write(self.bin / "git", f"#!{__import__('sys').executable}\n" + """import os,sys
++args=sys.argv[1:]
++if len(args)==4 and args[2]=='show' and args[3].split(':')[0] in ['b55724ea3c48fe570e4e45bfe4eae954d70703c0','5e58c0a2a568a39ec9876dda03d13ce7bba5fc00']:
++ path=args[3].split(':',1)[1]
++ print('0.3.1' if 'med_ex_rtc' in path else '0.4.0' if 'med_ex_opus' in path or args[3].startswith('5e58') else '0.5.0')
++else:os.execv(""".replace('\n+','\n') + repr(real_git) + ", [" + repr(real_git) + "]+args)\n")
         for repo in (self.sdk, self.fabric):
             self.commit(repo)
         self.bundle(self.sdk, "med_ex", "sdk-bundle", (self.registry / "tarballs" / f"med_ex-{self.versions['med_ex']}.tar").read_bytes())
-        self.env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", TEST_ROOT=str(self.root))
+        self.env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", TEST_ROOT=str(self.root), PYTHONDONTWRITEBYTECODE="1")
+        self.update_expectations()
+
+    def update_expectations(self):
+        plan = json.loads(self.plan.read_text())
+        origins = {name: dict(origin="candidate", source_revision=self.git(self.sdk if name.startswith("med_ex") else self.fabric, "rev-parse", "HEAD")) for name in plan["expected_keys"]}
+        old = self.registry / "tarballs" / f"med_ex_opus-{self.versions['med_ex_opus']}.tar"
+        digest = hashlib.sha256(old.read_bytes()).hexdigest()
+        if 'med_ex_opus' in origins:
+            origins['med_ex_opus'] = dict(origin='released', source_revision='d'*40, sha256=digest)
+        self.expectations.write_text(json.dumps(dict(schema='medfabric.release_expectations.v1', selection=dict(plan['selection'],repository=plan['repository']), expected_keys=plan['expected_keys'],packages=origins)))
+        self.released.write_text(json.dumps(dict(packages={'med_ex_opus':dict(archive=str(old),sha256=digest,source_revision='d'*40,build='mix',origin='released',version=self.versions['med_ex_opus'],requirement='~> '+self.versions['med_ex_opus'])})))
 
     @staticmethod
     def write(path, text):
@@ -135,8 +181,21 @@ fi
         }))
 
     def run_stage(self, stage, **env):
-        return subprocess.run([str(self.sdk / "build_support/prepare_candidates.sh"), stage, str(self.out)],
-                              env=dict(self.env, **env), text=True, capture_output=True, timeout=30)
+        args = [str(self.sdk / "build_support/prepare_candidates.sh"), stage,
+                str(self.out), "--selection", str(self.plan), "--expectations",
+                str(self.expectations), "--released", str(self.released)]
+        if self.with_fabric:
+            args += ["--fabric", str(self.fabric)]
+        return subprocess.run(args, env=dict(self.env, **env), text=True,
+                              capture_output=True, timeout=30)
+
+    def select(self, package):
+        repo = "med_ex" if package.startswith("med_ex") else "med_fabric"
+        plan = subprocess.check_output([
+            "python3", str(SOURCE / "build_support/host_inputs.py"), "plan",
+            "--repo", repo, "--package", package], text=True)
+        self.plan.write_text(plan)
+        self.update_expectations()
 
     def sync_and_commit(self):
         result = self.run_stage("sync")
@@ -147,6 +206,7 @@ fi
         self.assertNotEqual(self.run_stage("build").returncode, 0)
         self.commit(self.fabric)
         self.bundle(self.fabric, "mf_exam", "exam-bundle", b"exam")
+        self.update_expectations()
 
     def test_sync_then_build_exact_manifest(self):
         self.sync_and_commit()
@@ -162,22 +222,81 @@ fi
         (self.registry / "tarballs" / f"med_ex_opus-{self.versions['med_ex_opus']}.tar").write_text("changed")
         result = self.run_stage("build")
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Upstream archive changed", result.stdout + result.stderr)
+        self.assertIn("Archive checksum differs", result.stdout + result.stderr)
         self.assertFalse((self.out / "candidate-inputs.json").exists())
         (self.registry / "tarballs" / f"med_ex_opus-{self.versions['med_ex_opus']}.tar").write_text("med_ex_opus")
         retry = self.run_stage("build")
         self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
-        attempts = [path for path in self.out.glob("build.*")
-                    if path.is_dir() and not path.is_symlink()]
+        attempts = list(self.out.glob("verification.*"))
         self.assertEqual(len(attempts), 2)
-        self.assertTrue((self.out / "build.log").is_symlink())
-        self.assertIn((self.out / "build.log").resolve().parent, attempts)
+        self.assertFalse(any('extensions/med_ex_opus hex.build' in line for line in (self.root/'tool-calls.log').read_text().splitlines()))
 
     def test_third_party_lock_drift_fails(self):
         result = self.run_stage("sync", DRIFT="1")
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Unexpected lock resolution", result.stdout + result.stderr)
+        self.assertIn("Unrelated lock entries changed", result.stdout + result.stderr)
         self.assertFalse((self.out / "candidate-inputs.json").exists())
+
+    def test_each_sdk_package_builds_without_fabric_checkout(self):
+        self.with_fabric = False
+        shutil.rmtree(self.fabric)
+        for package in UPSTREAM:
+            with self.subTest(package=package):
+                self.out = self.root / ("evidence-" + package)
+                self.select(package)
+                result = self.run_stage("build")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                manifest = json.loads((self.out / "candidate-inputs.json").read_text())
+                self.assertEqual(manifest["expected_keys"], [package])
+                self.assertEqual(list(manifest["packages"]), [package])
+                self.assertFalse(self.fabric.exists())
+        calls = (self.root / "tool-calls.log").read_text()
+        self.assertNotIn("med_fabric", calls)
+        self.assertNotIn("extensions/med_ex_opus hex.build", calls)
+
+    def test_forged_scope_is_rejected_before_output(self):
+        data = json.loads(self.plan.read_text())
+        data["expected_keys"] = ["med_ex"]
+        self.plan.write_text(json.dumps(data))
+        result = self.run_stage("build")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.out.exists())
+
+    def test_extra_expected_package_is_rejected_before_output(self):
+        self.select("med_ex_rtc")
+        data = json.loads(self.expectations.read_text())
+        data["packages"]["mf_exam"] = dict(origin="candidate", source_revision="e"*40)
+        self.expectations.write_text(json.dumps(data))
+        result = self.run_stage("build")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.out.exists())
+
+    def test_stale_source_head_is_rejected_before_output(self):
+        self.select("med_ex_rtc")
+        data = json.loads(self.expectations.read_text())
+        data["packages"]["med_ex_rtc"]["source_revision"] = "e"*40
+        self.expectations.write_text(json.dumps(data))
+        result = self.run_stage("build")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.out.exists())
+
+    def test_dirty_selected_source_is_rejected_before_output(self):
+        self.select("med_ex_rtc")
+        (self.sdk / "unreviewed.ex").write_text("unreviewed")
+        result = self.run_stage("build")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Commit reviewed changes first", result.stderr)
+        self.assertFalse(self.out.exists())
+
+    def test_unchanged_opus_cannot_be_rebuilt_as_candidate(self):
+        self.select("med_ex_opus")
+        data = json.loads(self.expectations.read_text())
+        data["packages"]["med_ex_opus"] = dict(origin="candidate", source_revision=self.git(self.sdk, "rev-parse", "HEAD"))
+        self.expectations.write_text(json.dumps(data))
+        result = self.run_stage("build")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Unchanged package version requires", result.stderr)
+        self.assertFalse(self.out.exists())
 
 
 if __name__ == "__main__":

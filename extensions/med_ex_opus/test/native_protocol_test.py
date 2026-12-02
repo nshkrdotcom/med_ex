@@ -14,7 +14,9 @@ import unittest
 from pathlib import Path
 
 
-ENCODER = str(Path(sys.argv.pop(1)).resolve()) if len(sys.argv) > 1 else None
+ENCODER = None
+if __name__ == "__main__" and len(sys.argv) > 1:
+    ENCODER = str(Path(sys.argv.pop(1)).resolve())
 
 TONE = b"".join(struct.pack("<h", int(12000 * math.sin(i / 20))) for i in range(960))
 EXTREMES = b"".join(struct.pack("<h", value) * 240 for value in (-32768, -1, 0, 32767))
@@ -56,6 +58,34 @@ def read_packet(stream):
     if size > 1275:
         raise AssertionError("native output exceeded the packet bound")
     return exact(size)
+
+
+
+def decoder_library():
+    """Resolve exactly the explicit private oracle, or the system decoder."""
+    override = os.environ.get("MED_EX_OPUS_DECODER")
+    if override is not None:
+        path = Path(override)
+        if not path.is_absolute() or not path.is_file():
+            raise RuntimeError("MED_EX_OPUS_DECODER must name an existing absolute shared library")
+        selected = str(path.resolve(strict=True))
+    else:
+        selected = ctypes.util.find_library("opus")
+        if selected is None:
+            raise RuntimeError("decoder unavailable; run python3 build_support/host_inputs.py prepare opus-decoder")
+    try:
+        library = ctypes.CDLL(selected)
+        library.opus_get_version_string.argtypes = ()
+        library.opus_get_version_string.restype = ctypes.c_char_p
+        version = library.opus_get_version_string()
+        if not version or not version.startswith(b"libopus "):
+            raise RuntimeError("decoder returned an invalid libopus identity")
+        # Resolve all symbols used by the real oracle before reporting readiness.
+        for symbol in ("opus_decoder_create", "opus_decoder_destroy", "opus_decode"):
+            getattr(library, symbol)
+    except (OSError, AttributeError) as error:
+        raise RuntimeError("selected Opus decoder is unloadable or lacks the required ABI") from error
+    return library, selected, version.decode("ascii", errors="strict")
 
 
 class NativeProtocolTest(unittest.TestCase):
@@ -157,9 +187,8 @@ class NativeProtocolTest(unittest.TestCase):
         self.assertGreater(sum(s * s for s in samples) / len(samples), 1000 ** 2)
 
     def decode_packet(self, encoded):
-        library = ctypes.util.find_library("opus")
-        self.assertIsNotNone(library, "codec qualification requires the libopus shared library")
-        opus = ctypes.CDLL(library)
+        opus, selected, version = decoder_library()
+        print(f"OPUS_DECODER path={selected!r} version={version!r}")
         opus.opus_decoder_create.argtypes = (ctypes.c_int32, ctypes.c_int, ctypes.POINTER(ctypes.c_int))
         opus.opus_decoder_create.restype = ctypes.c_void_p
         opus.opus_decoder_destroy.argtypes = (ctypes.c_void_p,)

@@ -37,7 +37,7 @@ defmodule MedEx.FramePropertiesTest do
       final =
         Enum.reduce(0..99, start, fn sequence, cursor ->
           count = :rand.uniform(32)
-          size = count * channels * StreamSpec.bytes_per_value(encoding)
+          size = count * channels * MedEx.SignalFormat.bytes_per_value(encoding)
           payload = :binary.copy(<<rem(sequence, 256)>>, size)
 
           f = %SampleFrame{

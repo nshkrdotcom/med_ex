@@ -84,6 +84,48 @@ defmodule MedEx.ContractsTest do
              MeasurementEvent.validate(%{e | metrics: %{"spo2" => {:value, 97.2, 0, "%"}}})
   end
 
+  test "observation content has an exact identity-free map contract" do
+    observation = %{
+      metrics: %{"spo2" => {:value, 972, -1, "%"}, "pulse" => {:missing, "sensor_invalid"}},
+      raw: {:bytes, <<1, 2>>},
+      device_status: :unknown,
+      device_time: :unknown,
+      receipt_time: :unknown,
+      provenance: []
+    }
+
+    assert :ok = MeasurementEvent.validate_observation(observation)
+    assert {:error, :invalid_measurement} = MeasurementEvent.validate(observation)
+    assert {:error, :invalid_measurement} = MeasurementEvent.validate_observation(nil)
+
+    for key <- Map.keys(observation) do
+      assert {:error, :invalid_measurement} =
+               MeasurementEvent.validate_observation(Map.delete(observation, key))
+    end
+
+    for bad <- [
+          Map.put(observation, :event_id, "invented"),
+          Map.put(observation, :__struct__, MeasurementEvent),
+          %{observation | metrics: %{}},
+          %{observation | raw: {:bytes, <<>>}},
+          %{observation | raw: {:bytes, :binary.copy(<<0>>, 16_385)}},
+          %{observation | metrics: %{"spo2" => {:value, 97.2, 0, "%"}}},
+          %{observation | device_status: nil},
+          %{observation | receipt_time: nil}
+        ] do
+      assert {:error, :invalid_measurement} = MeasurementEvent.validate_observation(bad)
+    end
+
+    exact_time = %{clock_id: "clock", boot_id: "boot", ticks: -4, uncertainty_ticks: :unknown}
+    assert :ok = MeasurementEvent.validate_observation(%{observation | device_time: exact_time})
+
+    assert {:error, :invalid_measurement} =
+             MeasurementEvent.validate_observation(%{
+               observation
+               | device_time: Map.put(exact_time, :extra, 1)
+             })
+  end
+
   test "an index cannot silently omit an uncovered source interval" do
     s = spec()
 

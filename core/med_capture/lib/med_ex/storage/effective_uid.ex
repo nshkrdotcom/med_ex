@@ -1,5 +1,9 @@
 defmodule MedEx.Storage.EffectiveUID do
-  @moduledoc false
+  @moduledoc """
+  Resolve the fresh effective POSIX UID without PATH lookup or cached identity.
+  Linux procfs is preferred. The bounded fallback accepts only a trusted,
+  root-owned executable and parents, strict canonical output and timely exit.
+  """
   @timeout 1_000
   @output_limit 32
   @id_paths ["/usr/bin/id", "/bin/id", "/usr/lib/cargo/bin/coreutils/id"]
@@ -7,6 +11,7 @@ defmodule MedEx.Storage.EffectiveUID do
 
   # Identity is resolved afresh at each ownership boundary, never cached in
   # application environment, a process dictionary or a VM-global registry.
+  @spec resolve() :: {:ok, 0..0xFFFFFFFF} | {:error, atom()}
   def resolve do
     resolve(:os.type(), fn -> File.read("/proc/self/status") end)
   end

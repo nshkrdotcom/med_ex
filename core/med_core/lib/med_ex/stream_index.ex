@@ -150,7 +150,8 @@ defmodule MedEx.StreamIndex do
     s.descriptor_ref == stream.descriptor_ref and
       sample_count <= frame_count * stream.capabilities.max_frame_samples and
       s.byte_size ==
-        sample_count * length(stream.channels) * StreamSpec.bytes_per_value(stream.encoding)
+        sample_count * length(stream.channels) *
+          MedEx.SignalFormat.bytes_per_value(stream.encoding)
   end
 
   defp coverage?(segments, spans) do

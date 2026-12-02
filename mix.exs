@@ -68,6 +68,7 @@ defmodule MedEx.MixProject do
             MedEx.Contract,
             MedEx.Receipt,
             MedEx.RecordingLimits,
+            MedEx.SignalFormat,
             MedEx.StreamSpec,
             MedEx.SampleFrame,
             MedEx.FrameFingerprint,
@@ -91,7 +92,10 @@ defmodule MedEx.MixProject do
             MedEx.Staged,
             MedEx.Closed,
             MedEx.CheckpointSchedule,
+            MedEx.RecordingPlan,
             MedEx.StreamWriter,
+            MedEx.Storage.EffectiveUID,
+            MedEx.Storage.RootAuthority,
             MedEx.Storage.File
           ],
           "Validated Playback Projection": [MedEx.Format.Wav]

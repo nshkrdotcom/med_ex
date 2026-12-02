@@ -55,7 +55,12 @@ expected = %{
 }
 
 {:ok, index} =
-  MedEx.Storage.File.read_verified_index(verified.artifact_dir, verified.index_digest, expected)
+  MedEx.Storage.File.read_verified_index(
+    verified.artifact_dir,
+    verified.index_digest,
+    expected,
+    MedEx.RecordingLimits.maximum().index_bytes
+  )
 
 for segment <- verified.index.segments do
   {:ok, pcm} = MedEx.Storage.File.read_verified_segment(index, segment.first_sample, expected)

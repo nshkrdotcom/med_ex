@@ -68,20 +68,20 @@ defmodule MedEx.StagingHeadroomTest do
              | max_frame_payload_bytes: 1920
            })
 
-    assert {:ok, plan} = StreamWriter.preflight(F.opts(f, limits: %{pending_frames: 64}))
+    assert {:ok, plan} = MedEx.RecordingPlan.preflight(F.opts(f, limits: %{pending_frames: 64}))
     assert plan.limits.duration_seconds == nil
   end
 
   test "preflight rejects narrowed source promises and terminal reserves before path creation",
        f do
     assert {:error, :profile_message_limit} =
-             StreamWriter.preflight(F.opts(f, limits: %{max_frame_payload_bytes: 1000}))
+             MedEx.RecordingPlan.preflight(F.opts(f, limits: %{max_frame_payload_bytes: 1000}))
 
     assert {:error, :insufficient_budget} =
-             StreamWriter.preflight(F.opts(f, limits: %{generations: 4}))
+             MedEx.RecordingPlan.preflight(F.opts(f, limits: %{generations: 4}))
 
     assert {:error, :insufficient_budget} =
-             StreamWriter.preflight(F.opts(f, limits: %{predecessor_depth: 1, spans: 1}))
+             MedEx.RecordingPlan.preflight(F.opts(f, limits: %{predecessor_depth: 1, spans: 1}))
 
     refute File.exists?(f.dir)
   end

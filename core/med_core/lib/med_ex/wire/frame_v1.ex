@@ -1,5 +1,5 @@
 defmodule MedEx.Wire.FrameV1 do
-  @moduledoc "MEX1 framing only. Authenticate the numeric handle and validate against its descriptor separately."
+  @moduledoc "MEX1 framing and binding to an already authenticated, validated descriptor."
   alias MedEx.ContractRules, as: R
 
   @enforce_keys [
@@ -65,13 +65,92 @@ defmodule MedEx.Wire.FrameV1 do
 
   def decode(_), do: {:error, :invalid_wire_frame}
 
-  defp valid?(f) do
+  @doc """
+  Bind a decoded MEX1 frame to its authenticated numeric handle and descriptor.
+
+  Validate the descriptor once at registration or recovery with
+  `MedEx.StreamSpec.validate/1` or `MedEx.Serialization.stream_spec/1` before
+  calling this function. The bounded shape guard protects the hot path; it does
+  not authenticate a descriptor or recompute its canonical digest per frame.
+  """
+  @spec bind(term(), term(), term()) :: {:ok, MedEx.SampleFrame.t()} | {:error, atom()}
+  def bind(frame, expected_number, spec) do
+    cond do
+      not valid?(frame) ->
+        {:error, :invalid_wire_frame}
+
+      not R.uint?(expected_number, @unknown) or frame.stream_number != expected_number ->
+        {:error, :unbound_handle}
+
+      not binding_shape?(spec) ->
+        {:error, :invalid_descriptor}
+
+      true ->
+        sample = %MedEx.SampleFrame{
+          stream_id: spec.stream_id,
+          source_epoch: frame.source_epoch,
+          descriptor_ref: spec.descriptor_ref,
+          sequence: frame.sequence,
+          first_sample: frame.first_sample,
+          sample_count: frame.sample_count,
+          config_epoch: frame.config_epoch,
+          payload: frame.payload
+        }
+
+        with :ok <- MedEx.SampleFrame.validate_bound(sample, spec), do: {:ok, sample}
+    end
+  end
+
+  defp binding_shape?(
+         %MedEx.StreamSpec{
+           acquisition_id: _,
+           source_ref: _,
+           boot_id: _,
+           stream_id: stream_id,
+           source_epoch: epoch,
+           descriptor_ref: descriptor_ref,
+           modality: _,
+           encoding: encoding,
+           channels: channels,
+           sample_rate: _,
+           capabilities: %{max_frame_samples: count, max_payload_bytes: bytes},
+           schema_version: _,
+           layout: _,
+           clock: _,
+           source_processing: _
+         } = spec
+       )
+       when map_size(spec) == 16 and is_binary(stream_id) and is_binary(descriptor_ref) and
+              is_integer(epoch) and epoch in 0..@unknown and
+              encoding in [:s16le, :s24le, :s32le] and is_integer(count) and
+              count in 1..@unknown and is_integer(bytes) and bytes in 1..@max_payload,
+       do: channel_count?(channels, 0)
+
+  defp binding_shape?(_), do: false
+  defp channel_count?([], count), do: count > 0
+  defp channel_count?([_ | tail], count) when count < 32, do: channel_count?(tail, count + 1)
+  defp channel_count?(_, _), do: false
+
+  defp valid?(
+         %__MODULE__{
+           stream_number: _,
+           source_epoch: _,
+           config_epoch: _,
+           sequence: _,
+           first_sample: _,
+           sample_count: _,
+           payload: _
+         } = f
+       )
+       when map_size(f) == 8 do
     R.uint?(f.stream_number, @unknown) and R.uint?(f.source_epoch, @unknown) and
       R.config?(f.config_epoch) and
       R.uint?(f.sequence, @u64) and R.uint?(f.first_sample, @u64) and
       valid_sample_range?(f) and
       is_binary(f.payload) and byte_size(f.payload) in 1..@max_payload
   end
+
+  defp valid?(_), do: false
 
   defp valid_sample_range?(f) do
     R.uint?(f.sample_count, @unknown) and f.sample_count > 0 and

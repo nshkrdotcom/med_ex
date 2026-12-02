@@ -17,7 +17,7 @@ defmodule MedEx.Storage.File do
   }
 
   alias MedEx.Storage.{
-    EffectiveUID,
+    RootAuthority,
     Journal,
     Objects,
     Preflight,
@@ -28,6 +28,7 @@ defmodule MedEx.Storage.File do
     VerifiedIndex
   }
 
+  @maximum_index_bytes RecordingLimits.maximum().index_bytes
   @journal "stream.mejournal"
   @max_predecessors RecordingLimits.maximum().predecessor_depth
 
@@ -961,14 +962,15 @@ defmodule MedEx.Storage.File do
     end
   end
 
-  @doc "Load immutable index bytes once, bound to the expected trusted technical identity."
-  def read_verified_index(dir, digest, expected)
-      when is_map(expected) and map_size(expected) == 7 do
+  @doc "Load verified immutable index bytes within the caller's explicit byte budget."
+  def read_verified_index(dir, digest, expected, max_bytes)
+      when is_map(expected) and map_size(expected) == 7 and is_integer(max_bytes) and
+             max_bytes in 1..@maximum_index_bytes do
     with true <-
            ContractRules.digest?(digest) and expected[:index_digest] == digest,
-         {:ok, ownership} <- root_ownership(dir, expected[:root_owner]),
+         {:ok, ownership} <- read_root_ownership(dir, expected[:root_owner]),
          path = Path.join(dir, digest <> ".index.mej1"),
-         {:ok, bytes, stamp} <- read_index_bytes(path),
+         {:ok, bytes, stamp} <- read_index_bytes(path, max_bytes),
          true <- Serialization.sha256(bytes) == digest,
          {:ok, map} <- CanonicalJSON.decode(bytes),
          {:ok, index} <- Serialization.stream_index(map),
@@ -994,7 +996,7 @@ defmodule MedEx.Storage.File do
     end
   end
 
-  def read_verified_index(_, _, _), do: {:error, :unverified_index}
+  def read_verified_index(_, _, _, _), do: {:error, :unverified_index}
 
   @doc "Read and verify exactly the requested indexed PCM bytes without replaying the journal."
   def read_verified_segment(%VerifiedIndex{} = verified, first_sample, expected)
@@ -1016,13 +1018,16 @@ defmodule MedEx.Storage.File do
          true <-
            verified.provenance.scope == :immutable_index and map_size(verified.provenance) == 5,
          :ok <- index_identity(verified.index, expected),
-         {:ok, owner} <- root_ownership(verified.artifact_dir, expected[:root_owner]),
+         {:ok, owner} <- read_root_ownership(verified.artifact_dir, expected[:root_owner]),
          true <-
            {owner.root, owner.owner, owner.token} ==
              {verified.provenance.root, verified.provenance.root_owner,
               verified.provenance.root_token},
          {:ok, stamp} <-
-           index_stamp(Path.join(verified.artifact_dir, verified.index_digest <> ".index.mej1")),
+           index_stamp(
+             Path.join(verified.artifact_dir, verified.index_digest <> ".index.mej1"),
+             RecordingLimits.maximum().index_bytes
+           ),
          true <- stamp == verified.provenance.index_stamp,
          {:ok, segment} <- Map.fetch(verified.segments, first_sample),
          {:ok, bytes} <- read_segment(verified.artifact_dir, segment) do
@@ -1050,13 +1055,13 @@ defmodule MedEx.Storage.File do
       else: {:error, :index_identity}
   end
 
-  defp read_index_bytes(path) do
-    with {:ok, stamp} <- index_stamp(path),
+  defp read_index_bytes(path, max_bytes) do
+    with {:ok, stamp} <- index_stamp(path, max_bytes),
          {:ok, fd} <- :file.open(path, [:raw, :binary, :read]) do
       try do
         with {:ok, bytes} <- :file.read(fd, stamp.size + 1),
              true <- byte_size(bytes) == stamp.size,
-             {:ok, ^stamp} <- index_stamp(path) do
+             {:ok, ^stamp} <- index_stamp(path, max_bytes) do
           {:ok, bytes, stamp}
         else
           _ -> {:error, :invalid_index_file}
@@ -1067,9 +1072,9 @@ defmodule MedEx.Storage.File do
     end
   end
 
-  defp index_stamp(path) do
+  defp index_stamp(path, max_bytes) do
     with {:ok, %{type: :regular, size: size} = stat} <- File.lstat(path),
-         true <- size > 0 and size <= RecordingLimits.maximum().index_bytes do
+         true <- size > 0 and size <= max_bytes do
       {:ok,
        Map.take(stat, [:size, :inode, :major_device, :minor_device, :mtime, :ctime, :uid, :mode])}
     else
@@ -1101,57 +1106,13 @@ defmodule MedEx.Storage.File do
     end
   end
 
-  defp root_ownership(dir, owner) when is_binary(dir) and is_pid(owner) do
-    with true <- node(owner) == node() and Process.alive?(owner),
-         {:ok, %{root: root, token: token}} <-
-           GenServer.call(owner, {:med_ex_root_ownership, Path.expand(dir)}, 1_000),
-         true <- is_binary(root) and Path.type(root) == :absolute and is_reference(token),
-         true <- within_root?(Path.expand(dir), Path.expand(root)),
-         {:ok, uid} <- EffectiveUID.resolve(),
-         :ok <- trusted_root(root, uid),
-         :ok <- check_ancestors(Path.expand(dir), uid) do
-      {:ok, %{root: Path.expand(root), owner: owner, token: token}}
-    else
-      _ -> {:error, :untrusted_root}
-    end
-  catch
-    :exit, reason ->
-      MedEx.Storage.report_failure(:exit, reason, __STACKTRACE__)
-      {:error, :root_owner_unavailable}
+  defp root_ownership(dir, owner) do
+    with {:ok, proof} <- RootAuthority.request(owner, dir),
+         do: {:ok, Map.put(proof, :owner, owner)}
   end
 
-  defp root_ownership(_, _), do: {:error, :root_owner_required}
-
-  defp within_root?(path, root), do: path == root or String.starts_with?(path, root <> "/")
-
-  defp trusted_root(root, uid) do
-    with {:ok, %{type: :directory, uid: ^uid, mode: mode}} <- File.lstat(root),
-         true <- Bitwise.band(mode, 0o022) == 0 do
-      :ok
-    else
-      _ -> {:error, :untrusted_root}
-    end
+  defp read_root_ownership(dir, owner) do
+    with {:ok, proof} <- RootAuthority.request_read(owner, dir),
+         do: {:ok, Map.put(proof, :owner, owner)}
   end
-
-  defp check_ancestors(path, uid) do
-    case File.lstat(path) do
-      {:error, :enoent} ->
-        check_ancestors(Path.dirname(path), uid)
-
-      {:ok, %{type: :directory, uid: owner, mode: mode}} when owner == uid or owner == 0 ->
-        # Sticky ancestors protect the owned next directory from replacement;
-        # the granted root itself must pass the stricter trusted_root check.
-        if Bitwise.band(mode, 0o022) == 0 or Bitwise.band(mode, 0o1000) != 0 do
-          check_parent(path, uid)
-        else
-          {:error, :untrusted_root_permissions}
-        end
-
-      _ ->
-        {:error, :untrusted_root_path}
-    end
-  end
-
-  defp check_parent("/", _), do: :ok
-  defp check_parent(path, uid), do: check_ancestors(Path.dirname(path), uid)
 end
