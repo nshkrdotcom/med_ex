@@ -26,7 +26,7 @@ defmodule MedEx.ReleaseCharacterization do
     cases =
       for {name, size, limits} <- [{"store", 32, store_limits}, {"handheld", 96, handheld_limits}],
           {suffix, opts} <- options(spec, size, limits) do
-        {name <> "/" <> suffix, apply(planner, :preflight, [opts])}
+        {name <> "." <> suffix, planner.preflight(opts)}
       end
 
     vectors = %{
