@@ -95,7 +95,7 @@ defmodule MedEx.Storage.Objects do
   end
 
   def sync_directory(dir) when is_binary(dir) do
-    with {:ok, fd} <- :file.open(String.to_charlist(dir), [:raw, :read, :directory]) do
+    with {:ok, fd} <- :file.open(dir, [:raw, :read, :directory]) do
       try do
         :file.sync(fd)
       after
@@ -108,7 +108,7 @@ defmodule MedEx.Storage.Objects do
       when is_binary(path) and is_integer(max_bytes) and max_bytes > 0 and is_function(hook, 1) do
     with {:ok, stamp} <- regular_file_stamp(path, max_bytes),
          :ok <- hook.(:after_initial_lstat),
-         {:ok, fd} <- :file.open(String.to_charlist(path), [:raw, :binary, :read]) do
+         {:ok, fd} <- :file.open(path, [:raw, :binary, :read]) do
       try do
         with :ok <- hook.(:before_fstat_before),
              {:ok, before_record} <- :file.read_file_info(fd, time: :posix),

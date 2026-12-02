@@ -111,6 +111,18 @@ defmodule MedEx.BoundedRegularFileTest do
              end)
   end
 
+  test "storage accepts native binary path names on Linux", %{dir: root} do
+    dir = Path.join(root, <<"dir", 255>>)
+    path = Path.join(dir, <<"file", 255>>)
+    Elixir.File.mkdir!(dir)
+    Elixir.File.write!(path, "abc")
+    assert :ok = File.sync_directory(dir)
+    assert {:ok, "abc", _} = File.read_bounded_regular_file(path, 3)
+    # File.rm_rf/1 cannot enumerate names that are not UTF-8 on every OTP build.
+    Elixir.File.rm!(path)
+    Elixir.File.rmdir!(dir)
+  end
+
   test "sync_directory succeeds on a local directory and rejects invalid paths", %{dir: dir} do
     assert :ok = File.sync_directory(dir)
     assert {:error, :invalid_directory} = File.sync_directory(:not_a_path)

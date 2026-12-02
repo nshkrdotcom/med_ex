@@ -1061,7 +1061,7 @@ defmodule MedEx.Storage.File do
   def sync_directory(_), do: {:error, :invalid_directory}
 
   @doc """
-  Read a bounded regular file without following symlinks and verify consistent
+  Read a bounded regular file in a trusted directory and verify consistent
   POSIX identity across the initial `lstat`, pre-read `fstat`, bounded `size + 1`
   read, post-read `fstat`, and final pathname `lstat`.
   """
