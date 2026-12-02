@@ -166,6 +166,7 @@ class HostInputsTest(unittest.TestCase):
         with mock.patch.dict(H.PINS, opus=pin):
             output = H.extract_source(archive, destination, "opus")
             self.assertEqual((output / "configure").read_bytes(), b"checked")
+            self.assertEqual((output / "configure").stat().st_mtime, 0)
             archive.write_bytes(b"changed")
             with self.assertRaisesRegex(H.InputError, "changed"):
                 H.extract_source(archive, self.root, "opus")
@@ -271,6 +272,7 @@ time.sleep(60)
         marker = {"schema": "medex.enospc_fixture.v2", "mount": str(mount), "source": "/dev/loop777",
                   "max_fill_bytes": 134217728}
         (mount / ".med-ex-enospc-fixture.json").write_text(json.dumps(marker))
+        (mount / ".med-ex-enospc-fixture.json").chmod(0o600)
         def command(argv, **_):
             if "--json" in argv: return json.dumps({"filesystems": [{"fstype": "ext4", "source": "/dev/loop777", "target": str(mount)}]})
             if "--format=%S" in argv: return "4096"
