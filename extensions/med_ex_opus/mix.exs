@@ -9,6 +9,7 @@ defmodule MedExOpus.MixProject do
       app: :med_ex_opus,
       version: @version,
       elixir: "~> 1.20",
+      test_ignore_filters: ~w(test/test_helper.exs test/characterization/port_submit.exs),
       compilers: [:elixir_make | Mix.compilers()],
       aliases: [
         quality: [

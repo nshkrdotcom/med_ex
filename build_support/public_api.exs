@@ -59,7 +59,7 @@ defmodule MedEx.Build.PublicAPI do
     MedEx.CheckpointSchedule => [new: 1, plan: 4, matches?: 2],
     MedEx.RecordingPlan => [preflight: 1],
     MedEx.Storage.EffectiveUID => [resolve: 0],
-    MedEx.Storage.RootAuthority => [request: 2, check: 3],
+    MedEx.Storage.RootAuthority => [request: 2, check: 3, trusted_directory_stat?: 3],
     MedEx.StreamWriter => [
       start_link: 1,
       push: 4,
@@ -79,7 +79,9 @@ defmodule MedEx.Build.PublicAPI do
       prepare_successor: 2,
       reconcile_terminal: 2,
       read_verified_index: 4,
-      read_verified_segment: 3
+      read_verified_segment: 3,
+      sync_directory: 1,
+      read_bounded_regular_file: 2
     ],
     MedEx.Format.Wav => [header: 4],
     MedEx.Wire.FrameV1 => [encode: 1, decode: 1, bind: 3],
@@ -105,7 +107,7 @@ defmodule MedEx.Build.PublicAPI do
     ]
   }
   @internal %{
-    MedEx.SignalFormat => [valid_modality?: 1, validate_samples: 1],
+    MedEx.SignalFormat => [valid_modality?: 1, validate_samples: 1, valid_sample_shape?: 2],
     MedEx.RecordingPlan => [valid_options?: 1],
     MedEx.Storage.EffectiveUID => [
       resolve: 2,

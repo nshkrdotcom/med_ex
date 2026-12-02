@@ -151,12 +151,34 @@ defmodule MedEx.RTC.ProviderTest do
     transports = :sys.get_state(pc) |> Map.take([:ice_pid, :dtls_transport]) |> Map.values()
     refs = for pid <- [pc | transports], do: {Process.monitor(pid), pid}
 
-    :sys.replace_state(pc, fn state ->
-      Process.flag(:trap_exit, true)
-      state
+    blocker =
+      spawn(fn ->
+        :sys.replace_state(
+          pc,
+          fn state ->
+            Process.flag(:trap_exit, true)
+
+            receive do
+              :unblock -> state
+            end
+          end,
+          :infinity
+        )
+      end)
+
+    on_exit(fn -> Process.exit(blocker, :kill) end)
+    # Wait until pc has entered the blocking callback and set trap_exit.
+    Enum.reduce_while(1..200, :ok, fn _, _ ->
+      case Process.info(pc, [:trap_exit, :current_function]) do
+        [{:trap_exit, true}, {:current_function, {__MODULE__, _, _}}] ->
+          {:halt, :ok}
+
+        _ ->
+          Process.sleep(5)
+          {:cont, :ok}
+      end
     end)
 
-    :ok = :sys.suspend(pc)
     started = now()
     assert :ok = Provider.close(peer)
     elapsed = now() - started
@@ -184,7 +206,8 @@ defmodule MedEx.RTC.ProviderTest do
 
     assert :atomics.get(peer.completion, 1) == 0
     assert {:error, {:outcome_unknown, :rtc_close_failed}} = Provider.close(peer)
-    refute_receive {:med_ex_rtc, ref, :closed} when ref == peer.ref
+    expected_ref = Provider.peer_ref(peer)
+    refute_receive {:med_ex_rtc, ^expected_ref, :closed}
   end
 
   test "a suspended Provider close uses one budget and remains unknown on repeat" do

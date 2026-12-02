@@ -173,7 +173,9 @@ defmodule MedEx.EcosystemGraphTest do
           manifest,
           "--expectations",
           expected
-        ], stderr_to_stdout: true)
+        ],
+        stderr_to_stdout: true
+      )
 
     assert status != 0
     refute String.contains?(output, "medex.sdk_source_proof.v1")

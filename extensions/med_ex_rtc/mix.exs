@@ -9,6 +9,8 @@ defmodule MedExRTC.MixProject do
       app: :med_ex_rtc,
       version: @version,
       elixir: "~> 1.20",
+      test_ignore_filters:
+        ~w(test/test_helper.exs test/characterization/lifecycle_faults.exs test/support/source_barrier.exs),
       aliases: [
         quality: [
           "format --check-formatted",

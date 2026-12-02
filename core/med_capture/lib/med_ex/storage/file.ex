@@ -1055,30 +1055,35 @@ defmodule MedEx.Storage.File do
       else: {:error, :index_identity}
   end
 
+  @doc "Sync a local directory entry table after atomic file installation."
+  @spec sync_directory(binary()) :: :ok | {:error, term()}
+  def sync_directory(dir) when is_binary(dir), do: Objects.sync_directory(dir)
+  def sync_directory(_), do: {:error, :invalid_directory}
+
+  @doc """
+  Read a bounded regular file without following symlinks and verify consistent
+  POSIX identity across the initial `lstat`, pre-read `fstat`, bounded `size + 1`
+  read, post-read `fstat`, and final pathname `lstat`.
+  """
+  @spec read_bounded_regular_file(binary(), pos_integer()) ::
+          {:ok, binary(), map()} | {:error, :invalid_regular_file}
+  def read_bounded_regular_file(path, max_bytes)
+      when is_binary(path) and is_integer(max_bytes) and max_bytes > 0,
+      do: Objects.read_bounded_regular_file(path, max_bytes)
+
+  def read_bounded_regular_file(_, _), do: {:error, :invalid_regular_file}
+
   defp read_index_bytes(path, max_bytes) do
-    with {:ok, stamp} <- index_stamp(path, max_bytes),
-         {:ok, fd} <- :file.open(path, [:raw, :binary, :read]) do
-      try do
-        with {:ok, bytes} <- :file.read(fd, stamp.size + 1),
-             true <- byte_size(bytes) == stamp.size,
-             {:ok, ^stamp} <- index_stamp(path, max_bytes) do
-          {:ok, bytes, stamp}
-        else
-          _ -> {:error, :invalid_index_file}
-        end
-      after
-        :file.close(fd)
-      end
+    case Objects.read_bounded_regular_file(path, max_bytes) do
+      {:ok, bytes, stamp} -> {:ok, bytes, stamp}
+      {:error, _} -> {:error, :invalid_index_file}
     end
   end
 
   defp index_stamp(path, max_bytes) do
-    with {:ok, %{type: :regular, size: size} = stat} <- File.lstat(path),
-         true <- size > 0 and size <= max_bytes do
-      {:ok,
-       Map.take(stat, [:size, :inode, :major_device, :minor_device, :mtime, :ctime, :uid, :mode])}
-    else
-      _ -> {:error, :invalid_index_file}
+    case Objects.regular_file_stamp(path, max_bytes) do
+      {:ok, stamp} -> {:ok, stamp}
+      {:error, _} -> {:error, :invalid_index_file}
     end
   end
 

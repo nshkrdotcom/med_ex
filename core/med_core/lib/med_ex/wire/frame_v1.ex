@@ -122,14 +122,11 @@ defmodule MedEx.Wire.FrameV1 do
        )
        when map_size(spec) == 16 and is_binary(stream_id) and is_binary(descriptor_ref) and
               is_integer(epoch) and epoch in 0..@unknown and
-              encoding in [:s16le, :s24le, :s32le] and is_integer(count) and
-              count in 1..@unknown and is_integer(bytes) and bytes in 1..@max_payload,
-       do: channel_count?(channels, 0)
+              is_integer(count) and count in 1..@unknown and
+              is_integer(bytes) and bytes in 1..@max_payload,
+       do: MedEx.SignalFormat.valid_sample_shape?(encoding, channels)
 
   defp binding_shape?(_), do: false
-  defp channel_count?([], count), do: count > 0
-  defp channel_count?([_ | tail], count) when count < 32, do: channel_count?(tail, count + 1)
-  defp channel_count?(_, _), do: false
 
   defp valid?(
          %__MODULE__{

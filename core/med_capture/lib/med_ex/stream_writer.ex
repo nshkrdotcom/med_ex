@@ -19,7 +19,7 @@ defmodule MedEx.StreamWriter do
     StreamCursor
   }
 
-  alias MedEx.Storage.{File, Records, RecoveredPrefix, Transfer, Usage}
+  alias MedEx.Storage.{File, Preflight, Records, RecoveredPrefix, Transfer, Usage}
 
   def start_link(opts), do: start_link_internal(opts, File, nil)
 
@@ -31,7 +31,7 @@ defmodule MedEx.StreamWriter do
          true <-
            local_owner?(opts[:owner]) and local_owner?(opts[:root_owner]) and
              is_binary(opts[:artifact_dir]),
-         {:ok, plan} <- RecordingPlan.preflight(opts),
+         {:ok, plan} <- Preflight.run(opts),
          {:ok, pid} <- GenServer.start_link(__MODULE__, {opts, storage, hook, plan, self()}) do
       case submitted(pid, opts[:fence], :open, Map.put(deadline, :kind, :effect)) do
         {:ok, _receipt} -> {:ok, pid}

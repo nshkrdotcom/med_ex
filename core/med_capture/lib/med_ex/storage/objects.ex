@@ -94,8 +94,8 @@ defmodule MedEx.Storage.Objects do
     end
   end
 
-  def sync_directory(dir) do
-    with {:ok, fd} <- :file.open(dir, [:raw, :read, :directory]) do
+  def sync_directory(dir) when is_binary(dir) do
+    with {:ok, fd} <- :file.open(String.to_charlist(dir), [:raw, :read, :directory]) do
       try do
         :file.sync(fd)
       after
@@ -103,6 +103,59 @@ defmodule MedEx.Storage.Objects do
       end
     end
   end
+
+  def read_bounded_regular_file(path, max_bytes, hook \\ fn _ -> :ok end)
+      when is_binary(path) and is_integer(max_bytes) and max_bytes > 0 and is_function(hook, 1) do
+    with {:ok, stamp} <- regular_file_stamp(path, max_bytes),
+         :ok <- hook.(:after_initial_lstat),
+         {:ok, fd} <- :file.open(String.to_charlist(path), [:raw, :binary, :read]) do
+      try do
+        with :ok <- hook.(:before_fstat_before),
+             {:ok, before_record} <- :file.read_file_info(fd, time: :posix),
+             true <- file_stamp(File.Stat.from_record(before_record)) == stamp,
+             :ok <- hook.(:before_read),
+             {:ok, bytes} <- :file.read(fd, stamp.size + 1),
+             true <- byte_size(bytes) == stamp.size,
+             :ok <- hook.(:after_read),
+             {:ok, after_record} <- :file.read_file_info(fd, time: :posix),
+             true <- file_stamp(File.Stat.from_record(after_record)) == stamp,
+             :ok <- hook.(:before_final_lstat),
+             {:ok, ^stamp} <- regular_file_stamp(path, max_bytes) do
+          {:ok, bytes, stamp}
+        else
+          _ -> {:error, :invalid_regular_file}
+        end
+      after
+        :file.close(fd)
+      end
+    else
+      _ -> {:error, :invalid_regular_file}
+    end
+  end
+
+  def regular_file_stamp(path, max_bytes)
+      when is_binary(path) and is_integer(max_bytes) and max_bytes > 0 do
+    with {:ok, %{type: :regular, size: size} = stat} <- File.lstat(path, time: :posix),
+         true <- size in 1..max_bytes do
+      {:ok, file_stamp(stat)}
+    else
+      _ -> {:error, :invalid_regular_file}
+    end
+  end
+
+  defp file_stamp(stat),
+    do:
+      Map.take(stat, [
+        :type,
+        :major_device,
+        :minor_device,
+        :inode,
+        :size,
+        :mode,
+        :uid,
+        :mtime,
+        :ctime
+      ])
 
   def nonce, do: :crypto.strong_rand_bytes(18) |> Base.url_encode64(padding: false)
 end

@@ -66,9 +66,23 @@ defmodule MedEx.Storage.RootAuthority do
   defp within_root?(_path, "/"), do: true
   defp within_root?(path, root), do: path == root or String.starts_with?(path, root <> "/")
 
+  @doc "Check whether a directory stat satisfies the private-endpoint or ancestor trust rules for `uid`."
+  @spec trusted_directory_stat?(term(), non_neg_integer(), :private | :ancestor) :: boolean()
+  def trusted_directory_stat?(%{type: :directory, uid: owner, mode: mode}, uid, :private)
+      when is_integer(uid) and uid >= 0 and is_integer(mode),
+      do: owner == uid and Bitwise.band(mode, 0o022) == 0
+
+  def trusted_directory_stat?(%{type: :directory, uid: owner, mode: mode}, uid, :ancestor)
+      when is_integer(uid) and uid >= 0 and is_integer(mode),
+      do:
+        owner in [0, uid] and
+          (Bitwise.band(mode, 0o022) == 0 or Bitwise.band(mode, 0o1000) != 0)
+
+  def trusted_directory_stat?(_, _, _), do: false
+
   defp trusted_root(root, uid) do
-    with {:ok, %{type: :directory, uid: ^uid, mode: mode}} <- File.lstat(root),
-         true <- Bitwise.band(mode, 0o022) == 0 do
+    with {:ok, stat} <- File.lstat(root),
+         true <- trusted_directory_stat?(stat, uid, :private) do
       :ok
     else
       _ -> {:error, :untrusted_root}
@@ -80,10 +94,10 @@ defmodule MedEx.Storage.RootAuthority do
       {:error, :enoent} ->
         check_ancestors(Path.dirname(path), uid)
 
-      {:ok, %{type: :directory, uid: owner, mode: mode}} when owner == uid or owner == 0 ->
+      {:ok, %{type: :directory, uid: owner} = stat} when owner == uid or owner == 0 ->
         # Sticky ancestors protect the owned next directory from replacement;
         # the granted root itself has the stricter ownership and mode check.
-        if Bitwise.band(mode, 0o022) == 0 or Bitwise.band(mode, 0o1000) != 0 do
+        if trusted_directory_stat?(stat, uid, :ancestor) do
           if path == "/", do: :ok, else: check_ancestors(Path.dirname(path), uid)
         else
           {:error, :untrusted_root_permissions}

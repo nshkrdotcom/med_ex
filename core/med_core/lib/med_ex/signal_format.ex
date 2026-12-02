@@ -8,6 +8,7 @@ defmodule MedEx.SignalFormat do
   alias MedEx.StreamSpec
 
   @keys [:modality, :layout, :encoding, :sample_rate, :channels]
+  @max_channels 32
   @type t :: %{
           modality: String.t(),
           layout: :interleaved,
@@ -48,9 +49,13 @@ defmodule MedEx.SignalFormat do
   def bytes_per_value(_), do: {:error, :unsupported_encoding}
 
   @doc false
+  def valid_sample_shape?(encoding, channels),
+    do: is_integer(bytes_per_value(encoding)) and bounded_channels?(channels, 0)
+
+  @doc false
   def validate_samples(%{encoding: encoding, sample_rate: rate, channels: channels}) do
     cond do
-      encoding not in [:s16le, :s24le, :s32le] -> {:error, :unsupported_encoding}
+      not is_integer(bytes_per_value(encoding)) -> {:error, :unsupported_encoding}
       not R.rational?(rate) -> {:error, :invalid_sample_rate}
       not channels?(channels) -> {:error, :invalid_channels}
       true -> :ok
@@ -61,8 +66,15 @@ defmodule MedEx.SignalFormat do
   def valid_modality?(value),
     do: R.id?(value) and Regex.match?(~r/\A[a-z][a-z0-9_.-]*:[a-z][a-z0-9_.-]*\z/, value)
 
+  defp bounded_channels?([], count), do: count > 0
+
+  defp bounded_channels?([_ | tail], count) when count < @max_channels,
+    do: bounded_channels?(tail, count + 1)
+
+  defp bounded_channels?(_, _), do: false
+
   defp channels?(xs) do
-    R.list?(xs, 32, &channel?/1) and xs != [] and
+    R.list?(xs, @max_channels, &channel?/1) and xs != [] and
       length(Enum.uniq_by(xs, & &1.id)) == length(xs)
   end
 

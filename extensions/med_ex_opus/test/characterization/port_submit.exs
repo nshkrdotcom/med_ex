@@ -28,25 +28,27 @@ defmodule MedEx.Opus.PortSubmitCharacterization do
           source,
           "-o",
           library
-        ], stderr_to_stdout: true)
+        ],
+        stderr_to_stdout: true
+      )
 
     assert code == 0, log
     assert :ok = :erl_ddll.load_driver(String.to_charlist(dir), ~c"medex_busy")
     port = Port.open({:spawn_driver, ~c"medex_busy"}, [:binary])
 
     try do
-      assert to_string(Port.control(port, 0, <<>>)) == "0"
+      assert to_string(:erlang.port_control(port, 0, <<>>)) == "0"
       payload = :binary.copy(<<7>>, 1_920)
       started = System.monotonic_time(:microsecond)
       assert Port.command(port, payload, [:nosuspend]) == false
       elapsed = System.monotonic_time(:microsecond) - started
       assert Port.info(port) != nil
-      assert to_string(Port.control(port, 2, <<>>)) == "0"
+      assert to_string(:erlang.port_control(port, 2, <<>>)) == "0"
       refute_receive {^port, {:data, _}}, 20
-      assert to_string(Port.control(port, 1, <<>>)) == "0"
+      assert to_string(:erlang.port_control(port, 1, <<>>)) == "0"
       assert Port.command(port, payload, [:nosuspend])
       assert_receive {^port, {:data, ^payload}}, 1_000
-      assert to_string(Port.control(port, 2, <<>>)) == "1"
+      assert to_string(:erlang.port_control(port, 2, <<>>)) == "1"
 
       IO.puts(
         "OPUS_BUSY_PORT " <>

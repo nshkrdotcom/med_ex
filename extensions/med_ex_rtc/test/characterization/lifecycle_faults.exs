@@ -37,12 +37,7 @@ defmodule MedEx.RTC.LifecycleFaults do
       :ok = :sys.resume(pc)
       assert_receive {:rtc_barrier, ^provider, :cleanup, cleanup, {^pc, ^cutoff}}, 1_000
 
-      :sys.replace_state(pc, fn state ->
-        Process.flag(:trap_exit, true)
-        state
-      end)
-
-      :ok = :sys.suspend(pc)
+      wedge_pc(pc)
       cleanup_start = now()
       send(provider, {:rtc_continue, cleanup})
       assert_receive {:answer_result, ^caller, result, elapsed}, 3_000
@@ -109,20 +104,17 @@ defmodule MedEx.RTC.LifecycleFaults do
       pc = :sys.get_state(peer.pid).pc
       refs = media_monitors(peer.pid, pc)
 
-      :sys.replace_state(pc, fn state ->
-        Process.flag(:trap_exit, true)
-        state
-      end)
-
-      :ok = :sys.suspend(pc)
+      wedge_pc(pc)
       SourceBarrier.arm(:withhold_down, peer.pid)
       started = now()
       assert {:error, {:outcome_unknown, :rtc_close_failed}} = Provider.close(peer)
-      assert_receive {:rtc_down_withheld, pid, ^pc, _} when pid == peer.pid
+      peer_pid = peer.pid
+      assert_receive {:rtc_down_withheld, ^peer_pid, ^pc, _}
       assert now() - started >= 2_000 and now() - started < 3_000
       observe_all(refs, 1_000)
       assert {:error, {:outcome_unknown, :rtc_close_failed}} = Provider.close(peer)
-      refute_receive {:med_ex_rtc, ref, :closed} when ref == peer.ref
+      expected_ref = Provider.peer_ref(peer)
+      refute_receive {:med_ex_rtc, ^expected_ref, :closed}
 
       SourceBarrier.record("second_wait_without_down", %{
         elapsed_ms: now() - started,
@@ -258,6 +250,36 @@ defmodule MedEx.RTC.LifecycleFaults do
     :ok = PeerConnection.set_local_description(pc, offer)
     assert_receive {:ex_webrtc, ^pc, {:ice_gathering_state_change, :complete}}, 6_000
     {pc, PeerConnection.get_local_description(pc).sdp}
+  end
+
+  defp wedge_pc(pc) do
+    blocker =
+      spawn(fn ->
+        :sys.replace_state(
+          pc,
+          fn state ->
+            Process.flag(:trap_exit, true)
+
+            receive do
+              :unblock -> state
+            end
+          end,
+          :infinity
+        )
+      end)
+
+    on_exit(fn -> Process.exit(blocker, :kill) end)
+
+    Enum.reduce_while(1..200, :ok, fn _, _ ->
+      case Process.info(pc, [:trap_exit, :current_function]) do
+        [{:trap_exit, true}, {:current_function, {__MODULE__, _, _}}] ->
+          {:halt, :ok}
+
+        _ ->
+          Process.sleep(5)
+          {:cont, :ok}
+      end
+    end)
   end
 
   defp wait_until(deadline) do
