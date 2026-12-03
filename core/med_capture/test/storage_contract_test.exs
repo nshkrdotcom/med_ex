@@ -151,7 +151,8 @@ defmodule MedEx.StateTransferFault do
 
   defp allocate(s) do
     token = make_ref()
-    path = Path.join(s.file.dir, "fault-#{System.unique_integer([:positive])}")
+    name = "fault-resource-#{System.unique_integer([:positive])}"
+    path = Path.join(Path.dirname(s.file.dir), name)
     {:ok, fd} = :file.open(path, [:raw, :write, :exclusive])
     send(s.test, {:allocated, token})
     Map.merge(s, %{token: token, fd: fd, closed: :atomics.new(1, [])})
@@ -210,7 +211,7 @@ defmodule MedEx.StorageContractTest do
     assert allocated == closed and length(Enum.uniq(closed)) == 3
   end
 
-  test "malformed open transfers ownership before validation and thrown open cleans invisible resources",
+  test "malformed open transfers ownership and thrown open cleans invisible resources",
        f do
     for mode <- [:open_bad, :open_missing, :open_missing_result, :open_malformed, :open_throw] do
       seam(mode)
@@ -222,7 +223,7 @@ defmodule MedEx.StorageContractTest do
     end
   end
 
-  test "bad receipt, malformed transfer and throw after replacing A with B retire exact resources",
+  test "invalid results after replacing the handle retire exact resources",
        f do
     for mode <- [
           :commit_bad,

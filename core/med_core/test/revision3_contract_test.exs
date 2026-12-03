@@ -46,7 +46,10 @@ defmodule MedEx.Revision3ContractTest do
 
   test "malformed native object identity is a validation error" do
     segment = %MedEx.SegmentRef{
-      key: "native.pcm",
+      fence: "lease-1",
+      chunk: 1,
+      record_offset: 1024,
+      payload_offset: 1888,
       sha256: nil,
       descriptor_ref: String.duplicate("a", 64),
       byte_size: 2,

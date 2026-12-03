@@ -12,7 +12,9 @@ import base64
 import copy
 from dataclasses import dataclass, field
 import hashlib
+import io
 import json
+import os
 from pathlib import Path
 import re
 import stat
@@ -29,6 +31,9 @@ MAX_GENERATIONS = 100_000
 MAX_SPANS = 100_000
 MAX_FRAMES = 1_000_000
 MAX_DEPTH = 32
+MAX_PAYLOAD = 262_144
+MAX_CHUNK = 16 * 1024 * 1024
+MAX_CHUNK_ORDINAL = 99_999_999
 HEX = re.compile(r"[0-9a-f]{64}\Z")
 KEY = re.compile(r"[A-Za-z0-9_.:-]+\Z")
 DECIMAL = re.compile(r"(?:0|[1-9][0-9]*)\Z")
@@ -308,10 +313,15 @@ def native_width(stream):
 
 
 def segment(value, stream):
-    exact(value, "key sha256 byte_size first_sample end_sample first_sequence next_sequence descriptor_ref config_epoch", "segment")
-    digest(value["sha256"]); require(value["key"] == value["sha256"] + ".pcm", "segment key")
+    exact(value, "fence chunk record_offset payload_offset sha256 byte_size first_sample end_sample first_sequence next_sequence descriptor_ref config_epoch", "segment")
+    digest(value["sha256"]); path_id(value["fence"])
+    uint(value["chunk"], MAX_CHUNK_ORDINAL, True)
+    start = uint(value["record_offset"], MAX_CHUNK)
+    payload = uint(value["payload_offset"], MAX_CHUNK)
+    require(84 < payload - start <= 84 + MAX_BODY, "segment physical offsets")
     require(value["descriptor_ref"] == stream["descriptor_ref"], "segment descriptor")
     size = uint(value["byte_size"], 262_144, True); config(value["config_epoch"])
+    require(payload + size + 32 <= MAX_CHUNK, "segment physical range")
     first, end = uint(value["first_sample"]), uint(value["end_sample"])
     sequence, next_sequence = uint(value["first_sequence"]), uint(value["next_sequence"])
     require(0 < next_sequence - sequence <= end - first, "segment progression")
@@ -323,21 +333,34 @@ def segment(value, stream):
 
 def predecessor(value, stream, fence, journal_id):
     if value is None: return None
-    exact(value, "prefix size receipt", "predecessor")
-    require(isinstance(value["prefix"], str) and re.fullmatch(r"[0-9a-f]{64}\.prefix", value["prefix"]), "prefix key")
-    uint(value["size"], MAX_JOURNAL, True); previous = receipt(value["receipt"])
+    exact(value, "fence journal_id chunk end_offset receipt", "predecessor")
+    path_id(value["fence"]); identifier(value["journal_id"])
+    uint(value["chunk"], MAX_CHUNK_ORDINAL, True)
+    uint(value["end_offset"], MAX_CHUNK, True); previous = receipt(value["receipt"])
+    require((previous["fence"], previous["journal_id"]) ==
+            (value["fence"], value["journal_id"]), "predecessor attempt identity")
     require((previous["stream_id"], previous["source_epoch"], previous["descriptor_ref"]) == (stream["stream_id"], stream["source_epoch"], stream["descriptor_ref"]), "predecessor stream identity")
     require(previous["fence"] != fence and previous["journal_id"] != journal_id, "predecessor distinct attempt")
     return value
 
 
+def path_id(value):
+    identifier(value)
+    require(value not in (".", "..") and not any(c in value for c in ("/", "\\", "\0")),
+            "unsafe fence path")
+    return value
+
+
 def stream_index(value):
     exact(value, "schema_version stream fence journal_id journal_generation journal_digest segments spans gaps terminal terminal_reason predecessor next_sequence next_sample", "index")
-    require(value["schema_version"] == "3", "index schema"); stream = descriptor(value["stream"])
-    identifier(value["fence"]); identifier(value["journal_id"]); identifier(value["terminal_reason"])
+    require(value["schema_version"] == "4", "index schema"); stream = descriptor(value["stream"])
+    path_id(value["fence"]); identifier(value["journal_id"]); identifier(value["terminal_reason"])
     uint(value["journal_generation"], MAX_GENERATIONS, True); digest(value["journal_digest"])
     uint(value["next_sequence"]); uint(value["next_sample"])
     require(value["terminal"] in ("finished", "interrupted", "failed"), "index terminal")
+    conflict_reasons = ("duplicate_conflict", "volatile_duplicate_conflict")
+    require((value["terminal_reason"] in conflict_reasons) == (value["terminal"] == "failed"),
+            "index terminal disposition")
     segments = collection(value["segments"], MAX_GENERATIONS, "index segments")
     spans = collection(value["spans"], MAX_SPANS, "index spans")
     gaps = collection(value["gaps"], MAX_SPANS, "index gaps")
@@ -422,7 +445,10 @@ class Budget:
     journal_bytes: int = 0
     generations: int = 0
     journals: set = field(default_factory=set)
+    journal_ids: set = field(default_factory=set)
     maximum_depth: int = 0
+    physical_bytes: int = 0
+    chunks: int = 0
 
 
 @dataclass
@@ -444,6 +470,10 @@ class History:
     generation: int = 0
     journal_digest: str = "0" * 64
     torn: bool = False
+    empty_roll: bool = False
+    chunk: int = 0
+    end_offset: int = 0
+    ancestor_receipts: list = field(default_factory=list)
 
     def receipt(self):
         return {"stream_id": self.stream["stream_id"], "source_epoch": self.stream["source_epoch"],
@@ -453,7 +483,7 @@ class History:
 
     def index(self):
         require(self.terminal is not None, "no index without actual terminal")
-        return {"schema_version": "3", "stream": self.stream, "fence": self.fence, "journal_id": self.journal_id,
+        return {"schema_version": "4", "stream": self.stream, "fence": self.fence, "journal_id": self.journal_id,
                 "journal_generation": str(self.generation), "journal_digest": self.journal_digest,
                 "segments": self.segments, "spans": self.spans, "gaps": self.gaps, "terminal": self.terminal,
                 "terminal_reason": self.reason, "predecessor": self.predecessor,
@@ -465,17 +495,25 @@ def _add_span(history, value):
     integrity_span(value, history.stream); history.spans.append(value)
 
 
-def _apply(history, record, root):
+def _apply(history, record, payload, chunk, record_offset, payload_offset):
     require(history.terminal is None, "record after terminal")
     require(isinstance(record, dict), "journal record object")
-    if record.get("type") == "chunk":
-        exact(record, "type segment frames", "chunk"); seg = segment(record["segment"], history.stream)
+    require(record.get("schema") == "medex.journal.v4", "record schema")
+    if record.get("type") == "group":
+        exact(record, "type schema first_sample end_sample first_sequence next_sequence descriptor_ref config_epoch payload_bytes payload_sha256 frames", "group")
+        seg = {key: record[key] for key in ("first_sample", "end_sample", "first_sequence",
+               "next_sequence", "descriptor_ref", "config_epoch")}
+        seg.update(fence=history.fence, chunk=str(chunk), record_offset=str(record_offset),
+                   payload_offset=str(payload_offset), byte_size=record["payload_bytes"],
+                   sha256=record["payload_sha256"])
+        segment(seg, history.stream)
         frames = collection(record["frames"], 64, "chunk frames", 1)
         require(len(history.frames) + len(frames) <= MAX_FRAMES, "aggregate frame limit")
         size = uint(seg["byte_size"], 262_144, True)
         require(history.native_bytes + size <= MAX_NATIVE, "aggregate native byte limit")
         require((uint(seg["first_sequence"]), uint(seg["first_sample"])) == (history.next_sequence, history.next_sample), "chunk start coverage")
-        path = root / seg["key"]; regular(path, 262_144, size, seg["sha256"]); data = path.read_bytes(); offset = 0
+        require(len(payload) == size and sha(payload) == seg["sha256"], "group payload commitment")
+        data = payload; offset = 0
         for frame in frames:
             exact(frame, "sequence first_sample sample_count payload_sha256 fingerprint", "frame metadata")
             sequence, first, count = uint(frame["sequence"]), uint(frame["first_sample"]), uint(frame["sample_count"], U32, True)
@@ -501,14 +539,15 @@ def _apply(history, record, root):
                                "code": "configuration_unknown", "source": "frame_header", "first_sample": seg["first_sample"],
                                "end_sample": seg["end_sample"], "event_ids": [], "record_refs": [], "context": {}})
     elif record.get("type") == "gap":
-        exact(record, "type gap", "gap record"); value = gap(record["gap"], history.stream)
+        require(not payload, "non-group payload"); exact(record, "type schema gap", "gap record"); value = gap(record["gap"], history.stream)
         require(value["id"] not in history.gap_hashes, "duplicate committed gap")
         require((uint(value["first_sequence"]), uint(value["span"]["first_sample"])) == (history.next_sequence, history.next_sample), "gap start coverage")
         history.next_sequence = uint(value["next_sequence"]); history.next_sample = uint(value["span"]["end_sample"])
         history.gaps.append(value); history.gap_hashes[value["id"]] = sha(encode(value)); _add_span(history, value["span"])
     elif record.get("type") == "terminal":
+        require(not payload, "non-group payload")
         if "conflict" in record:
-            exact(record, "type status reason conflict", "conflict terminal")
+            exact(record, "type schema status reason conflict", "conflict terminal")
             require((record["status"], record["reason"]) == ("failed", "duplicate_conflict"), "durable conflict disposition")
             value = exact(record["conflict"], "family id attempted stored", "conflict")
             identifier(value["id"]); digest(value["attempted"]); digest(value["stored"])
@@ -520,9 +559,15 @@ def _apply(history, record, root):
                                "code": "duplicate_conflict", "source": "writer_replay_comparison", "first_sample": None,
                                "end_sample": None, "event_ids": [value["id"]], "record_refs": [],
                                "context": {"identity_family": value["family"], "attempted_sha256": value["attempted"], "stored_sha256": value["stored"]}})
-        else: exact(record, "type status reason", "terminal")
+        else: exact(record, "type schema status reason", "terminal")
         require(record["status"] in ("finished", "interrupted", "failed"), "terminal status")
         identifier(record["reason"])
+        if record["status"] == "failed":
+            require(record["reason"] in ("duplicate_conflict", "volatile_duplicate_conflict"),
+                    "failed terminal requires conflict reason")
+        else:
+            require(record["reason"] not in ("duplicate_conflict", "volatile_duplicate_conflict")
+                    and "conflict" not in record, "non-failed conflict disposition")
         require(record["status"] != "finished" or history.segments, "finished without waveform evidence")
         require(record["reason"] != "duplicate_conflict" or "conflict" in record, "missing durable conflict witness")
         require(record["reason"] != "volatile_duplicate_conflict" or record["status"] == "failed", "volatile conflict disposition")
@@ -530,63 +575,264 @@ def _apply(history, record, root):
     else: raise VerificationError("unknown current record")
 
 
-def _journal(root, path, budget, depth, known=None, expected_stream=None):
+class TornTail(VerificationError):
+    """A partial structure, permissible only at the unacknowledged physical tail."""
+
+
+def _preamble(source):
+    header = source.read(128)
+    if len(header) < 128:
+        require(header[:min(4, len(header))] == b"MEH4"[:min(4, len(header))],
+                "corrupt_chunk_preamble")
+        raise TornTail("truncated chunk preamble")
+    fixed, check = header[:96], header[96:]
+    magic, ordinal, prior, size, generation, length, chunk_hash, previous = struct.unpack(
+        ">4sIIQQI32s32s", fixed)
+    require(magic == b"MEH4" and 0 < ordinal <= MAX_CHUNK_ORDINAL and
+            prior < ordinal and size <= MAX_CHUNK and generation <= MAX_GENERATIONS and
+            0 < length <= MAX_BODY, "corrupt_chunk_preamble")
+    require(hashlib.sha256(b"medex.chunk.preamble.v4\0" + fixed).digest() == check,
+            "corrupt_chunk_preamble")
+    body = source.read(length); checksum = source.read(32)
+    if len(body) != length or len(checksum) != 32:
+        raise TornTail("truncated chunk preamble")
+    require(hashlib.sha256(b"medex.chunk.preamble_body.v4\0" + header + body).digest()
+            == checksum, "corrupt_chunk_preamble")
+    metadata = exact(canonical(body, MAX_BODY), "fence journal_id stream_id", "preamble")
+    path_id(metadata["fence"]); identifier(metadata["journal_id"])
+    identifier(metadata["stream_id"])
+    return {"chunk": ordinal, "prev_chunk": prior, "prev_size": size,
+            "prev_generation": generation, "prev_chunk_sha256": chunk_hash,
+            "prev_digest": previous, "metadata": metadata, "bytes": header + body + checksum}
+
+
+def _record(source):
+    start = source.tell(); header = source.read(84)
+    if not header:
+        return None
+    if len(header) < 84:
+        require(header[:min(4, len(header))] == b"MEC4"[:min(4, len(header))],
+                "corrupt record header")
+        raise TornTail("truncated record header")
+    fixed, check = header[:52], header[52:]
+    magic, length, payload_length, generation, previous = struct.unpack(">4sIIQ32s", fixed)
+    require(magic == b"MEC4" and 0 < length <= MAX_BODY and
+            0 <= payload_length <= MAX_PAYLOAD and 0 < generation <= MAX_GENERATIONS,
+            "record header/length")
+    require(hashlib.sha256(b"medex.chunk.header.v4\0" + fixed).digest() == check,
+            "record header authentication")
+    body = source.read(length); payload = source.read(payload_length); checksum = source.read(32)
+    if len(body) != length or len(payload) != payload_length or len(checksum) != 32:
+        raise TornTail("truncated record body")
+    require(hashlib.sha256(b"medex.chunk.record.v4\0" + header + body + payload).digest()
+            == checksum, "record digest")
+    metadata = canonical(body, MAX_BODY)
+    require(isinstance(metadata, dict) and metadata.get("schema") == "medex.journal.v4",
+            "record schema")
+    return {"metadata": metadata, "payload": payload, "generation": generation,
+            "previous": previous, "digest": checksum, "record_offset": start,
+            "payload_offset": start + 84 + length, "end_offset": source.tell(),
+            "bytes": header + body + payload + checksum}
+
+
+def decode_preamble(data):
+    """Independent isolated MEH4 decoder, including exact-length validation."""
+    require(isinstance(data, bytes) and len(data) <= 160 + MAX_BODY, "preamble byte limit")
+    source = io.BytesIO(data); value = _preamble(source)
+    require(source.tell() == len(data), "preamble trailing bytes")
+    return value
+
+
+def decode_record(data, record_offset=0):
+    """Decode one MEC4; its physical position is supplied, never embedded in JSON."""
+    require(isinstance(data, bytes) and len(data) <= 116 + MAX_BODY + MAX_PAYLOAD,
+            "record byte limit")
+    source = io.BytesIO(data); value = _record(source)
+    require(value is not None and source.tell() == len(data), "record trailing bytes")
+    require(isinstance(record_offset, int) and 0 <= record_offset <= MAX_CHUNK,
+            "record offset range")
+    for key in ("record_offset", "payload_offset", "end_offset"):
+        value[key] += record_offset
+    return value
+
+
+def _directory(path):
+    require(path.is_dir() and not path.is_symlink(), "attempt directory")
+    require(path.resolve() == path.absolute(), "symlink in trusted path")
+
+
+def _stamp(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_size,
+            info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _attempt(root, budget, depth, known=None, expected_stream=None, boundary=None):
+    _directory(root)
     require(depth <= MAX_DEPTH, "predecessor depth")
-    require(path.name not in budget.journals, "duplicate/cyclic imported journal")
-    budget.journals.add(path.name); budget.maximum_depth = max(budget.maximum_depth, depth)
-    size = regular(path, MAX_JOURNAL)
-    budget.journal_bytes += size; require(budget.journal_bytes <= MAX_JOURNAL, "aggregate journal byte limit")
+    require(str(root) not in budget.journals, "duplicate/cyclic attempt")
+    budget.journals.add(str(root)); budget.maximum_depth = max(budget.maximum_depth, depth)
+    # Inventory the entire attempt. A current chunk cannot authorize a mixed
+    # obsolete layout, and a bounded predecessor cannot hide a chunk hole.
+    entries = list(root.iterdir())
+    require(len(entries) <= MAX_GENERATIONS + 3, "attempt inventory limit")
+    allowed = re.compile(r"(?:[0-9]{8}\.mec4|[0-9a-f]{64}\.index\.mej1|\.[A-Za-z0-9_-]+\.part)")
+    require(all(allowed.fullmatch(path.name) for path in entries),
+            "unsupported attempt inventory")
+    paths = sorted(path for path in entries if path.name.endswith(".mec4"))
+    require(paths and len(paths) <= MAX_GENERATIONS + 1, "chunk count/missing chunk")
+    for path in paths:
+        require(re.fullmatch(r"[0-9]{8}\.mec4", path.name) and int(path.stem) > 0,
+                "chunk filename")
+    require([int(p.stem) for p in paths] == list(range(1, len(paths) + 1)),
+            "missing or reordered chunk")
+    if boundary is not None:
+        paths = [p for p in paths if int(p.stem) <= uint(boundary["chunk"], MAX_CHUNK_ORDINAL, True)]
     history = None; generation = 1; previous = bytes(32); known_seen = known is None
-    with path.open("rb") as source:
-        while True:
-            header = source.read(80)
-            if not header: break
-            if len(header) < 80:
-                require(header[:min(4, len(header))] == b"MEJ1"[:min(4, len(header))], "torn header magic")
-                require(history is not None and history.terminal is None, "tail after terminal/missing identity")
-                history.torn = True; break
-            magic, length, gen, prior = struct.unpack(">4sIQ32s", header[:48])
-            require(magic == b"MEJ1" and length <= MAX_BODY and gen == generation and prior == previous, "journal header/length/chain")
-            require(hashlib.sha256(b"medex.header.v1\0" + header[:48]).digest() == header[48:], "journal header authentication")
-            body = source.read(length); checksum = source.read(32)
-            if len(body) != length or len(checksum) != 32:
-                require(history is not None and history.terminal is None, "torn identity/terminal tail")
-                history.torn = True; break
-            require(hashlib.sha256(b"medex.journal.v1\0" + header + body).digest() == checksum, "journal record digest")
-            record = canonical(body, MAX_BODY)
-            budget.generations += 1; require(budget.generations <= MAX_GENERATIONS, "aggregate generation limit")
-            if generation == 1:
-                exact(record, "type schema stream fence journal_id predecessor", "identity record")
-                require(record["type"] == "identity" and record["schema"] == "medex.journal.v3", "journal identity schema")
-                stream = descriptor(record["stream"]); identifier(record["fence"]); identifier(record["journal_id"])
-                require(expected_stream is None or expected_stream == stream, "import descriptor identity")
-                pred = predecessor(record["predecessor"], stream, record["fence"], record["journal_id"])
-                if pred is not None:
-                    prefix = root / pred["prefix"]
-                    regular(prefix, MAX_JOURNAL, uint(pred["size"], MAX_JOURNAL, True), pred["prefix"][:64])
-                    history = _journal(root, prefix, budget, depth + 1, pred["receipt"], stream)
-                    require(not history.torn and history.receipt() == pred["receipt"], "exact imported prefix receipt")
-                    require(history.terminal not in ("finished", "failed"), "closed predecessor disposition")
-                    history.fence = record["fence"]; history.journal_id = record["journal_id"]; history.predecessor = pred
-                    history.terminal = None; history.reason = None
+    prior_size = 0; prior_hash = bytes(32); attempt_identity = None
+    for ordinal, path in enumerate(paths, 1):
+        size = regular(path, MAX_CHUNK)
+        limit = (uint(boundary["end_offset"], MAX_CHUNK, True)
+                 if boundary is not None and ordinal == uint(boundary["chunk"]) else size)
+        require(limit <= size, "missing committed boundary")
+        final = ordinal == len(paths)
+        budget.physical_bytes += limit; budget.chunks += 1
+        require(budget.physical_bytes <= MAX_JOURNAL + MAX_NATIVE, "aggregate physical byte limit")
+        before = path.lstat()
+        require(stat.S_ISREG(before.st_mode), "regular chunk required")
+        with path.open("rb") as source:
+            require(_stamp(before) == _stamp(os.fstat(source.fileno())),
+                    "chunk changed before verification")
+            try:
+                preamble = _preamble(source)
+            except TornTail:
+                require(history is not None and history.terminal is None and final and boundary is None,
+                        "torn nonfinal/missing chunk identity")
+                history.torn = True
+                break
+            require(source.tell() <= limit, "invalid predecessor offset")
+            expected = (ordinal, ordinal - 1, prior_size, generation - 1, prior_hash, previous)
+            actual = tuple(preamble[k] for k in
+                           ("chunk", "prev_chunk", "prev_size", "prev_generation",
+                            "prev_chunk_sha256", "prev_digest"))
+            require(actual == expected, "corrupt_chunk_preamble")
+            if attempt_identity is None:
+                attempt_identity = preamble["metadata"]
+            require(preamble["metadata"] == attempt_identity, "corrupt_chunk_preamble")
+            chunk_digest = hashlib.sha256(preamble["bytes"])
+            budget.journal_bytes += len(preamble["bytes"])
+            require(budget.journal_bytes <= MAX_JOURNAL, "aggregate preamble metadata limit")
+            records = 0
+            while source.tell() < limit:
+                try:
+                    item = _record(source)
+                except TornTail:
+                    require(history is not None and history.terminal is None and final and boundary is None,
+                            "torn nonfinal/committed record")
+                    history.torn = True
+                    break
+                require(item is not None and item["end_offset"] <= limit,
+                        "invalid predecessor offset")
+                require(item["generation"] == generation and item["previous"] == previous,
+                        "record generation/hash chain")
+                record = item["metadata"]
+                budget.generations += 1
+                budget.journal_bytes += len(item["bytes"]) - len(item["payload"])
+                require(budget.generations <= MAX_GENERATIONS and budget.journal_bytes <= MAX_JOURNAL,
+                        "aggregate generation/metadata limit")
+                if generation == 1:
+                    exact(record, "type schema stream fence journal_id predecessor", "identity record")
+                    require(record["type"] == "identity" and not item["payload"], "identity record")
+                    stream = descriptor(record["stream"])
+                    path_id(record["fence"]); identifier(record["journal_id"])
+                    require(record["journal_id"] not in budget.journal_ids,
+                            "duplicate ancestor journal ID")
+                    budget.journal_ids.add(record["journal_id"])
+                    require(attempt_identity == {"fence": record["fence"],
+                            "journal_id": record["journal_id"], "stream_id": stream["stream_id"]},
+                            "corrupt_chunk_preamble")
+                    require(expected_stream is None or expected_stream == stream,
+                            "predecessor descriptor identity")
+                    pred = predecessor(record["predecessor"], stream, record["fence"], record["journal_id"])
+                    if pred is not None:
+                        ancestor = root.parent / path_id(pred["fence"])
+                        require(ancestor != root and ancestor.parent == root.parent, "predecessor root")
+                        history = _attempt(ancestor, budget, depth + 1, pred["receipt"], stream, pred)
+                        require(not history.torn and history.receipt() == pred["receipt"] and
+                                (history.chunk, history.end_offset) ==
+                                (uint(pred["chunk"]), uint(pred["end_offset"])),
+                                "exact predecessor boundary")
+                        require(history.terminal not in ("finished", "failed"), "closed predecessor disposition")
+                        history.ancestor_receipts.insert(0, history.receipt())
+                        history.fence = record["fence"]; history.journal_id = record["journal_id"]
+                        history.predecessor = pred; history.terminal = None; history.reason = None
+                        history.empty_roll = False
+                    else:
+                        history = History(stream, record["fence"], record["journal_id"], None)
                 else:
-                    history = History(stream, record["fence"], record["journal_id"], None)
-            else:
-                require(history is not None, "missing journal identity"); _apply(history, record, root)
-            history.generation = generation; history.journal_digest = checksum.hex()
-            if known is not None and generation == uint(known["journal_generation"], MAX_GENERATIONS, True):
-                require(history.receipt() == known, "known receipt mismatch/rollback"); known_seen = True
-            previous = checksum; generation += 1
-    require(history is not None, "empty journal")
-    require(known_seen, "known receipt missing/rollback")
+                    require(history is not None, "missing journal identity")
+                    _apply(history, record, item["payload"], ordinal,
+                           item["record_offset"], item["payload_offset"])
+                history.generation = generation; history.journal_digest = item["digest"].hex()
+                history.chunk = ordinal; history.end_offset = item["end_offset"]
+                if known is not None and generation == uint(known["journal_generation"], MAX_GENERATIONS, True):
+                    require(history.receipt() == known, "known receipt mismatch/rollback")
+                    known_seen = True
+                chunk_digest.update(item["bytes"])
+                previous = item["digest"]; generation += 1; records += 1
+            if records == 0:
+                require(ordinal > 1 and history is not None and history.terminal is None and
+                        final and boundary is None, "empty nonfinal/initial chunk")
+                history.empty_roll = not history.torn
+            require(_stamp(before) == _stamp(os.fstat(source.fileno())) == _stamp(path.lstat()),
+                    "chunk changed during verification")
+            if history is not None and history.terminal is not None:
+                require(final and source.tell() == limit, "bytes after terminal")
+            if history is not None and history.torn:
+                break
+            prior_size = limit; prior_hash = chunk_digest.digest()
+    require(history is not None, "missing journal identity")
+    require(known_seen, "missing_committed_record")
+    if boundary is not None:
+        require((history.chunk, history.end_offset) ==
+                (uint(boundary["chunk"]), uint(boundary["end_offset"])),
+                "invalid predecessor offset")
     return history
 
 
+def read_segment(directory, value, current_fence):
+    """Read the exact authenticated payload range, without trusting a path from JSON."""
+    root = Path(directory).absolute(); _directory(root)
+    attempt = root if value["fence"] == current_fence else root.parent / path_id(value["fence"])
+    _directory(attempt)
+    ordinal = uint(value["chunk"], MAX_CHUNK_ORDINAL, True)
+    path = attempt / f"{ordinal:08d}.mec4"
+    regular(path, MAX_CHUNK)
+    before = path.lstat()
+    require(stat.S_ISREG(before.st_mode), "regular chunk required")
+    with path.open("rb") as source:
+        require(_stamp(before) == _stamp(os.fstat(source.fileno())),
+                "segment changed before verification")
+        source.seek(uint(value["record_offset"], MAX_CHUNK)); item = _record(source)
+        require(_stamp(before) == _stamp(os.fstat(source.fileno())) == _stamp(path.lstat()),
+                "segment changed during verification")
+    require(item is not None and item["metadata"].get("type") == "group" and
+            item["payload_offset"] == uint(value["payload_offset"], MAX_CHUNK) and
+            len(item["payload"]) == uint(value["byte_size"], MAX_PAYLOAD, True) and
+            sha(item["payload"]) == value["sha256"], "segment record commitment")
+    metadata = item["metadata"]
+    exact(metadata, "type schema first_sample end_sample first_sequence next_sequence descriptor_ref config_epoch payload_bytes payload_sha256 frames", "group")
+    require(metadata["payload_bytes"] == value["byte_size"] and
+            metadata["payload_sha256"] == value["sha256"] and
+            all(metadata[key] == value[key] for key in
+                ("first_sample", "end_sample", "first_sequence", "next_sequence",
+                 "descriptor_ref", "config_epoch")), "segment metadata commitment")
+    return item["payload"]
+
+
 def verify_artifact(directory, *, known=None, require_index=True, allow_open=False, expected_index=None):
-    root = Path(directory).absolute()
-    require(root.is_dir() and not root.is_symlink(), "attempt directory")
+    root = Path(directory).absolute(); _directory(root)
     if known is not None: receipt(known)
-    budget = Budget(); history = _journal(root, root / "stream.mejournal", budget, 0, known)
+    budget = Budget(); history = _attempt(root, budget, 0, known)
     installed_digest = None
     indexes = list(root.glob("*.index.mej1"))
     if history.terminal is None:
@@ -603,18 +849,20 @@ def verify_artifact(directory, *, known=None, require_index=True, allow_open=Fal
             regular(wanted, MAX_INDEX, len(raw), installed_digest)
             require(wanted.read_bytes() == raw, "actual installed index bytes")
             stream_index(canonical(wanted.read_bytes()))
-    return {"schema": "medex.independent_verification.v3", "verified_terminal": history.terminal is not None and bool(indexes),
+    return {"schema": "medex.independent_verification.v4", "verified_terminal": history.terminal is not None and bool(indexes),
             "terminal_recorded": history.terminal is not None, "torn_tail": history.torn,
+            "uncommitted_roll": history.empty_roll, "read_only": True,
             "receipt": history.receipt(), "index_digest": installed_digest,
+            "chunk": history.chunk, "end_offset": history.end_offset,
             "native_bytes": history.native_bytes, "frame_count": len(history.frames), "span_count": len(history.spans),
             "aggregate_generations": budget.generations, "aggregate_journal_bytes": budget.journal_bytes,
-            "predecessor_depth": budget.maximum_depth}
-
+            "physical_bytes": budget.physical_bytes, "chunks": budget.chunks,
+            "predecessor_depth": budget.maximum_depth, "ancestor_receipts": history.ancestor_receipts}
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="kind", required=True)
-    artifact = sub.add_parser("artifact", help="verify current journal, objects, prefixes and terminal index")
+    artifact = sub.add_parser("artifact", help="verify revision-4 chunks, predecessor ranges and terminal index")
     artifact.add_argument("directory", type=Path); artifact.add_argument("--known-receipt", type=Path)
     artifact.add_argument("--expected-index"); artifact.add_argument("--allow-open", action="store_true")
     artifact.add_argument("--terminal-recorded", action="store_true", help="allow a recorded terminal with no installed index")

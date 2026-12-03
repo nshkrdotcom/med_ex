@@ -4,7 +4,7 @@ import argparse
 import json
 from pathlib import Path
 import sys
-from verify_artifact import VerificationError, canonical, measurement, require, verify_artifact, verify_wav
+from verify_artifact import VerificationError, canonical, measurement, require, read_segment, verify_artifact, verify_wav
 
 
 def main():
@@ -21,7 +21,7 @@ def main():
         require(len(index['stream']['channels'])==2,'non-reference multichannel profile missing')
         native=bytearray();waves=[]
         for segment in index['segments']:
-            pcm=(args.root/'attempt'/segment['key']).read_bytes();native.extend(pcm)
+            pcm=read_segment(args.root/'attempt',segment,index['fence']);native.extend(pcm)
             wav=(args.root/('segment-'+segment['first_sample']+'.wav')).read_bytes()
             value=verify_wav(wav)
             require(value['pcm_sha256']==segment['sha256'],'WAV differs from exact native bytes')
@@ -29,7 +29,7 @@ def main():
         if args.source:
             require(bytes(native)==args.source.read_bytes(),'recorded input native preservation')
         require(waves and event['metrics'],'required waveform/sparse lanes omitted')
-        print(json.dumps({'schema':'medex.installed_s9.v3','passed':True,'artifact':result,'wav_segments':len(waves),'sparse_event':event['event_id'],'source_kind':'recorded software trace; no physical device claim'},sort_keys=True))
+        print(json.dumps({'schema':'medex.installed_s9.v4','passed':True,'artifact':result,'wav_segments':len(waves),'sparse_event':event['event_id'],'source_kind':'recorded software trace; no physical device claim'},sort_keys=True))
         return 0
     except (VerificationError,OSError,ValueError,KeyError) as error:
         print('FAIL installed S9: '+str(error),file=sys.stderr);return 1

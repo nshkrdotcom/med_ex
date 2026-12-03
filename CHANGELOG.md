@@ -2,22 +2,37 @@
 
 ## [0.6.0] - 2026-12-03
 
+- Replace storage schema 3 with bounded revision-4 MEH4/MEC4 append chunks.
+  Metadata and native payload share one checkpoint append and file sync;
+  chunk preambles establish roll durability without consuming a generation.
+- Replace per-object segments and frozen predecessor copies with exact verified
+  chunk ranges and sibling fence references. Require schema-4 indexes and reject
+  obsolete storage layouts without a compatibility reader or migration.
+- Preserve API revision 3, MEX1, nine-field receipts and source fixture bytes.
+  Add quiescent same-root `retire_with_prefix/3` handoff with continuously verified
+  digests and nanosecond change stamps; changed or uncertain history scans cold.
+- Enforce identical terminal conflict rules across SDK and independent readers,
+  reserve rollover and maximum conflict closure bytes, and retain old fences
+  read-only across empty-roll crashes, retries and successor admission.
+- Add exact worked-record, real-descriptor, rollover, predecessor, durable
+  conflict and negative vectors, bounded verified playback and Elixir regressions.
+
 - Extract SignalFormat and pure observation validation; centralize recording
   planning in RecordingPlan and bind decoded frames without repeated descriptor
   hashing. Remove StreamWriter.preflight/1 and the old width helper.
 - Support strict EffectiveUID and RootAuthority helpers; distinguish immutable
   read proof from tracked writable ownership. Migrate the standalone owner.
-- Require an explicit verified-index read cap and retain exact storage formats,
-  receipts, journal recovery and bounded segment provenance checks.
+- Require an explicit verified-index read cap and retain exact current receipts,
+  chunk recovery and bounded segment provenance checks.
 - Detach staged payload slices from larger transport allocations, release
   startup-only recovered history after adoption, and use one chunk assembler
   for production and physical ENOSPC coverage.
 - Reject malformed typed values before reading their fields, and retain each
   transferred storage handle through invalid open or terminal results so
   retirement closes the resource that actually owns the effect.
-- Add independent package qualification, exact selected v3 archive provenance,
+- Add independent package qualification, exact selected archive provenance,
   shared native/relay provisioning and installed export/behavior checks.
-- Preserve six package boundaries and revision-3 wire/data contracts. New locks,
+- Preserve six package boundaries and revision-3 SDK/wire contracts. New locks,
   Weld artifacts and runtime qualification remain local release gates.
 
 All notable changes to this project will be documented in this file.

@@ -1,96 +1,30 @@
 """Independent current-format conformance; fixtures are built from byte formulas."""
 import copy
 import hashlib
-import importlib.util
 import json
 from pathlib import Path
-import shutil
 import struct
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from verify_artifact import VerificationError, canonical, descriptor, measurement, receipt, stream_index, verify_artifact, verify_mex1, verify_wav
 
 
-def encoded(value):
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+from generate_vectors import build_artifact, encoded, envelope, frame, preamble, sha, span, spec
+from verify_artifact import decode_preamble, decode_record, read_segment
 
 
-def sha(value):
-    return hashlib.sha256(value).hexdigest()
-
-
-def spec():
-    value = {
-        "schema_version": "1", "acquisition_id": "recorded-research-01",
-        "source_ref": "research:multichannel", "boot_id": "boot-01", "stream_id": "research",
-        "source_epoch": "7", "modality": "research:pressure", "encoding": "s24le",
-        "channels": [{"id": "p", "label": "Pressure µV\n", "unit": "unknown", "calibration": "unknown"}],
-        "sample_rate": ["250", "1"], "layout": "interleaved", "clock": "unknown",
-        "source_processing": [{"name": "annotation", "origin": "observed", "value": "unknown"}],
-        "capabilities": {"encodings": ["s24le"], "max_frame_samples": "100", "max_payload_bytes": "300", "replay": "durable_spool", "commands": []}
-    }
-    value["descriptor_ref"] = sha(encoded(value))
-    return value
-
-
-def span(first="1", end="2"):
-    return {"stream_id": "research", "source_epoch": "7", "code": "source_gap", "source": "recorded_source",
-            "first_sample": first, "end_sample": end, "event_ids": [], "record_refs": [], "context": {"cause": "known_loss"}}
-
-
-def envelope(generation, previous, record):
-    body = encoded(record)
-    header = struct.pack(">4sIQ32s", b"MEJ1", len(body), generation, bytes.fromhex(previous))
-    check = hashlib.sha256(b"medex.header.v1\0" + header).digest()
-    digest = hashlib.sha256(b"medex.journal.v1\0" + header + check + body).digest()
-    return header + check + body + digest, digest.hex()
-
-
-def make_artifact(root, *, predecessor=None, frame_sequence=0, first_sample=0, finish=True, gap=True, fence="fence-1"):
+def make_artifact(root, *, predecessor=None, inherited=None, frame_sequence=0, first_sample=0,
+                  finish=True, gap=True, fence="fence-1", roll=False, terminal=None,
+                  journal_id=None):
+    result = build_artifact(predecessor=predecessor, inherited=inherited,
+                            frame_sequence=frame_sequence, first_sample=first_sample,
+                            finish=finish, with_gap=gap, fence=fence, roll=roll,
+                            terminal=terminal, journal_id=journal_id)
     root.mkdir(parents=True, exist_ok=True)
-    stream = spec()
-    identity = {"type": "identity", "schema": "medex.journal.v3", "stream": stream, "fence": fence,
-                "journal_id": "journal-" + fence, "predecessor": predecessor}
-    pcm = b"\x00\x01\x80"
-    payload_hash = sha(pcm)
-    fields = {"descriptor_ref": stream["descriptor_ref"], "stream_id": stream["stream_id"],
-              "source_epoch": "7", "sequence": str(frame_sequence), "first_sample": str(first_sample),
-              "sample_count": "1", "config_epoch": "2", "payload_sha256": payload_hash}
-    fingerprint = sha(b"medex.frame.v1\0" + encoded(fields))
-    segment = {"key": payload_hash + ".pcm", "sha256": payload_hash, "byte_size": "3",
-               "first_sample": str(first_sample), "end_sample": str(first_sample + 1),
-               "first_sequence": str(frame_sequence), "next_sequence": str(frame_sequence + 1),
-               "descriptor_ref": stream["descriptor_ref"], "config_epoch": "2"}
-    frame = {key: fields[key] for key in ("sequence", "first_sample", "sample_count", "payload_sha256")}
-    frame["fingerprint"] = fingerprint
-    chunk = {"type": "chunk", "segment": segment, "frames": [frame]}
-    records = [identity, chunk]
-    gaps, spans = [], []
-    next_sample = first_sample + 1
-    if gap:
-        missing = {"id": "gap-1", "irreversible": True, "first_sequence": str(frame_sequence + 1),
-                   "next_sequence": str(frame_sequence + 1), "span": span(str(next_sample), str(next_sample + 1))}
-        gaps.append(missing); spans.append(missing["span"])
-        records.append({"type": "gap", "gap": missing}); next_sample += 1
-    if finish:
-        records.append({"type": "terminal", "status": "finished", "reason": "source_complete"})
-    journal, previous, receipts = b"", "0" * 64, []
-    for generation, record in enumerate(records, 1):
-        raw, previous = envelope(generation, previous, record); journal += raw
-        coordinate = (0, 0) if generation == 1 and predecessor is None else (frame_sequence, first_sample) if generation == 1 else (frame_sequence + 1, first_sample + 1) if generation == 2 else (frame_sequence + 1, next_sample)
-        receipts.append({"stream_id": "research", "source_epoch": "7", "descriptor_ref": stream["descriptor_ref"],
-                         "fence": fence, "journal_id": identity["journal_id"], "journal_generation": str(generation),
-                         "journal_digest": previous, "durable_sequence": str(coordinate[0]), "durable_sample": str(coordinate[1])})
-    (root / "stream.mejournal").write_bytes(journal)
-    (root / segment["key"]).write_bytes(pcm)
-    index = {"schema_version": "3", "stream": stream, "fence": fence, "journal_id": identity["journal_id"],
-             "journal_generation": str(len(records)), "journal_digest": previous, "segments": [segment],
-             "spans": spans, "gaps": gaps, "terminal": "finished", "terminal_reason": "source_complete",
-             "predecessor": predecessor, "next_sequence": str(frame_sequence + 1), "next_sample": str(next_sample)}
-    if finish and predecessor is None:
-        raw = encoded(index); (root / (sha(raw) + ".index.mej1")).write_bytes(raw)
-    return {"records": records, "receipts": receipts, "index": index, "pcm": pcm, "stream": stream}
+    for name, data in result["files"].items(): (root / name).write_bytes(data)
+    return result
 
 
 class CurrentFormatTest(unittest.TestCase):
@@ -106,10 +40,13 @@ class CurrentFormatTest(unittest.TestCase):
         self.fixture = make_artifact(self.root)
 
     def rewrite(self, records):
-        output, previous = b"", "0" * 64
+        identity = records[0]
+        output = preamble(identity["fence"], identity["journal_id"], identity["stream"]["stream_id"])
+        previous = "0" * 64
         for i, record in enumerate(records, 1):
-            raw, previous = envelope(i, previous, record); output += raw
-        (self.root / "stream.mejournal").write_bytes(output)
+            payload = self.fixture["pcm"] if record["type"] == "group" else b""
+            raw, previous = envelope(i, previous, record, payload); output += raw
+        (self.root / "00000001.mec4").write_bytes(output)
 
     def test_independent_valid_terminal_and_sample_only_gap(self):
         result = verify_artifact(self.root, known=self.fixture["receipts"][1])
@@ -121,11 +58,18 @@ class CurrentFormatTest(unittest.TestCase):
     def test_typed_index_predecessor_cannot_advance_past_terminal(self):
         index = copy.deepcopy(self.fixture["index"])
         prior = dict(self.fixture["receipts"][-1], fence="prior", journal_id="prior-journal")
-        index["predecessor"] = {"prefix": "a" * 64 + ".prefix", "size": "100", "receipt": prior}
+        index["predecessor"] = {"fence": "prior", "journal_id": "prior-journal", "chunk": "1", "end_offset": "100", "receipt": prior}
         self.assertEqual(stream_index(index), index)
         for field in ("durable_sequence", "durable_sample"):
             bad = copy.deepcopy(index); bad["predecessor"]["receipt"][field] = "999"
             with self.subTest(field=field), self.assertRaisesRegex(VerificationError, "predecessor beyond"):
+                stream_index(bad)
+
+        for fence in ('.', '..', '../escape', 'unsafe/path', 'unsafe\\path'):
+            bad = copy.deepcopy(index)
+            bad['fence'] = fence
+            with self.subTest(fence=fence), self.assertRaisesRegex(
+                    VerificationError, 'unsafe fence path'):
                 stream_index(bad)
 
     def test_typed_index_group_bound_and_segment_array_order(self):
@@ -157,29 +101,31 @@ class CurrentFormatTest(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(VerificationError): canonical(value)
 
     def test_header_length_chain_digest_and_trailing_record_corruption(self):
-        original = (self.root / "stream.mejournal").read_bytes()
+        original = (self.root / "00000001.mec4").read_bytes()
         for pos in [0, 4, 15, 22, 48, 84, len(original) - 1]:
             damaged = bytearray(original); damaged[pos] ^= 1
-            (self.root / "stream.mejournal").write_bytes(damaged)
+            (self.root / "00000001.mec4").write_bytes(damaged)
             with self.subTest(pos=pos), self.assertRaises(VerificationError): verify_artifact(self.root)
-        (self.root / "stream.mejournal").write_bytes(original + envelope(5, self.fixture["receipts"][-1]["journal_digest"], {"type": "terminal", "status": "finished", "reason": "again"})[0])
+        (self.root / "00000001.mec4").write_bytes(original + envelope(5, self.fixture["receipts"][-1]["journal_digest"], {"schema": "medex.journal.v4", "type": "terminal", "status": "finished", "reason": "again"})[0])
         with self.assertRaises(VerificationError): verify_artifact(self.root)
 
     def test_torn_tail_is_uncertain_and_never_verified_terminal(self):
-        data = (self.root / "stream.mejournal").read_bytes()
+        data = (self.root / "00000001.mec4").read_bytes()
         for trim in [1, 31, 50]:
-            (self.root / "stream.mejournal").write_bytes(data[:-trim])
+            (self.root / "00000001.mec4").write_bytes(data[:-trim])
             with self.assertRaises(VerificationError): verify_artifact(self.root)
         for p in self.root.glob("*.index.mej1"): p.unlink()
         result = verify_artifact(self.root, allow_open=True)
         self.assertTrue(result["torn_tail"]); self.assertFalse(result["verified_terminal"])
         with self.assertRaises(VerificationError): verify_artifact(self.root, known=self.fixture["receipts"][-1], allow_open=True)
 
-    def test_missing_object_and_changed_object(self):
-        p = next(self.root.glob("*.pcm")); p.unlink()
+    def test_missing_chunk_and_same_size_payload_mutation(self):
+        p = self.root / "00000001.mec4"; data = p.read_bytes(); p.unlink()
         with self.assertRaises(VerificationError): verify_artifact(self.root)
-        p.write_bytes(b"abc")
-        with self.assertRaises(VerificationError): verify_artifact(self.root)
+        damaged = bytearray(data)
+        offset = int(self.fixture["index"]["segments"][0]["payload_offset"])
+        damaged[offset] ^= 1; p.write_bytes(damaged)
+        with self.assertRaisesRegex(VerificationError, "record digest"): verify_artifact(self.root)
 
     def test_wrong_descriptor_gap_overlap_and_terminal_index_mismatch(self):
         original = self.fixture["records"]
@@ -195,18 +141,21 @@ class CurrentFormatTest(unittest.TestCase):
         known = copy.deepcopy(self.fixture["receipts"][-1]); known["accepted_sequence"] = "1"
         with self.assertRaises(VerificationError): receipt(known)
 
-    def test_imported_prefix_exact_history_and_terminal(self):
+    def test_predecessor_exact_range_and_terminal_without_history_copy(self):
         old = Path(self.temp.name) / "old"; f = make_artifact(old, finish=False, gap=False, fence="old")
-        raw = (old / "stream.mejournal").read_bytes(); key = sha(raw) + ".prefix"
         child = Path(self.temp.name) / "child"
-        prev = {"prefix": key, "size": str(len(raw)), "receipt": f["receipts"][-1]}
-        make_artifact(child, predecessor=prev, frame_sequence=1, first_sample=1, gap=False, fence="new")
-        (child / key).write_bytes(raw)
-        result = verify_artifact(child, require_index=False)
+        prev = {"fence": "old", "journal_id": "journal-old", "chunk": "1",
+                "end_offset": str(f["boundaries"][-1][1]), "receipt": f["receipts"][-1]}
+        make_artifact(child, predecessor=prev, inherited=f["index"], frame_sequence=1,
+                      first_sample=1, gap=False, fence="new")
+        result = verify_artifact(child)
         self.assertEqual(result["frame_count"], 2); self.assertEqual(result["native_bytes"], 6)
         self.assertEqual(result["predecessor_depth"], 1)
-        (child / key).write_bytes(raw[:-1])
-        with self.assertRaises(VerificationError): verify_artifact(child, require_index=False)
+        self.assertEqual(result["ancestor_receipts"], [f["receipts"][-1]])
+        self.assertEqual(len(list(child.glob("*.mec4"))), 1)
+        self.assertEqual(read_segment(child, f["index"]["segments"][0], "new"), f["pcm"])
+        (old / "00000001.mec4").unlink()
+        with self.assertRaises(VerificationError): verify_artifact(child)
 
     def test_mex1_exact_end_exclusive_and_reserved_fields(self):
         value = self.fixture["stream"]
@@ -245,6 +194,234 @@ class CurrentFormatTest(unittest.TestCase):
         self.assertEqual(measurement(event), event)
         event["receipt_time"]["extra"] = "x"
         with self.assertRaises(VerificationError): measurement(event)
+
+    def test_worked_group_exact_bytes_offsets_and_digest(self):
+        base = Path(__file__).resolve().parents[1] / "core/med_core/test/fixtures/current_format/golden"
+        raw = (base / "worked-group-v4.mec4").read_bytes()
+        expected = json.loads((base / "worked-group-v4.json").read_text())
+        item = decode_record(raw, 1024)
+        self.assertEqual(len(raw), 912)
+        self.assertEqual(item["payload_offset"], 1888)
+        self.assertEqual(item["end_offset"], 1936)
+        self.assertEqual(item["metadata"], expected["metadata"])
+        self.assertEqual(item["digest"].hex(), "795594ff41d778ff5c7809a622ad1e90691489ea623f908ddccd22852aed83e1")
+        self.assertEqual(raw[52:84].hex(), "ea0506aafe2bca482e0bccd409fb3f9a104886fd7fe68c96aeff8bb223ea167e")
+        self.assertNotIn("payload_offset", item["metadata"])
+        self.assertNotIn("record_offset", item["metadata"])
+
+    def test_every_shared_negative_vector_fails_independently(self):
+        base = Path(__file__).resolve().parents[1] / "core/med_core/test/fixtures/current_format"
+        vectors = json.loads((base / "golden_vectors.json").read_text())
+        for value in vectors["negative_vectors"]:
+            path = base / "golden" / value["path"]
+            with self.subTest(value=value), self.assertRaisesRegex(VerificationError, value["reason"]):
+                if value["kind"] == "artifact": verify_artifact(path, require_index=False)
+                elif value["kind"] == "record": decode_record(path.read_bytes())
+                else: decode_preamble(path.read_bytes())
+
+    def test_all_full_golden_artifacts_and_receipts(self):
+        base = Path(__file__).resolve().parents[1] / "core/med_core/test/fixtures/current_format"
+        expected = json.loads((base / "golden_vectors.json").read_text())["expected"]
+        for name, receipt_name in [("terminal-v4", "receipt"), ("rollover-v4", None),
+                                   ("conflict-v4", "conflict_receipt"),
+                                   ("successor-v4/f_next", "successor_receipt")]:
+            with self.subTest(name=name):
+                result = verify_artifact(base / "golden" / name)
+                self.assertTrue(result["verified_terminal"])
+                if receipt_name: self.assertEqual(result["receipt"], expected[receipt_name])
+        result = verify_artifact(base / "golden/empty-roll-v4", allow_open=True)
+        self.assertEqual(result["receipt"], expected["empty_roll_receipt"])
+        self.assertTrue(result["uncommitted_roll"])
+
+    def test_rollover_is_not_a_receipt_generation(self):
+        root = Path(self.temp.name) / "rolled"
+        fixture = make_artifact(root, roll=True)
+        result = verify_artifact(root)
+        self.assertEqual(result["aggregate_generations"], 4)
+        self.assertEqual(result["chunks"], 2)
+        self.assertEqual(result["receipt"], fixture["receipts"][-1])
+        self.assertEqual(result["chunk"], 2)
+        first = (root / "00000001.mec4").read_bytes()
+        second = (root / "00000002.mec4").read_bytes()
+        value = decode_preamble(second[:160 + struct.unpack(">I", second[28:32])[0]])
+        self.assertEqual(value["prev_chunk_sha256"].hex(), sha(first))
+        self.assertEqual(value["prev_generation"], 2)
+        self.assertEqual(value["prev_digest"].hex(), fixture["receipts"][1]["journal_digest"])
+
+    def empty_roll(self):
+        root = Path(self.temp.name) / "old"
+        fixture = make_artifact(root, finish=False, gap=False, fence="old")
+        first = (root / "00000001.mec4").read_bytes()
+        raw = preamble("old", "journal-old", "research", 2, first, 2,
+                       fixture["receipts"][-1]["journal_digest"])
+        (root / "00000002.mec4").write_bytes(raw)
+        return root, fixture, raw
+
+    def test_empty_synced_roll_then_second_recovery_keeps_exact_boundary(self):
+        root, fixture, raw = self.empty_roll()
+        before = {p.name: p.read_bytes() for p in root.iterdir()}
+        for _ in range(2):
+            result = verify_artifact(root, known=fixture["receipts"][-1], allow_open=True)
+            self.assertEqual(result["receipt"], fixture["receipts"][-1])
+            self.assertEqual((result["chunk"], result["end_offset"]), fixture["boundaries"][-1])
+            self.assertTrue(result["uncommitted_roll"]); self.assertTrue(result["read_only"])
+        self.assertEqual(before, {p.name: p.read_bytes() for p in root.iterdir()})
+        prior = {"fence": "old", "journal_id": "journal-old", "chunk": "1",
+                 "end_offset": str(fixture["boundaries"][-1][1]), "receipt": fixture["receipts"][-1]}
+        child = Path(self.temp.name) / "successor"
+        make_artifact(child, predecessor=prior, inherited=fixture["index"], frame_sequence=1,
+                      first_sample=1, fence="successor", gap=False)
+        resumed = verify_artifact(child)
+        self.assertEqual(resumed["frame_count"], 2)
+        self.assertEqual(resumed["receipt"]["journal_generation"], "3")
+        self.assertEqual(len(list(child.glob("*.mec4"))), 1)
+
+    def test_empty_roll_missing_known_generation_is_hard_failure(self):
+        root, fixture, _ = self.empty_roll()
+        known = dict(fixture["receipts"][-1], journal_generation="3")
+        with self.assertRaisesRegex(VerificationError, "missing_committed_record"):
+            verify_artifact(root, known=known, allow_open=True)
+
+    def test_truncated_roll_tail_vs_conflicting_preamble(self):
+        root, fixture, raw = self.empty_roll(); path = root / "00000002.mec4"
+        for length in (0, 3, 96, 128, len(raw) - 1):
+            path.write_bytes(raw[:length])
+            result = verify_artifact(root, allow_open=True)
+            self.assertTrue(result["torn_tail"]); self.assertEqual(result["receipt"], fixture["receipts"][-1])
+        first = (root / "00000001.mec4").read_bytes()
+        for changed in [preamble("wrong", "journal-old", "research", 2, first, 2, fixture["receipts"][-1]["journal_digest"]),
+                        preamble("old", "journal-old", "research", 2, first, 1, fixture["receipts"][-1]["journal_digest"]),
+                        raw[:-1] + bytes([raw[-1] ^ 1])]:
+            path.write_bytes(changed)
+            with self.assertRaisesRegex(VerificationError, "corrupt_chunk_preamble"):
+                verify_artifact(root, allow_open=True)
+
+    def test_terminal_status_reason_matrix(self):
+        prior = self.fixture["records"][1]["frames"][0]["fingerprint"]
+        conflict = {"family": "frame", "id": "0", "stored": prior, "attempted": sha(b"different")}
+        valid = [("finished", "done", None), ("interrupted", "shutdown", None),
+                 ("failed", "volatile_duplicate_conflict", None), ("failed", "duplicate_conflict", conflict)]
+        invalid = [("failed", "arbitrary", None), ("failed", "duplicate_conflict", None),
+                   ("finished", "duplicate_conflict", conflict), ("interrupted", "duplicate_conflict", conflict),
+                   ("finished", "volatile_duplicate_conflict", None),
+                   ("interrupted", "volatile_duplicate_conflict", None),
+                   ("failed", "volatile_duplicate_conflict", conflict),
+                   ("failed", "duplicate_conflict", dict(conflict, stored=sha(b"not committed"))),
+                   ("failed", "duplicate_conflict", dict(conflict, attempted=prior))]
+        for i, (status, reason, witness) in enumerate(valid + invalid):
+            root = Path(self.temp.name) / ("matrix-" + str(i))
+            terminal = {"status": status, "reason": reason}
+            if witness is not None: terminal["conflict"] = witness
+            fixture = make_artifact(root, gap=False, terminal=terminal)
+            with self.subTest(status=status, reason=reason, witness=witness):
+                if i < len(valid):
+                    result = verify_artifact(root)
+                    self.assertEqual(result["receipt"], fixture["receipts"][-1])
+                    if reason == "duplicate_conflict": self.assertEqual(result["span_count"], 1)
+                else:
+                    with self.assertRaises(VerificationError): verify_artifact(root)
+
+    def test_invalid_predecessor_offsets_and_unsafe_paths(self):
+        old = Path(self.temp.name) / "old"; fixture = make_artifact(old, finish=False, gap=False, fence="old")
+        original = {"fence": "old", "journal_id": "journal-old", "chunk": "1",
+                    "end_offset": str(fixture["boundaries"][-1][1]), "receipt": fixture["receipts"][-1]}
+        for i, changes in enumerate([{"end_offset": "1"}, {"end_offset": str(fixture["boundaries"][-1][1] - 1)},
+                                     {"chunk": "2"}, {"fence": "../old"}, {"journal_id": "wrong"}]):
+            root = Path(self.temp.name) / ("child-" + str(i)); bad = dict(original, **changes)
+            make_artifact(root, predecessor=bad, inherited=fixture["index"], frame_sequence=1,
+                          first_sample=1, gap=False, fence="new")
+            with self.subTest(changes=changes), self.assertRaises(VerificationError): verify_artifact(root)
+
+    def test_symlink_chunk_and_predecessor_directory_are_not_followed(self):
+        source = self.root / "00000001.mec4"; backup = self.root / "saved"
+        source.rename(backup); source.symlink_to(backup)
+        with self.assertRaises(VerificationError): verify_artifact(self.root)
+        source.unlink(); backup.rename(source)
+        old = Path(self.temp.name) / "old"; old.symlink_to(self.root, target_is_directory=True)
+        bad = {"fence": "old", "journal_id": "journal-old", "chunk": "1", "end_offset": "200",
+               "receipt": dict(self.fixture["receipts"][-1], fence="old", journal_id="journal-old")}
+        child = Path(self.temp.name) / "child"
+        make_artifact(child, predecessor=bad, frame_sequence=1, first_sample=2, fence="new")
+        with self.assertRaisesRegex(VerificationError, "attempt directory"): verify_artifact(child)
+
+    def test_unsupported_root_does_not_modify_evidence(self):
+        root = Path(self.temp.name) / "unsupported"; root.mkdir()
+        path = root / "obsolete.data"; path.write_bytes(b"MEJ1" + b"unchanged evidence")
+        before = path.read_bytes()
+        with self.assertRaisesRegex(VerificationError, "unsupported attempt inventory"):
+            verify_artifact(root)
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_duplicate_chunk_ordinals_and_nonfinal_torn_data_fail(self):
+        root = Path(self.temp.name) / "roll"; make_artifact(root, roll=True)
+        second = root / "00000002.mec4"; second.rename(root / "00000003.mec4")
+        with self.assertRaisesRegex(VerificationError, "missing or reordered"): verify_artifact(root)
+        (root / "00000003.mec4").rename(second)
+        first = root / "00000001.mec4"; first.write_bytes(first.read_bytes()[:-1])
+        with self.assertRaises(VerificationError): verify_artifact(root)
+
+    def test_predecessor_reference_can_stop_before_preserved_unpublished_tail(self):
+        old = Path(self.temp.name) / "old"; f = make_artifact(old, finish=False, gap=False, fence="old")
+        old_file = old / "00000001.mec4"
+        old_file.write_bytes(old_file.read_bytes() + b"MEC4")
+        prior = {"fence": "old", "journal_id": "journal-old", "chunk": "1",
+                 "end_offset": str(f["boundaries"][-1][1]), "receipt": f["receipts"][-1]}
+        child = Path(self.temp.name) / "child"
+        make_artifact(child, predecessor=prior, inherited=f["index"], frame_sequence=1,
+                      first_sample=1, fence="new", gap=False)
+        self.assertTrue(verify_artifact(child)["verified_terminal"])
+        self.assertTrue(old_file.read_bytes().endswith(b"MEC4"))
+
+    def test_entire_inventory_rejects_mixed_layout_and_accepts_only_current_temporaries(self):
+        for name in ('stream.mejournal', 'old.pcm', 'junk', '1.mec4', '.bad.part.extra'):
+            path = self.root / name
+            path.write_bytes(b'preserved evidence')
+            with self.subTest(name=name), self.assertRaisesRegex(
+                    VerificationError, 'unsupported attempt inventory'):
+                verify_artifact(self.root)
+            self.assertEqual(path.read_bytes(), b'preserved evidence')
+            path.unlink()
+        (self.root / '.unpublished_nonce.part').write_bytes(b'unpublished data')
+        self.assertTrue(verify_artifact(self.root)['verified_terminal'])
+
+    def test_predecessor_boundary_does_not_hide_later_chunk_hole(self):
+        old = Path(self.temp.name) / 'old'
+        fixture = make_artifact(old, finish=False, gap=False, fence='old')
+        (old / '00000003.mec4').write_bytes(b'preserved later evidence')
+        prior = {'fence': 'old', 'journal_id': 'journal-old', 'chunk': '1',
+                 'end_offset': str(fixture['boundaries'][-1][1]),
+                 'receipt': fixture['receipts'][-1]}
+        child = Path(self.temp.name) / 'child'
+        make_artifact(child, predecessor=prior, inherited=fixture['index'],
+                      frame_sequence=1, first_sample=1, fence='child', gap=False)
+        with self.assertRaisesRegex(VerificationError, 'missing or reordered chunk'):
+            verify_artifact(child)
+
+    def test_nonadjacent_ancestor_journal_ids_cannot_be_reused(self):
+        previous = None
+        inherited = None
+        for position, fence in enumerate(('first', 'middle', 'last')):
+            root = Path(self.temp.name) / fence
+            fixture = make_artifact(
+                root, predecessor=previous, inherited=inherited, frame_sequence=position,
+                first_sample=position, fence=fence, finish=False, gap=False,
+                journal_id='journal-first' if fence == 'last' else None)
+            previous = {'fence': fence, 'journal_id': fixture['receipts'][-1]['journal_id'],
+                        'chunk': '1', 'end_offset': str(fixture['boundaries'][-1][1]),
+                        'receipt': fixture['receipts'][-1]}
+            inherited = fixture['index']
+        with self.assertRaisesRegex(VerificationError, 'duplicate ancestor journal ID'):
+            verify_artifact(root, allow_open=True)
+
+    def test_empty_roll_preamble_is_charged_to_metadata_budget_immediately(self):
+        root, fixture, raw = self.empty_roll()
+        result = verify_artifact(root, allow_open=True)
+        limit = result['aggregate_journal_bytes'] - 1
+        self.assertGreater(limit, result['aggregate_journal_bytes'] - len(raw))
+        with patch('verify_artifact.MAX_JOURNAL', limit):
+            with self.assertRaisesRegex(VerificationError, 'aggregate preamble metadata limit'):
+                verify_artifact(root, allow_open=True)
+
 
 
 if __name__ == "__main__": unittest.main()

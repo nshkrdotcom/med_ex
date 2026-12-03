@@ -19,7 +19,10 @@ scaffolding and test guarantees that can fail.
 
 ## Current contracts and SDK API 3
 
-- One waveform mechanism: StreamWriter plus immutable objects, journal and index.
+- One waveform mechanism: StreamWriter plus MEH4/MEC4 append chunks and v4 indexes.
+- SDK API 3, MEX1 and nine-field receipts are independent of storage revision 4.
+- Never reintroduce old storage readers, copied predecessors or per-group PCM files.
+- Old fences are read-only; handoff uses exact verified sibling chunk boundaries.
 - Receipt is durable-only. Staged is volatile. Closed is terminal-recorded only.
 - Stage/discard/read never mutate storage. Owners schedule explicit groups.
 - Preserve distinct admission and outcome deadlines and aggregate closure reserve.

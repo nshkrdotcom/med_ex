@@ -1,124 +1,314 @@
 defmodule MedEx.Storage.Journal do
   @moduledoc false
-  alias MedEx.{CanonicalJSON, RecordingLimits, Serialization}
-  @max_record RecordingLimits.max_record_bytes()
+  alias MedEx.{CanonicalJSON, ContractRules, RecordingLimits, Serialization}
+  alias MedEx.Storage.Objects
+
+  @max_meta RecordingLimits.max_record_bytes()
+  @max_payload RecordingLimits.maximum().pending_bytes
   @max_generations RecordingLimits.maximum().generations
-  @max_bytes RecordingLimits.maximum().journal_bytes
+  @max_chunk 16_777_216
   @zero String.duplicate("0", 64)
   def zero, do: @zero
 
-  # Separately authenticate the fixed header. A corrupt length cannot turn a
-  # complete record into an apparently incomplete tail.
-  def envelope(generation, previous, record) do
-    payload = Serialization.bytes(record)
+  def chunk_name(n) when is_integer(n) and n in 1..99_999_999,
+    do: String.pad_leading(Integer.to_string(n), 8, "0") <> ".mec4"
 
-    if byte_size(payload) > @max_record or generation > @max_generations,
+  def envelope(generation, previous, record, payload \\ <<>>) do
+    metadata = Serialization.bytes(record)
+
+    unless generation in 1..@max_generations and ContractRules.digest?(previous) and
+             byte_size(metadata) in 1..@max_meta and is_binary(payload) and
+             byte_size(payload) <= @max_payload,
       do: throw({:invalid, :journal_limit})
 
     header =
-      <<"MEJ1", byte_size(payload)::32, generation::64,
+      <<"MEC4", byte_size(metadata)::32, byte_size(payload)::32, generation::64,
         Base.decode16!(previous, case: :lower)::binary>>
 
-    check = :crypto.hash(:sha256, ["medex.header.v1", 0, header])
-    digest = :crypto.hash(:sha256, ["medex.journal.v1", 0, header, check, payload])
-    {[header, check, payload, digest], Base.encode16(digest, case: :lower)}
+    check = :crypto.hash(:sha256, ["medex.chunk.header.v4", 0, header])
+    digest = :crypto.hash(:sha256, ["medex.chunk.record.v4", 0, header, check, metadata, payload])
+    {[header, check, metadata, payload, digest], hex(digest)}
   end
 
-  def fold(path, initial, apply_record, expected \\ nil) do
-    with {:ok, %{type: :regular, size: size}} when size <= @max_bytes <- File.lstat(path),
-         true <- expected_size?(size, expected),
+  def preamble(ordinal, identity, previous \\ nil) do
+    previous = previous || origin()
+    metadata = Serialization.bytes(identity)
+
+    unless ordinal in 1..99_999_999 and byte_size(metadata) in 1..@max_meta and
+             valid_identity?(Serialization.to_map(identity)),
+      do: throw({:invalid, :corrupt_chunk_preamble})
+
+    header =
+      <<"MEH4", ordinal::32, previous.ordinal::32, previous.size::64,
+        previous.generation::64, byte_size(metadata)::32,
+        Base.decode16!(previous.sha256, case: :lower)::binary,
+        Base.decode16!(previous.digest, case: :lower)::binary>>
+
+    check = :crypto.hash(:sha256, ["medex.chunk.preamble.v4", 0, header])
+    body = :crypto.hash(:sha256, ["medex.chunk.preamble_body.v4", 0, header, check, metadata])
+    IO.iodata_to_binary([header, check, metadata, body])
+  end
+
+  def origin,
+    do: %{ordinal: 0, size: 0, generation: 0, sha256: @zero, digest: @zero}
+
+  # The final chunk may be bounded at an exact predecessor record boundary.
+  # Any remaining bytes are preserved and cannot become part of that reference.
+  def fold(path, expected, initial, apply_record) do
+    with {:ok, %{type: :regular, size: size} = stat} <- File.lstat(path, time: :posix),
+         true <- size <= @max_chunk,
+         {:ok, change_stamp} <- Objects.change_stamp(path),
+         limit = Map.get(expected, :end_offset) || size,
+         true <- is_integer(limit) and limit in 0..size,
          {:ok, fd} <- :file.open(path, [:raw, :binary, :read]) do
       try do
-        hash = if is_nil(expected), do: nil, else: :crypto.hash_init(:sha256)
-        scan(fd, 1, @zero, 0, initial, apply_record, hash, expected)
+        with {:ok, record} <- :file.read_file_info(fd, time: :posix),
+             true <-
+               Objects.file_stamp(File.Stat.from_record(record)) == Objects.file_stamp(stat),
+             result <- read_preamble(fd, expected, limit),
+             {:ok, acc, info} <-
+               fold_preamble(result, fd, expected, initial, apply_record, limit),
+             {:ok, after_record} <- :file.read_file_info(fd, time: :posix),
+             true <-
+               Objects.file_stamp(File.Stat.from_record(after_record)) ==
+                 Objects.file_stamp(stat),
+             {:ok, after_stat} <- File.lstat(path, time: :posix),
+             true <- Objects.file_stamp(after_stat) == Objects.file_stamp(stat),
+             {:ok, ^change_stamp} <- Objects.change_stamp(path) do
+          info =
+            info
+            |> Map.put(:stamp, Objects.file_stamp(stat))
+            |> Map.put(:change_stamp, change_stamp)
+
+          {:ok, acc, info}
+        else
+          false -> {:error, :chunk_changed_during_read}
+          error -> error
+        end
       after
         :file.close(fd)
       end
     else
-      {:error, reason} -> {:error, reason}
-      _ -> {:error, :invalid_journal_file}
+      false -> {:error, :invalid_chunk_file}
+      {:error, _} = error -> error
+      _ -> {:error, :invalid_chunk_file}
     end
   end
 
-  defp expected_size?(_, nil), do: true
-  defp expected_size?(size, {size, _}), do: true
-  defp expected_size?(_, _), do: false
-  defp update_hash(nil, _), do: nil
-  defp update_hash(hash, bytes), do: :crypto.hash_update(hash, bytes)
-  defp finish(acc, pos, torn, _, nil), do: {:ok, acc, pos, torn}
-
-  defp finish(acc, size, false, hash, {size, expected}) do
-    actual = :crypto.hash_final(hash) |> Base.encode16(case: :lower)
-    if actual == expected, do: {:ok, acc, size, false}, else: {:error, :object_digest}
+  defp fold_preamble({:torn, bytes}, _, expected, initial, _, _) do
+    if expected.allow_torn and is_nil(Map.get(expected, :end_offset)) do
+      {:ok, initial, %{torn_preamble: true, torn_tail: true, bytes: byte_size(bytes)}}
+    else
+      {:error, :corrupt_chunk_preamble}
+    end
   end
 
-  defp finish(_, _, _, _, _), do: {:error, :invalid_frozen_prefix}
+  defp fold_preamble({:ok, metadata, bytes}, fd, expected, initial, apply_record, limit) do
+    previous = expected.previous || origin()
+    hash = :crypto.hash_update(:crypto.hash_init(:sha256), bytes)
+    size = byte_size(bytes)
 
-  defp scan(fd, gen, prev, pos, acc, apply_record, hash, expected) do
-    case :file.read(fd, 80) do
+    context = %{
+      ordinal: expected.ordinal,
+      identity: metadata,
+      preamble_bytes: size,
+      allow_torn: expected.allow_torn and is_nil(Map.get(expected, :end_offset)),
+      limit: limit,
+      empty: true
+    }
+
+    scan(fd, previous.generation + 1, previous.digest, size, initial, apply_record, hash, context)
+  end
+
+  defp fold_preamble(error, _, _, _, _, _), do: error
+
+  defp read_preamble(fd, expected, limit) do
+    case read(fd, 128, limit) do
       :eof ->
-        finish(acc, pos, false, hash, expected)
+        {:torn, <<>>}
 
-      {:ok, short} when byte_size(short) < 80 ->
-        # Only a final, incomplete envelope is recoverable.
-        n = min(4, byte_size(short))
+      {:ok, short} when byte_size(short) < 128 ->
+        if magic_prefix?(short, "MEH4"),
+          do: {:torn, short},
+          else: {:error, :corrupt_chunk_preamble}
 
-        if binary_part(short, 0, n) == binary_part("MEJ1", 0, n),
-          do: finish(acc, pos, true, hash, expected),
-          else: {:error, :journal_magic}
-
-      {:ok,
-       <<"MEJ1", length::32, ^gen::64, previous::binary-size(32), check::binary-size(32)>> =
-           header}
-      when length <= @max_record and gen <= @max_generations ->
-        fields = binary_part(header, 0, 48)
-
-        with true <- Base.encode16(previous, case: :lower) == prev,
-             true <- :crypto.hash(:sha256, ["medex.header.v1", 0, fields]) == check do
-          scan_payload(fd, gen, pos, acc, apply_record, {header, length}, hash, expected)
-        else
-          false -> {:error, :journal_chain}
-        end
-
-      {:ok, _} ->
-        {:error, :journal_header}
+      {:ok, <<header::binary-size(96), check::binary-size(32)>>} ->
+        decode_preamble(fd, header, check, expected, limit)
 
       error ->
         error
     end
   end
 
-  defp scan_payload(fd, gen, pos, acc, apply_record, {header, length}, hash, expected) do
-    case :file.read(fd, length + 32) do
+  defp decode_preamble(
+         fd,
+         <<"MEH4", ordinal::32, previous_ordinal::32, previous_size::64, generation::64,
+           length::32, sha::binary-size(32), digest::binary-size(32)>> = header,
+         check,
+         expected,
+         limit
+       ) do
+    previous = expected.previous || origin()
+
+    with true <- :crypto.hash(:sha256, ["medex.chunk.preamble.v4", 0, header]) == check,
+         true <- length in 1..@max_meta and ordinal == expected.ordinal,
+         true <-
+           {previous_ordinal, previous_size, generation, hex(sha), hex(digest)} ==
+             {previous.ordinal, previous.size, previous.generation, previous.sha256,
+              previous.digest} do
+      case read(fd, length + 32, limit - 128) do
+        {:ok, <<metadata::binary-size(^length), checksum::binary-size(32)>>} ->
+          with true <-
+                 :crypto.hash(:sha256, [
+                   "medex.chunk.preamble_body.v4", 0, header, check, metadata
+                 ]) == checksum,
+               {:ok, identity} <- CanonicalJSON.decode(metadata),
+               true <-
+                 valid_identity?(identity) and identity_matches?(identity, expected.identity),
+               true <- Serialization.bytes(identity) == metadata do
+            {:ok, identity, <<header::binary, check::binary, metadata::binary, checksum::binary>>}
+          else
+            _ -> {:error, :corrupt_chunk_preamble}
+          end
+
+        :eof ->
+          {:torn, <<header::binary, check::binary>>}
+
+        {:ok, short} ->
+          {:torn, <<header::binary, check::binary, short::binary>>}
+
+        error ->
+          error
+      end
+    else
+      _ -> {:error, :corrupt_chunk_preamble}
+    end
+  end
+
+  defp decode_preamble(_, _, _, _, _), do: {:error, :corrupt_chunk_preamble}
+
+  defp valid_identity?(%{"fence" => fence, "journal_id" => id, "stream_id" => stream} = value)
+       when map_size(value) == 3,
+       do: ContractRules.path_id?(fence) and ContractRules.id?(id) and ContractRules.id?(stream)
+
+  defp valid_identity?(_), do: false
+
+  defp identity_matches?(actual, expected) do
+    Enum.all?(expected, fn {key, value} ->
+      is_nil(value) or actual[to_string(key)] == value
+    end)
+  end
+
+  defp scan(fd, gen, previous, pos, acc, apply_record, hash, context) do
+    case read(fd, 84, context.limit - pos) do
       :eof ->
-        finish(acc, pos, true, hash, expected)
+        finish(acc, gen - 1, previous, pos, false, hash, context)
 
-      {:ok, tail} when byte_size(tail) < length + 32 ->
-        finish(acc, pos, true, hash, expected)
+      {:ok, short} when byte_size(short) < 84 ->
+        if magic_prefix?(short, "MEC4") and context.allow_torn,
+          do: finish(acc, gen - 1, previous, pos, true, hash, context),
+          else: {:error, :journal_header}
 
-      {:ok, <<payload::binary-size(^length), digest::binary-size(32)>>} ->
-        hex = Base.encode16(digest, case: :lower)
+      {:ok, <<header::binary-size(52), check::binary-size(32)>>} ->
+        with <<"MEC4", meta_len::32, payload_len::32, ^gen::64, raw_previous::binary-size(32)>> <-
+               header,
+             true <- gen in 1..@max_generations and hex(raw_previous) == previous,
+             true <- :crypto.hash(:sha256, ["medex.chunk.header.v4", 0, header]) == check,
+             true <- meta_len in 1..@max_meta and payload_len <= @max_payload do
+          scan_record(
+            fd, gen, previous, pos, acc, apply_record, hash, context,
+            {header, check, meta_len, payload_len}
+          )
+        else
+          _ -> {:error, :journal_header}
+        end
 
-        with true <- :crypto.hash(:sha256, ["medex.journal.v1", 0, header, payload]) == digest,
-             {:ok, record} <- CanonicalJSON.decode(payload),
-             {:ok, next} <- apply_record.(record, gen, hex, acc) do
+      error ->
+        error
+    end
+  end
+
+  defp scan_record(
+         fd, gen, previous, pos, acc, fun, hash, context,
+         {header, check, meta_len, payload_len}
+       ) do
+    length = meta_len + payload_len + 32
+
+    case read(fd, length, context.limit - pos - 84) do
+      {:ok,
+       <<metadata::binary-size(^meta_len), payload::binary-size(^payload_len),
+         digest::binary-size(32)>>} ->
+        with true <-
+               :crypto.hash(:sha256, [
+                 "medex.chunk.record.v4", 0, header, check, metadata, payload
+               ]) == digest,
+             {:ok, record} <- CanonicalJSON.decode(metadata),
+             true <- Serialization.bytes(record) == metadata,
+             true <-
+               (record["type"] == "group" and payload_len > 0) or
+                 (record["type"] != "group" and payload_len == 0),
+             position = %{
+               fence: context.identity["fence"],
+               chunk: context.ordinal,
+               record_offset: pos,
+               payload_offset: pos + 84 + meta_len,
+               payload: payload,
+               preamble: context.identity,
+               metadata_bytes: meta_len,
+               encoded_bytes: 116 + meta_len + payload_len
+             },
+             {:ok, next} <- fun.(record, gen, hex(digest), position, acc) do
           scan(
-            fd,
-            gen + 1,
-            hex,
-            pos + 112 + length,
-            next,
-            apply_record,
-            update_hash(hash, [header, payload, digest]),
-            expected
+            fd, gen + 1, hex(digest), pos + 116 + meta_len + payload_len, next, fun,
+            :crypto.hash_update(hash, [header, check, metadata, payload, digest]),
+            %{context | empty: false}
           )
         else
           false -> {:error, :journal_digest}
           error -> error
         end
 
+      :eof ->
+        incomplete_record(acc, gen, previous, pos, hash, context)
+
+      {:ok, _short} ->
+        incomplete_record(acc, gen, previous, pos, hash, context)
+
       error ->
         error
     end
   end
+
+  defp incomplete_record(acc, gen, previous, pos, hash, context) do
+    if context.allow_torn,
+      do: finish(acc, gen - 1, previous, pos, true, hash, context),
+      else: {:error, :missing_committed_record}
+  end
+
+  defp finish(acc, generation, digest, pos, torn, hash, context) do
+    {:ok, acc,
+     %{
+       ordinal: context.ordinal,
+       size: pos,
+       end_offset: pos,
+       generation: generation,
+       digest: digest,
+       sha256: hex(:crypto.hash_final(hash)),
+       torn_tail: torn,
+       torn_preamble: false,
+       empty: context.empty,
+       preamble_bytes: context.preamble_bytes,
+       identity: context.identity
+     }}
+  end
+
+  defp read(_, _, left) when left <= 0, do: :eof
+  defp read(fd, wanted, left), do: :file.read(fd, min(wanted, left))
+
+  defp magic_prefix?(bytes, magic) do
+    count = min(byte_size(bytes), byte_size(magic))
+    binary_part(bytes, 0, count) == binary_part(magic, 0, count)
+  end
+
+  defp hex(bytes), do: Base.encode16(bytes, case: :lower)
 end

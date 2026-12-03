@@ -2,7 +2,7 @@
 
 This specification defines the current MedEx 0.6.0 binary and typed formats for
 implementers of independent read-only verifiers. API revision 3, journal identity
-`medex.journal.v3` and `StreamIndex` schema `3` are distinct from the unchanged
+`medex.journal.v4` and `StreamIndex` schema `4` are distinct from the unchanged
 MEX1 wire version. Reject unsupported schemas; there is no compatibility decoder,
 conversion or migration.
 
@@ -30,7 +30,8 @@ noncanonical alternative encodings, numeric primitives, invalid UTF-8 and
 more than 16 nested containers before allocating decoded values. Bound each
 array to 100,000 entries in the same lexical prescan; quoted delimiters and
 escaped quotes do not alter depth or cardinality. Typed collections may impose
-smaller limits. Record bodies are at most 65,424 bytes; encoded indexes at
+smaller limits. Record metadata is at most 65,424 bytes, separate from its native payload;
+encoded indexes are at
 most 268,435,456 bytes.
 
 A normal identifier is a nonempty UTF-8 string of at most 256 bytes. Digests
@@ -155,90 +156,220 @@ canonical map of exactly `descriptor_ref`, `stream_id`, `source_epoch`,
 Configuration unknown is the string `"unknown"`; other numbers are canonical
 strings. This digest differs from the transport packet hash.
 
-## MEJ1 journal and immutable objects
+## Revision-4 append chunks
 
-The current attempt journal is `stream.mejournal`. PCM objects are
-`<sha256>.pcm` directly in that trusted attempt directory. Frozen imported
-journals are `<sha256>.prefix`; installed indexes are `<sha256>.index.mej1`.
-The object name is the SHA-256 of the exact complete file bytes.
+An attempt contains consecutive `00000001.mec4` through `99999999.mec4` chunk
+names and, after terminal reconciliation, one `<sha256>.index.mej1` index.
+A fresh fence has a distinct journal ID. Its first chunk begins with a `MEH4`
+preamble and generation-1 `MEC4` identity. Old fences are strictly read-only:
+all further recording uses a fresh successor fence in a sibling directory.
+A trusted host validates the entire root and stream namespace before resolving
+any predecessor or segment. Path identifiers are ordinary identifiers excluding
+`.`, `..`, slash, backslash and NUL. A reference never supplies an absolute path.
 
-Each envelope consists of:
+Each chunk is bounded by a selected `chunk_bytes`, at most 16,777,216 bytes.
+Records never cross chunk boundaries. Metadata and payload have separate limits:
+1–65,424 canonical metadata bytes and 0–262,144 payload bytes. The maximum
+encoded record is 327,684 bytes. Preflight requires the selected chunk size to
+fit its preamble and the largest supported record and closure reservation.
 
-1. Fixed header: `MEJ1` (4 bytes), body size (u32 big endian), generation
-   (u64 big endian, starts at 1), previous raw digest (32 bytes, initial zeros).
-2. Header check: SHA-256(`medex.header.v1` + NUL + fixed header), 32 bytes.
-3. Exact canonical body, at most 65,424 bytes.
-4. Record digest: SHA-256(`medex.journal.v1` + NUL + fixed header + header check
-   + body), 32 bytes. Envelope overhead is 112 bytes.
+### MEH4 chunk preamble
 
-The hash domains remain v1. The first record has exactly `type="identity"`,
-`schema="medex.journal.v3"`, `stream` (complete descriptor), `fence`,
-`journal_id`, `predecessor`. Predecessor is null or exactly `prefix`, `size`
-(positive canonical decimal), `receipt` (the nine-field map). Verify its actual
-file length/digest, full imported chain/objects and exact ending receipt. Its
-stream is identical and fence/journal differ. Finished or failed prefixes
-cannot continue; an interrupted prefix may continue under host authority.
+All integers are unsigned big endian. The preamble is not a journal generation
+and consumes no source coordinates. It consists of the following 96-byte header,
+a 32-byte header checksum, canonical metadata, and a 32-byte body checksum.
 
-A chunk has exactly `type="chunk"`, `segment`, `frames`. Segment has exactly
-`key`, `sha256`, `byte_size`, `first_sample`, `end_sample`, `first_sequence`,
-`next_sequence`, `descriptor_ref`, `config_epoch`. A chunk contains 1–64 frame
-metadata entries and ≤262,144 native bytes, subject to the canonical record
-limit. Each metadata entry has exactly `sequence`, `first_sample`,
-`sample_count`, `payload_sha256`, `fingerprint`. Slice the object by declared
-width and sample count; verify exact exhaustion, per-frame digest/fingerprint,
-contiguous sample and sequence positions and homogeneous configuration.
-Unknown configuration creates a `configuration_unknown` span from
-`frame_header` over the chunk's full sample interval.
+| Offset | Bytes | Field |
+|---:|---:|---|
+| 0 | 4 | ASCII `MEH4` |
+| 4 | 4 | Chunk ordinal, 1–99,999,999 |
+| 8 | 4 | Previous chunk ordinal; zero in chunk 1 |
+| 12 | 8 | Exact previous chunk byte size; zero in chunk 1 |
+| 20 | 8 | Last previous journal generation; zero in chunk 1 |
+| 28 | 4 | Canonical metadata length |
+| 32 | 32 | SHA-256 of complete previous chunk bytes; all zero in chunk 1 |
+| 64 | 32 | Last previous MEC4 record digest; all zero in chunk 1 |
+| 96 | 32 | Header checksum |
+| 128 | M | Metadata with exactly `fence`, `journal_id`, `stream_id` |
+| 128+M | 32 | Body checksum |
 
-A gap record has exactly `type="gap"`, `gap`. There is no synthetic PCM fill.
-A terminal has `type="terminal"`, `status` (`finished`, `interrupted`, `failed`),
-`reason`. Durable duplicate conflict adds exactly `conflict` with `family`
-(`frame` or `gap`), `id`, `attempted`, `stored`: the stored fingerprint must
-match prior durable history and differ from the attempted fingerprint. Its
-integrity span refers to that operation ID, with source
-`writer_replay_comparison` and context `identity_family`, `attempted_sha256`,
-`stored_sha256`. A `volatile_duplicate_conflict` failed terminal has no false
-stored witness. Finished evidence requires at least one real waveform segment.
+The header checksum is SHA-256 of ASCII `medex.chunk.preamble.v4`, one NUL,
+and the fixed 96-byte header. The body checksum is SHA-256 of ASCII
+`medex.chunk.preamble_body.v4`, one NUL, the fixed header, its checksum and the
+exact metadata bytes. Total preamble size is `160 + M`. Every field must match
+the attempt identity and the exact verified preceding chunk. The preamble
+cannot independently advance a public receipt.
+
+### MEC4 record envelope
+
+| Relative offset | Bytes | Field |
+|---:|---:|---|
+| 0 | 4 | ASCII `MEC4` |
+| 4 | 4 | Canonical metadata length M |
+| 8 | 4 | Native payload length P |
+| 12 | 8 | Attempt-local generation, starting at 1 |
+| 20 | 32 | Previous raw record digest; all zero for generation 1 |
+| 52 | 32 | Header checksum |
+| 84 | M | Canonical metadata |
+| 84+M | P | Exact native waveform bytes |
+| 84+M+P | 32 | Record checksum |
+
+Header checksum is SHA-256 of ASCII `medex.chunk.header.v4`, one NUL, and the
+fixed 52-byte header. Record checksum is SHA-256 of ASCII
+`medex.chunk.record.v4`, one NUL, fixed header, header checksum, metadata and
+payload. Its lowercase hex is `Receipt.journal_digest`. Overhead is exactly
+116 bytes. Generations and preceding record digests continue across rolls;
+only each new attempt restarts at generation 1 and the all-zero digest.
+
+Every metadata object includes `schema="medex.journal.v4"` and one of these
+exact record shapes. No additional keys or numeric JSON primitives are allowed.
+
+| Type | Additional exact keys | Payload |
+|---|---|---|
+| `identity` | `stream`, `fence`, `journal_id`, `predecessor` | Empty |
+| `group` | `first_sample`, `end_sample`, `first_sequence`, `next_sequence`, `descriptor_ref`, `config_epoch`, `payload_bytes`, `payload_sha256`, `frames` | Positive, equal to `payload_bytes` |
+| `gap` | `gap` | Empty |
+| `terminal` | `status`, `reason`, and `conflict` only as specified below | Empty |
+
+Identity occurs exactly once, at generation 1, and binds the complete validated
+stream descriptor. Predecessor is null or exactly `fence`, `journal_id`, `chunk`,
+`end_offset`, `receipt`. Chunk and end offset are canonical decimal strings;
+the receipt has the nine fields above and exactly matches that fence/journal.
+Resolve its validated fence as a sibling of this attempt, verify its complete
+ancestor chain up to the exact referenced record boundary, and match its actual
+ending receipt. A distinct fence and journal ID are mandatory. Reject cycles,
+duplicate journal identities, missing ancestors and finished/failed predecessors.
+An interrupted predecessor can continue under host authority. Bytes past the
+referenced boundary remain preserved and confer no authority on the successor.
+No predecessor data is copied or linked into the new attempt.
+
+A group contains 1–64 frames and homogeneous configuration. Each frame entry has
+exactly `sequence`, `first_sample`, `sample_count`, `payload_sha256`, `fingerprint`.
+Slice the inline payload using the descriptor width and sample count, verifying
+exact exhaustion, each payload hash and fingerprint, and contiguous source
+coordinates. Group payload hash commits the concatenation. Unknown configuration
+creates one `configuration_unknown` span from `frame_header` over that group's
+sample interval. Gaps have no synthetic PCM fill.
+
+Physical offsets never appear in group metadata. A verified record derives a
+`SegmentRef` with exactly these twelve fields:
+
+```
+fence chunk record_offset payload_offset byte_size sha256 first_sample
+end_sample first_sequence next_sequence descriptor_ref config_epoch
+```
+
+`record_offset` addresses its MEC4 header, `payload_offset = record_offset +
+84 + M`, `byte_size = P`, and `sha256 = payload_sha256`. Offsets and payload
+must fit the bounded chunk; logical coordinates and descriptor/configuration
+must match the verified group. The index uses these references for bounded
+range reads and verifies the actual returned bytes against the payload hash.
+
+### Terminal disposition
+
+| Status | Reason | Conflict field | Required evidence |
+|---|---|---|---|
+| `finished` | Valid identifier excluding both conflict reasons | Forbidden | At least one committed waveform segment |
+| `interrupted` | Valid identifier excluding both conflict reasons | Forbidden | Zero or more waveform segments |
+| `failed` | `volatile_duplicate_conflict` | Forbidden | Conflict against staged-only data |
+| `failed` | `duplicate_conflict` | Required | Exact committed fingerprint witness |
+
+All other failed reasons are invalid. A durable conflict map has exactly `family`
+(`frame` or `gap`), `id`, `attempted`, `stored`; both digests are lowercase
+SHA-256, differ, and `stored` equals the verified prior operation fingerprint.
+Its `duplicate_conflict` span refers to that operation ID, uses source
+`writer_replay_comparison`, and has context `identity_family`,
+`attempted_sha256`, `stored_sha256`. It invents no sample interval.
 No record is legal after any terminal.
 
-A complete wrong magic/header/check/length/chain/body/digest is corruption.
-Only incomplete EOF with a matching magic prefix, or an authenticated fixed
-header followed by incomplete body/digest, can be an uncertain torn tail.
-Never truncate to hide corruption. A known receipt beyond that recovered prefix
-is rollback. A read-only scan does not prove surviving unknown writes were
-synced: `confirm_prefix` performs required object/directory and journal barriers.
-Orphan objects and temporaries are not evidence.
+### Publication, rolling and recovery
+
+Build the complete record before physical admission. An ordinary checkpoint
+appends metadata and payload together, checks the exact resulting offset and
+syncs that same file before returning its receipt. On a roll, seal the preceding
+chunk's exact digest/length, exclusively create the next chunk, write and sync
+its preamble, and sync the directory before the first record in that chunk can
+be acknowledged. Only the following MEC4 append advances generation or source
+coordinates. The selected supported barrier is file sync; no datasync equivalence
+is assumed. An uncertain write or failed barrier retires the attempt without
+truncating evidence.
+
+Validate complete fixed headers, checksums and bounds before allocating bodies.
+A complete wrong magic/header/checksum/length/chain/body is corruption. Only an
+incomplete final physical tail with a matching magic prefix, or an authenticated
+header followed by an incomplete body/checksum, can be torn. An empty complete
+rolled preamble must still exactly match the preceding chunk. With no known
+receipt beyond it, report the preceding chunk's receipt and end offset, mark the
+tail uncommitted, and require a fresh successor fence. A truncated final rolled
+preamble has that same receipt rule. A complete conflicting preamble is
+`corrupt_chunk_preamble`; a known generation absent beyond an empty/torn roll is
+`missing_committed_record`. Never reuse that old fence or truncate its files.
+
+Read-only recovery does not prove surviving uncertain bytes were synced.
+`confirm_prefix` reestablishes the required chunk and directory barriers. A
+quiescent `retire_with_prefix` result from the same root incarnation can reuse
+its continuously maintained digest and verified record view. Reuse validates the
+exact receipt, complete chunk set, current boundary, inode identity and
+nanosecond modification/change stamps. Size alone is insufficient. Root restart,
+changed bytes, changed namespace, a stale token or an uncertain tail forces cold
+validation. The warm path does not reread, link or sync historical waveform
+payloads. Unsupported storage layouts and schemas are rejected without mutation.
+
+### Worked two-frame vector
+
+`golden/worked-group-v4.mec4` is an isolated 912-byte encoding, independently
+reproduced from `worked-group-v4.json`. With record offset 1,024, generation 2,
+780 metadata bytes and 16 native bytes, the fixed header occupies `[1024,1076)`,
+header checksum `[1076,1108)`, metadata `[1108,1888)`, payload `[1888,1904)`, and
+record checksum `[1904,1936)`. Thus the derived payload offset is 1,888.
+
+| Commitment | SHA-256 |
+|---|---|
+| Descriptor label | `6ab55a23a96d6c65f0605bfffcdc4ac56f10545a418698a5add38029cde356ad` |
+| Previous record label | `9135e7ebfebecba0afa8091073def7a39451247eeb95e6d080ef04623122e01d` |
+| Group payload | `e3fd6a0a483c5b121ce5f2ca94a5a3b5115f6a02a4605cd7c903f9b76f3ec7db` |
+| Header checksum | `ea0506aafe2bca482e0bccd409fb3f9a104886fd7fe68c96aeff8bb223ea167e` |
+| Record checksum | `795594ff41d778ff5c7809a622ad1e90691489ea623f908ddccd22852aed83e1` |
+
+These label-derived identities do not constitute a complete artifact. Separate
+`terminal-v4`, `rollover-v4`, `empty-roll-v4`, `conflict-v4` and `successor-v4`
+fixtures use real descriptors, valid preambles and generation-1 identity records.
+The shared negative corpus includes bad headers/lengths/payloads and a failed
+terminal with an arbitrary reason. Elixir, Python and JavaScript consume the
+same golden bytes; unaffected MEX1 and receipt vectors retain their exact bytes.
 
 ## Index and aggregate limits
 
-An index is the exact deterministic canonical projection of terminal history,
-with `schema_version="3"`, `stream`, `fence`, `journal_id`,
-`journal_generation`, `journal_digest`, `segments`, `spans`, `gaps`, `terminal`,
-`terminal_reason`, `predecessor`, `next_sequence`, `next_sample`. It includes
-imported coverage, the current identity and the current predecessor reference.
-Index parsing is structural. Independent terminal verification compares the
-entire projection to the actual installed bytes and content-addressed name.
-An unterminated journal has no terminal index.
+An index is the deterministic canonical projection of terminal history with
+`schema_version="4"`, `stream`, `fence`, `journal_id`, `journal_generation`,
+`journal_digest`, `segments`, `spans`, `gaps`, `terminal`, `terminal_reason`,
+`predecessor`, `next_sequence`, `next_sample`. It includes imported coverage and
+the current identity and predecessor. Independent terminal verification compares
+the entire projection with the actual installed bytes and content-addressed name.
+An unterminated attempt has no terminal index. Parsing proves structure only.
 
-The segment array preserves source order; a segment cannot move either cursor
-backward, and contiguous sample ranges also have contiguous sequence ranges.
-Each segment contains at most 64 frames. Native-byte and frame totals are
-bounded across the entire array. Sorted segment/gap ranges cover exactly from
-zero to the terminal sample/sequence cursors, without holes or overlap. A
-predecessor's durable cursors cannot exceed those terminal cursors. These are
-typed-index constraints even when no physical journal is being read.
+Segments retain source order and cannot regress either cursor; contiguous sample
+ranges also have contiguous sequence ranges. Each segment contains at most 64
+frames. Sorted segment/gap ranges cover exactly from zero to terminal cursors,
+without holes or overlap. A predecessor's durable cursors cannot exceed them.
+Every reference is bounded independently before any physical read.
 
-Across all imported and current history: ≤536,870,912 logical native bytes,
-≤1,000,000 source frames, ≤100,000 generations and spans each,
-≤268,435,456 journal bytes (all distinct imported prefix lengths plus current
-journal), ≤32 predecessor journals, and ≤268,435,456 encoded index bytes.
-There is no recording-format time limit. Source-writable admission reserves
-its own terminal plus a distinct terminal-only successor identity and terminal,
-including byte/span/index headroom and one predecessor link. At least five
-aggregate generations must remain before a source identity; terminal-only
-admission needs two and an imported confirmed prefix. No source bytes can be
-admitted in a terminal-only writer. These are admission guarantees; readers
-verify actual bounded history and never infer that an absent terminal existed.
+Across imported and current history: at most 536,870,912 logical native bytes,
+1,000,000 source frames, 100,000 generations and spans each, 268,435,456 metadata
+journal bytes, 32 predecessor attempts and 268,435,456 encoded index bytes.
+Journal accounting includes every distinct preamble and record metadata/envelope;
+native payload bytes have their separate logical budget. Shared physical chunks
+are retained once while each logical occurrence pays its logical limits.
+There is no recording-format duration limit.
+
+Source admission reserves its own worst legal terminal and a distinct
+terminal-only successor identity and terminal, with byte/span/index headroom and
+one predecessor reference. Terminal reserve includes the maximum durable conflict
+witness and a possible `160 + preamble_meta_bytes` rollover. Every actual rollover
+charges its full preamble. At least five aggregate generations must remain before
+a source identity; terminal-only admission needs two and an imported confirmed
+prefix. A terminal-only writer accepts no source bytes. Reservations never
+substitute for actual records, syncs or verified terminal evidence.
 
 ## WAV projection
 

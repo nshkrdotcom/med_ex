@@ -9,8 +9,8 @@
   <a href="https://github.com/nshkrdotcom/med_ex/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-458f8b" alt="MIT license" /></a>
 </p>
 
-> **Release stability.** MedEx 0.6.0 consolidates the revision-3 storage,
-> receipt, wire, and ownership contracts into a stable architecture. Major
+> **Release stability.** MedEx 0.6.0 combines revision-4 append storage with the
+> revision-3 SDK receipt, wire, and ownership contracts into a stable architecture. Major
 > breaking changes to these core interfaces are expected to be significantly
 > less frequent going forward.
 
@@ -36,8 +36,9 @@ def deps, do: [{:med_ex, "~> 0.6.0"}]
 ```
 
 Use Elixir `~> 1.20`. The source toolchain pins Elixir 1.20.5 and OTP 29.1.2
-in `.tool-versions`. SDK API revision 3 requires journal and index schema v3;
-MEX1 and MEJ1 retain their binary framing and hash domains. Fabric owns its
+in `.tool-versions`. SDK API revision 3 uses storage schema v4: bounded MEH4/MEC4
+append chunks, chunk-range segments and schema-4 indexes. MEX1 wire framing and
+nine-field receipt semantics remain unchanged. Fabric owns its
 acquisition protocol, including RPC encoding. See [Med Fabric](https://github.com/nshkrdotcom/med_fabric)
 for the reference host. RTC 0.3.2 separates peer authority
 from packet freshness.
@@ -61,7 +62,9 @@ from packet freshness.
 
 If a submitted operation times out, retire the writer without flushing. Before
 opening a distinct successor, establish actual resource quiescence and confirm
-the surviving durable prefix. Killing a caller, waiting on a timer or truncating
+the surviving durable prefix. A quiescent same-root `retire_with_prefix/3` result
+can hand off verified history without rereading or copying its waveform bytes.
+Successors reference exact sibling-fence chunk boundaries. Killing a caller, waiting on a timer or truncating
 a file does not prove that an outstanding storage operation has stopped.
 
 The complete [standalone owner](https://github.com/nshkrdotcom/med_ex/blob/fd7f9d408022bdbaf04c5f01888b96d3c71e4df9/examples/standalone_owner/README.md)
@@ -94,6 +97,7 @@ clinical readiness are separate claims.
 - [Host integration](guides/host_integration.md)
 - [Source and package development](guides/source_development.md)
 - [Release gates](guides/releasing.md)
+- [Disposable VM power-loss qualification](guides/power_loss_qualification.md)
 - [Architecture](guides/architecture_and_roadmap.md)
 - [Current format](guides/current_format.md)
 - [Product scope](guides/product_horizon.md)

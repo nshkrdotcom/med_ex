@@ -1,7 +1,30 @@
 {
   "expected": {
+    "conflict_receipt": {
+      "descriptor_ref": "a1fa4247e22ed2cb4fcb20344f65ffd9ce01ab8a119ccb3985c64d28070e0957",
+      "durable_sample": "1",
+      "durable_sequence": "1",
+      "fence": "fence-1",
+      "journal_digest": "8937be71e1c9e244b4b365b215a6a99a1988e362b85c1a72732b84a509b1f226",
+      "journal_generation": "3",
+      "journal_id": "journal-fence-1",
+      "source_epoch": "7",
+      "stream_id": "research"
+    },
     "descriptor_ref": "a1fa4247e22ed2cb4fcb20344f65ffd9ce01ab8a119ccb3985c64d28070e0957",
+    "empty_roll_receipt": {
+      "descriptor_ref": "a1fa4247e22ed2cb4fcb20344f65ffd9ce01ab8a119ccb3985c64d28070e0957",
+      "durable_sample": "1",
+      "durable_sequence": "1",
+      "fence": "fence-1",
+      "journal_digest": "f71e83cc348d56ff3ff13ff2c8b8f24a6055c6639e7012b27932e57cb8945be8",
+      "journal_generation": "2",
+      "journal_id": "journal-fence-1",
+      "source_epoch": "7",
+      "stream_id": "research"
+    },
     "frame_fingerprint": "95e40801b2e3a5f8b4a29b75c712ca2242f75fcffd522b098f8827e5198d0662",
+    "index_digest": "3f7c171037e1023b4704628c71821f6a92b9205183064369db4f03aa2c66f3a0",
     "journal_generation": 4,
     "mex1_first_sample": "9007199254741001",
     "mex1_sequence": "9007199254740993",
@@ -11,9 +34,20 @@
       "durable_sample": "2",
       "durable_sequence": "1",
       "fence": "fence-1",
-      "journal_digest": "dc6df3ee11baefe4e5c5128b48477f592348778a4878d16ec604085f9cf6236d",
+      "journal_digest": "8df3e0add5a896b62eb50deba02a8680847ecfc861112210c09b5e8093622f2d",
       "journal_generation": "4",
       "journal_id": "journal-fence-1",
+      "source_epoch": "7",
+      "stream_id": "research"
+    },
+    "successor_receipt": {
+      "descriptor_ref": "a1fa4247e22ed2cb4fcb20344f65ffd9ce01ab8a119ccb3985c64d28070e0957",
+      "durable_sample": "2",
+      "durable_sequence": "2",
+      "fence": "f_next",
+      "journal_digest": "58d22a767d34a1a693a9e4ae132b3d2ed26f1a74171e9d3ee1630143a99b651d",
+      "journal_generation": "3",
+      "journal_id": "journal-f_next",
       "source_epoch": "7",
       "stream_id": "research"
     }
@@ -23,9 +57,25 @@
       "bytes": 138,
       "sha256": "b902842d21ea6332815c1098ed2f5fd4db6a81e2e0548ce69efd59ae900ec455"
     },
+    "conflict-v4/00000001.mec4": {
+      "bytes": 2221,
+      "sha256": "35e7b1ee95e67ffb9868b3787626210b5d59f2f9d2114d06d365903f72f353b6"
+    },
+    "conflict-v4/434604ecfc087144bbdd71fbcc79f7859adf5b90d330b782651eb9f0377742ef.index.mej1": {
+      "bytes": 1742,
+      "sha256": "434604ecfc087144bbdd71fbcc79f7859adf5b90d330b782651eb9f0377742ef"
+    },
     "descriptor.mej1": {
       "bytes": 664,
       "sha256": "c6f90b10e0c9b0c403b395d7af15b4d66ee527b03c6f4e4b0c613649c99ba41b"
+    },
+    "empty-roll-v4/00000001.mec4": {
+      "bytes": 1816,
+      "sha256": "1108adf3403402df76df43b5845ae548cc0c7e52da716dce469cff1c326bb689"
+    },
+    "empty-roll-v4/00000002.mec4": {
+      "bytes": 233,
+      "sha256": "708bc93f53a8ba26ab204bd3cd29b756b050e9ef8f1022b600d9bdb7b783a804"
     },
     "gap.mej1": {
       "bytes": 274,
@@ -39,31 +89,119 @@
       "bytes": 51,
       "sha256": "536458afad18cbc0246c5d2374ccc06db6c2b39d8c897110e61d8d4eb7c59c48"
     },
+    "negative-v4/bad-preamble-body.bin": {
+      "bytes": 233,
+      "sha256": "0be0ac92f69b27771f73c49079e8a5bf1bbeda70a4c1e5523fb8fe9987036fa1"
+    },
+    "negative-v4/bad-preamble-header.bin": {
+      "bytes": 233,
+      "sha256": "02c0a381ca89617d5687c884d767ac7666e278e84e5310d1500f4cb02426fcd6"
+    },
+    "negative-v4/bad-record-header.bin": {
+      "bytes": 912,
+      "sha256": "bbd064cfabef8905c2c7b3d0972a35e98538fc270e3394e481bedef13becd9e5"
+    },
+    "negative-v4/bad-record-payload.bin": {
+      "bytes": 912,
+      "sha256": "7b85c4c4fb8ce59b5e05c7a5e9567e1487ced90b609fa8e4129faeaeac072642"
+    },
+    "negative-v4/failed-arbitrary/00000001.mec4": {
+      "bytes": 2026,
+      "sha256": "9c26b6a4dd8b3ee523e1488c112f4d356470b8c73d2c2c46cffcf6956617bbe7"
+    },
+    "negative-v4/oversized-metadata.bin": {
+      "bytes": 84,
+      "sha256": "fbe94f7826280143292b3baa7d3678bb443e123019c0bfc689daa51fdac085d9"
+    },
     "odd-s24.wav": {
       "bytes": 48,
       "sha256": "be72d080a3d94eea01847c5c1ee4c2cd5ce4a1b2647753a521ac779f13bca7a9"
     },
+    "preamble-v4.bin": {
+      "bytes": 233,
+      "sha256": "884a28ef1a4296ef1168b94804d9c53123c133b05972078b4c61e30bfbe2f6d5"
+    },
     "receipt.mej1": {
       "bytes": 329,
-      "sha256": "19542b91ab6f8888ff5ef6a712e2f133c3db836913aa0e9dff3d7150c0bcbad4"
+      "sha256": "af3351f6312029e80d69af92bbbd3beb0a8dbe2f9d98819f7bd62a5b405c89e9"
+    },
+    "rollover-v4/00000001.mec4": {
+      "bytes": 1816,
+      "sha256": "1108adf3403402df76df43b5845ae548cc0c7e52da716dce469cff1c326bb689"
+    },
+    "rollover-v4/00000002.mec4": {
+      "bytes": 882,
+      "sha256": "52621876a21c0051fa925e1adb1028c8fc4b5275db305b264a405129ef82d8d9"
+    },
+    "rollover-v4/3f7c171037e1023b4704628c71821f6a92b9205183064369db4f03aa2c66f3a0.index.mej1": {
+      "bytes": 1819,
+      "sha256": "3f7c171037e1023b4704628c71821f6a92b9205183064369db4f03aa2c66f3a0"
     },
     "status.mej1": {
       "bytes": 469,
       "sha256": "1286a78b30ac2dcc508fdef3c7487690caf8748383681015e6136884961550b6"
     },
-    "terminal-v3/a442e366814cb93ac505eec8cab5865457401e5d3fecefd5bcde070d9436dbcc.index.mej1": {
+    "successor-v4/f_next/00000001.mec4": {
+      "bytes": 2440,
+      "sha256": "c3e41f8edcfc8a02e0c958a7f2e19128f4f469286535e23090080c4274f07708"
+    },
+    "successor-v4/f_next/ab7c2d46d56f2907a50359c9d4a9bc815d0673b4589b340ea0fc6c99e24383a8.index.mej1": {
+      "bytes": 2120,
+      "sha256": "ab7c2d46d56f2907a50359c9d4a9bc815d0673b4589b340ea0fc6c99e24383a8"
+    },
+    "successor-v4/f_prior/00000001.mec4": {
+      "bytes": 1816,
+      "sha256": "d75cce393697083318ca305255bb5f4154c46f02eb93870c25dd55bed3e531da"
+    },
+    "terminal-v4/00000001.mec4": {
+      "bytes": 2465,
+      "sha256": "7e9890643733fed24567fcc9632d6afb2869077c5bf614c9836df88b33e0b1b5"
+    },
+    "terminal-v4/3f7c171037e1023b4704628c71821f6a92b9205183064369db4f03aa2c66f3a0.index.mej1": {
       "bytes": 1819,
-      "sha256": "a442e366814cb93ac505eec8cab5865457401e5d3fecefd5bcde070d9436dbcc"
+      "sha256": "3f7c171037e1023b4704628c71821f6a92b9205183064369db4f03aa2c66f3a0"
     },
-    "terminal-v3/c7c029df95ba6baa19602c9581b5b3c18112358e8f3104eaa886944b8aef6a26.pcm": {
-      "bytes": 3,
-      "sha256": "c7c029df95ba6baa19602c9581b5b3c18112358e8f3104eaa886944b8aef6a26"
+    "worked-group-v4.json": {
+      "bytes": 1798,
+      "sha256": "5208f9f8f1d8e43775391d001066f9629b217050747f32f55326c05ae69a452a"
     },
-    "terminal-v3/stream.mejournal": {
-      "bytes": 2206,
-      "sha256": "653f8d90273d0efe63f422e8e9a445619f379b241d197143f0c5c678a849e54c"
+    "worked-group-v4.mec4": {
+      "bytes": 912,
+      "sha256": "923ad9e4e25bde8fb19686ad2b364a2b32a659c6a1a7d01283ec6dc6c85bbe54"
     }
   },
-  "origin": "Independent Python formulas from the published current byte specification; no Elixir or Fabric output.",
-  "schema": "medex.current_golden.v3"
+  "negative_vectors": [
+    {
+      "kind": "artifact",
+      "path": "negative-v4/failed-arbitrary",
+      "reason": "failed terminal requires conflict reason"
+    },
+    {
+      "kind": "record",
+      "path": "negative-v4/bad-record-header.bin",
+      "reason": "record header authentication"
+    },
+    {
+      "kind": "record",
+      "path": "negative-v4/bad-record-payload.bin",
+      "reason": "record digest"
+    },
+    {
+      "kind": "record",
+      "path": "negative-v4/oversized-metadata.bin",
+      "reason": "record header/length"
+    },
+    {
+      "kind": "preamble",
+      "path": "negative-v4/bad-preamble-header.bin",
+      "reason": "corrupt_chunk_preamble"
+    },
+    {
+      "kind": "preamble",
+      "path": "negative-v4/bad-preamble-body.bin",
+      "reason": "corrupt_chunk_preamble"
+    }
+  ],
+  "origin": "Independent Python formulas from the published byte specification; no SDK writer output.",
+  "schema": "medex.current_golden.v4"
 }

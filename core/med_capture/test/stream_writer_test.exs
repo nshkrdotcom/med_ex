@@ -132,7 +132,7 @@ defmodule MedEx.StreamWriterTest do
     assert terminal.index.gaps == [gap]
   end
 
-  test "volatile conflict never flushes an invented stored comparison; durable conflict has witness",
+  test "volatile conflict never invents a stored comparison; durable conflict has a witness",
        f do
     for durable? <- [false, true] do
       local = %{f | dir: Path.join(f.root, "conflict-#{durable?}")}
@@ -354,7 +354,7 @@ defmodule MedEx.StreamWriterTest do
     {:ok, prepared} =
       Store.prepare_successor(next.dir, F.opts(next, fence: "f2", predecessor: prefix))
 
-    refute File.exists?(Path.join(next.dir, "stream.mejournal"))
+    refute File.exists?(Path.join(next.dir, "00000001.mec4"))
     assert {:error, _} = F.start(next, fence: "wrong", predecessor: prepared)
     assert {:ok, successor} = F.start(next, fence: "f2", predecessor: prepared)
     assert {:ok, receipt} = StreamWriter.receipt(successor, "f2", 1000)
@@ -386,7 +386,7 @@ defmodule MedEx.StreamWriterTest do
     assert {:error, {:not_committed, :stale_prepared_successor}} =
              F.start(changed, fence: "f2", predecessor: prepared)
 
-    refute File.exists?(Path.join(changed.dir, "stream.mejournal"))
+    refute File.exists?(Path.join(changed.dir, "00000001.mec4"))
 
     renewed = %{f | dir: Path.join(f.root, "new-incarnation")}
 
@@ -398,7 +398,7 @@ defmodule MedEx.StreamWriterTest do
     assert {:error, {:not_committed, :stale_prepared_successor}} =
              F.start(renewed, fence: "f3", predecessor: prepared)
 
-    refute File.exists?(Path.join(renewed.dir, "stream.mejournal"))
+    refute File.exists?(Path.join(renewed.dir, "00000001.mec4"))
   end
 
   test "lost admission after preparation publishes no identity and preserves unreachable files",
@@ -414,7 +414,7 @@ defmodule MedEx.StreamWriterTest do
       Store.prepare_successor(next.dir, F.opts(next, fence: "f2", predecessor: prefix))
 
     before = inventory(next.dir)
-    assert map_size(before) > 0
+    assert map_size(before) == 0
     past = System.monotonic_time(:millisecond) - 1
 
     assert {:error, {:not_committed, _}} =
@@ -426,7 +426,7 @@ defmodule MedEx.StreamWriterTest do
              )
 
     assert inventory(next.dir) == before
-    refute File.exists?(Path.join(next.dir, "stream.mejournal"))
+    refute File.exists?(Path.join(next.dir, "00000001.mec4"))
   end
 
   test "source admission reserves five generations and terminal-only consumes final two", f do

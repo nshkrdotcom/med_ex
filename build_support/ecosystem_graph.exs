@@ -1,6 +1,7 @@
 defmodule MedEx.Build.EcosystemGraph do
   @moduledoc false
-  @separate ~w(weld-ci weld-minimum medex-remote fabric-remote)
+  @separate ~w(weld-ci weld-minimum medex-remote fabric-remote sdk-power-loss
+               fabric-soak-diagnostic)
 
   # Development feedback never substitutes for the release graph.
   def fast do
@@ -25,7 +26,9 @@ defmodule MedEx.Build.EcosystemGraph do
     verification =
       release_verification(root, opts, source_ids ++ expectation_ids ++ artifact_ids, extras)
 
-    sources ++ extras ++ expectations ++ artifacts ++ verification
+    nodes = sources ++ extras ++ expectations ++ artifacts ++ verification
+    nodes ++ [{"release-report", "med_ex", Enum.map(nodes, &elem(&1, 0)),
+      ["elixir", Path.join(root, "build_support/release_report.exs"), opts.evidence]}]
   end
 
   defp release_sources(matrix, scope, opts) do
@@ -147,6 +150,10 @@ defmodule MedEx.Build.EcosystemGraph do
         "-p",
         "test_*.py"
       ]),
+      node.("sdk-source-vectors", [],
+        ["python3", "qualification/generate_vectors.py", "--check"]),
+      node.("sdk-source-resume", [], ["python3", "-m", "unittest", "discover",
+        "-s", "build_support", "-p", "*resume_test.py"]),
       node.("sdk-source-golden-js", [], [
         "node",
         "--test",

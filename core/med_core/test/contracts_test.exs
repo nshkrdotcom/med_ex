@@ -130,7 +130,10 @@ defmodule MedEx.ContractsTest do
     s = spec()
 
     segment = %MedEx.SegmentRef{
-      key: String.duplicate("b", 64) <> ".pcm",
+      fence: "lease-1",
+      chunk: 1,
+      record_offset: 1024,
+      payload_offset: 1888,
       sha256: String.duplicate("b", 64),
       byte_size: 4,
       first_sample: 2,
@@ -189,7 +192,10 @@ defmodule MedEx.ContractsTest do
     s = spec()
 
     segment = %MedEx.SegmentRef{
-      key: String.duplicate("b", 64) <> ".pcm",
+      fence: "lease-1",
+      chunk: 1,
+      record_offset: 1024,
+      payload_offset: 1888,
       sha256: String.duplicate("b", 64),
       byte_size: 2,
       first_sample: 0,

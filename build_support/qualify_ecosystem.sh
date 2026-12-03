@@ -31,13 +31,13 @@ if [[ ${1:-} == release ]]; then
         exit 0 ;;
       --preflight) preflight=true; shift ;;
       --all) selected_all=true; host+=("$flag"); shift ;;
-      --package|--evidence|--turnserver|--enospc-root)
+      --package|--evidence|--turnserver|--enospc-root|--gate)
         (($# >= 2)) && [[ $2 != --* && -n $2 ]] || { echo "Missing value for $flag" >&2; exit 2; }
         case "$flag" in
           --package) selected_package=$2 ;;
           --evidence) evidence=$2 ;;
         esac
-        host+=("$flag" "$2"); shift 2 ;;
+        [[ $flag == --gate ]] || host+=("$flag" "$2"); shift 2 ;;
       --artifacts|--expectations|--released)
         (($# >= 2)) && [[ $2 == /* && -f $2 && ! -L $2 ]] || {
           echo "$flag requires an absolute regular file" >&2; exit 2;

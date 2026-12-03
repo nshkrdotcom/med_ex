@@ -46,7 +46,7 @@ Its serialized creator retries only after known retirement. A live immutable
 reader does not prevent standalone stop; hosts that must drain live responses
 own their separate request lifetime and quotas.
 
- Root loss fences surviving writers; no transparent reacquisition around
+Root loss fences surviving writers; no transparent reacquisition around
 surviving OS work. A supervisor may start a temporary writer for a distinct local
 owner. Stage/read calls check caller/fence/lifecycle and do no filesystem work;
 physical effects check full current root/path trust before mutation and again
@@ -60,14 +60,23 @@ fact. Known noncommit leaves the group available for explicit policy; unknown
 outcome permanently invalidates the PID. Retire and monitor, retain gates to
 actual quiescence, then recover with the last known durable receipt.
 
+A live writer can close with `StreamWriter.retire_with_prefix/3` to hand its
+continuously verified history to the existing root owner. Keep that bounded
+handoff fact only in the same root incarnation. `confirm_prefix` accepts it as
+`verified_prefix:` and checks exact receipt, namespace, inode and nanosecond
+change stamps without rereading or syncing historical waveform payloads. Root
+restart, unexpected mutation or uncertain tail requires cold validation.
+
 For hosts with protected SQL transactions, `Storage.File.prepare_successor`
-verifies, freezes and copies predecessor dependencies outside the transaction,
-returning a locally prepared `RecoveredPrefix`. Its destination, fence, exact receipt/descriptor and
-root incarnation/stamp are bound. Under freshly acquired authority the owner
-passes it as `predecessor` to `start_link`, which publishes only the current
-identity. Losing authority leaves unreachable prepared files; it does not permit
-identity publication or destructive cleanup. Normal unprepared local imports use
-the same storage implementation and admission/closure rules.
+verifies the exact predecessor reference outside the transaction and creates the
+fresh target directory. Its destination/fence, exact receipt/descriptor, chunk
+boundary and root/source/target stamps are bound. Under fresh authority the owner
+passes it as `predecessor` to `start_link`, which publishes the new preamble and
+identity. Predecessor fences are validated sibling path components and remain
+read-only and reachable. No historical files are copied or linked. Losing
+authority leaves an uncredited prepared directory whose quota remains held until
+actual quiescence. Normal unprepared local imports use the same storage and
+admission/closure rules.
 
 Closing is separate from verification. Finish requires empty pending bytes and
 nonempty waveform; interruption requires an exact reason. Both return `Closed`
@@ -84,8 +93,9 @@ ceiling or a smaller host-proven budget. The reader rejects oversized regular
 files before opening or allocating their contents. Segment reads stat the index
 again and reject changed provenance without rereading enlarged bytes. These
 checks rely on the existing trusted-root model; plain file opens are not a
-hostile same-UID/FIFO sandbox. Verify each returned segment and
-project header + PCM + WAV pad. No manifest field enters the SDK token.
+hostile same-UID/FIFO sandbox. A segment identifies its validated fence, chunk,
+record/payload offsets, byte length and hash. Read and verify that exact bounded
+range, then project header + native PCM + WAV pad. No manifest field enters the SDK token.
 
 The complete [standalone owner](https://github.com/nshkrdotcom/med_ex/blob/fd7f9d408022bdbaf04c5f01888b96d3c71e4df9/examples/standalone_owner/README.md)
 is a local Linux host with only the installed `med_ex` dependency. It records a reproducible

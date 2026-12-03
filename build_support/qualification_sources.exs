@@ -13,6 +13,37 @@ defmodule MedEx.Build.QualificationSources do
              MIX_REBAR3 CMAKE_TOOLCHAIN_FILE PKG_CONFIG_PATH MED_EX_OPUS_TARBALL
              MED_EX_OPUS_CONFIGURE_FLAGS XDG_CACHE_HOME)
 
+  # Exact leaf declarations live beside the package scope. Unknown leaves fail
+  # closed rather than silently hashing too little or the entire repository.
+  def gate(matrix, id) do
+    gates = get_in(matrix, ["qualification_gates", "gates"]) || %{}
+
+    case Map.fetch(gates, id) do
+      {:ok, declaration} -> declaration
+      :error ->
+        matches =
+          Enum.filter(gates, fn {pattern, _} ->
+            String.ends_with?(pattern, "*") and
+              String.starts_with?(id, String.trim_trailing(pattern, "*"))
+          end)
+
+        case matches do
+          [{_, declaration}] -> declaration
+          _ -> raise "Missing or ambiguous qualification scope for #{id}"
+        end
+    end
+  end
+
+  def gate_source(root, matrix, id) do
+    declaration = gate(matrix, id)
+    paths = Map.fetch!(declaration, "source_pathspecs")
+    unless paths != [], do: raise("Empty source scope for #{id}")
+    Receipt.source(root, paths)
+  end
+
+  def gate_inputs(matrix, id), do: Map.fetch!(gate(matrix, id), "host_inputs")
+  def gate_packages(matrix, id), do: Map.fetch!(gate(matrix, id), "packages")
+
   def selected(repo), do: selected(repo, System.get_env())
 
   @doc false

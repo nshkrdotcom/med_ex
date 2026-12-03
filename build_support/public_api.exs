@@ -70,6 +70,7 @@ defmodule MedEx.Build.PublicAPI do
       interrupt: 4,
       fail_conflict: 3,
       retire: 3,
+      retire_with_prefix: 3,
       receipt: 3,
       stats: 3
     ],
@@ -134,7 +135,10 @@ defmodule MedEx.Build.PublicAPI do
       lookup: 3,
       seal: 4,
       close: 1,
-      recover_internal: 3
+      recover_internal: 3,
+      retire_with_prefix: 1,
+      chunk_name: 1,
+      segment_path: 2
     ],
     MedEx.SampleFrame => [validate_bound: 2],
     MedEx.StreamCursor => [plan_bound: 2],

@@ -118,6 +118,29 @@ class GateLifetimeTest(unittest.TestCase):
         self.assertEqual(child.wait(timeout=5), 124)
         child.stdin.close()
 
+    def test_detached_descendant_cannot_turn_partial_cleanup_into_pass(self):
+        command = ("import os,time; pid=os.fork(); "
+                   "os.setsid() if pid==0 else None; "
+                   "print(pid,flush=True) if pid else None; "
+                   "time.sleep(60) if pid==0 else None")
+        child = self.process(5, "python3", "-c", command)
+        descendant = int(child.stdout.readline())
+        self.assertEqual(child.wait(timeout=5), 125)
+        child.stdin.close()
+        with self.assertRaises(ProcessLookupError):
+            os.kill(descendant, 0)
+
+    def test_owner_loss_reaps_a_descendant_in_another_session(self):
+        command = ("import os,time; pid=os.fork(); "
+                   "os.setsid() if pid==0 else None; "
+                   "print(pid,flush=True) if pid else None; time.sleep(60)")
+        child = self.process(5, "python3", "-c", command)
+        descendant = int(child.stdout.readline())
+        child.stdin.close()
+        self.assertEqual(child.wait(timeout=5), 143)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(descendant, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

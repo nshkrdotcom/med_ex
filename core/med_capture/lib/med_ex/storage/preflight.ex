@@ -6,7 +6,7 @@ defmodule MedEx.Storage.Preflight do
   def run(opts) when is_list(opts) do
     with true <- Keyword.keyword?(opts),
          :ok <- StreamSpec.validate(opts[:stream]),
-         true <- ContractRules.id?(opts[:fence]),
+         true <- ContractRules.path_id?(opts[:fence]),
          {:ok, limits} <- RecordingLimits.new(opts[:limits] || %{}),
          true <- is_boolean(Keyword.get(opts, :terminal_only, false)),
          {:ok, prior} <- predecessor(opts[:predecessor], opts[:stream], opts[:fence]),
@@ -72,11 +72,12 @@ defmodule MedEx.Storage.Preflight do
            is_boolean(prefix.terminal_recorded) and
              (not prefix.terminal_recorded or
                 match?(%MedEx.StreamIndex{terminal: :interrupted}, prefix.index)),
-         true <- is_map(p[:prefixes]),
+         true <- is_map(p[:attempts]),
          true <-
            Enum.all?(
              [
-               :complete_journal_bytes,
+               :chunk,
+               :end_offset,
                :aggregate_generations,
                :journal_bytes,
                :raw_bytes,
@@ -86,12 +87,9 @@ defmodule MedEx.Storage.Preflight do
              ],
              &(is_integer(p[&1]) and p[&1] >= 0)
            ) do
-      # The exact frozen key is obtained from bytes during import. Its encoded
-      # width is fixed; structural preflight need not read or hash any file.
       typed = %{
-        prefix: String.duplicate("f", 64) <> ".prefix",
-        size: p.complete_journal_bytes,
-        receipt: receipt
+        fence: receipt.fence, journal_id: receipt.journal_id,
+        chunk: p.chunk, end_offset: p.end_offset, receipt: receipt
       }
 
       {:ok,
@@ -103,7 +101,7 @@ defmodule MedEx.Storage.Preflight do
          raw_bytes: p.raw_bytes,
          spans: p.span_count,
          index_bytes: p.index_bytes,
-         depth: map_size(p.prefixes) + 1
+         depth: map_size(p.attempts) + 1
        }}
     else
       _ -> {:error, :invalid_predecessor}
@@ -118,7 +116,8 @@ defmodule MedEx.Storage.Preflight do
     journal_id = Keyword.get(opts, :journal_id, String.duplicate("f", 32))
     identity = identity(stream, opts[:fence], journal_id, prior.typed)
     identity_body = byte_size(Serialization.bytes(identity))
-    identity_bytes = identity_body + RecordingLimits.envelope_bytes()
+    preamble = RecordingLimits.preamble_bytes(opts[:fence], journal_id, stream.stream_id)
+    identity_bytes = identity_body + RecordingLimits.envelope_bytes() + preamble
     future = future_identity_bytes(stream)
     terminal = RecordingLimits.terminal_reserve_bytes()
 
@@ -128,8 +127,11 @@ defmodule MedEx.Storage.Preflight do
 
     with :ok <- check_identity(journal_id, identity_body, future, terminal_only, prior),
          :ok <- check_frame_record(one),
+         :ok <- check_chunk_capacity(limits, preamble, identity_bytes, one),
          :ok <-
-           check_capacity(limits, prior, reserve, {identity_bytes, one, own_index}, terminal_only) do
+           check_capacity(
+             limits, prior, reserve, {identity_bytes, one, own_index}, terminal_only
+           ) do
       {:ok,
        %{
          stream: stream,
@@ -164,7 +166,9 @@ defmodule MedEx.Storage.Preflight do
       terminal_only and is_nil(prior.typed) ->
         {:error, :invalid_predecessor}
 
-      body > maximum or future - RecordingLimits.envelope_bytes() > maximum ->
+      body > maximum or
+          future - RecordingLimits.envelope_bytes() - RecordingLimits.preamble_reserve_bytes() >
+            maximum ->
         {:error, :identity_limit}
 
       true ->
@@ -207,7 +211,7 @@ defmodule MedEx.Storage.Preflight do
   def identity(stream, fence, journal_id, predecessor),
     do: %{
       type: "identity",
-      schema: "medex.journal.v3",
+      schema: "medex.journal.v4",
       stream: stream,
       fence: fence,
       journal_id: journal_id,
@@ -232,11 +236,22 @@ defmodule MedEx.Storage.Preflight do
 
     RecordingLimits.encoded_record_bytes(
       identity(stream, id, id, %{
-        prefix: String.duplicate("f", 64) <> ".prefix",
-        size: RecordingLimits.maximum().journal_bytes,
+        fence: id,
+        journal_id: id,
+        chunk: 99_999_999,
+        end_offset: RecordingLimits.maximum().chunk_bytes,
         receipt: receipt
       })
-    )
+    ) + RecordingLimits.preamble_reserve_bytes()
+  end
+
+  defp check_chunk_capacity(limits, preamble, identity, one) do
+    maximum_group = preamble + RecordingLimits.envelope_bytes() + limits.pending_bytes +
+      min(RecordingLimits.max_record_bytes(), one * limits.pending_frames)
+
+    if limits.chunk_bytes >= max(identity, max(maximum_group,
+         RecordingLimits.terminal_reserve_bytes())),
+      do: :ok, else: {:error, :chunk_limit}
   end
 
   defp one_frame(stream, bytes, count) do

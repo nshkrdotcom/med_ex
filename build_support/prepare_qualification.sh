@@ -2,6 +2,9 @@
 set -euo pipefail
 umask 077
 root=$(cd "$(dirname "$0")/.." && pwd -P)
+if [[ ${MED_QUALIFICATION_HELD_LOCK:-} != "/tmp/med-release-host-$(id -u).lock" ]]; then
+  exec "$root/build_support/with_host_lock.sh" "$0" "$@"
+fi
 evidence=${1:?Supply a new private preparation evidence directory}
 cd "$root"
 source "$root/build_support/receipt_fixture.sh"

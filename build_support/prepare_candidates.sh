@@ -3,6 +3,9 @@
 set -euo pipefail
 umask 077
 sdk=$(cd "$(dirname "$0")/.." && pwd -P)
+if [[ ${MED_QUALIFICATION_HELD_LOCK:-} != "/tmp/med-release-host-$(id -u).lock" ]]; then
+  exec "$sdk/build_support/with_host_lock.sh" "$0" "$@"
+fi
 self="$sdk/build_support/prepare_candidates.sh"
 mode=${1:-}; out=${2:-}
 [[ $# -ge 2 ]] || { echo 'Usage: prepare_candidates.sh sync|build|verify-locks EVIDENCE --selection PLAN --expectations EXPECTATIONS [--released MANIFEST] [--fabric CHECKOUT]' >&2; exit 2; }
@@ -87,15 +90,50 @@ if [[ $mode == sync || $mode == build ]]; then
     if ! cmp -s -- "$expected" "$out/expectations.json"; then
       [[ $mode == build ]] || { echo 'Retained candidate expectations differ' >&2; exit 2; }
       python3 - "$out/expectations.json" "$expected" <<'PYEXPECT'
-import json,sys
-old,new=(json.load(open(p)) for p in sys.argv[1:]); assert old['selection']==new['selection'] and old['expected_keys']==new['expected_keys']
+import hashlib,json,os,shutil,stat,sys,tempfile
+from pathlib import Path
+previous,current=(Path(value) for value in sys.argv[1:])
+old,new=(json.loads(path.read_text()) for path in (previous,current))
+assert {k:v for k,v in old.items() if k!='packages'}=={
+ k:v for k,v in new.items() if k!='packages'}, 'Retained release selection changed'
+assert set(old['packages'])==set(new['packages']), 'Retained package closure changed'
+changed=[]
 for name,item in old['packages'].items():
- changed=new['packages'][name]
- if name.startswith('mf_') and item['origin']=='candidate':
-  assert {k:v for k,v in item.items() if k!='source_revision'}=={k:v for k,v in changed.items() if k!='source_revision'}
- else: assert item==changed, 'Upstream/released inputs changed; use fresh evidence'
+ candidate=new['packages'][name]
+ if item['origin']=='candidate':
+  assert {k:v for k,v in item.items() if k!='source_revision'}=={
+   k:v for k,v in candidate.items() if k!='source_revision'}, 'Candidate policy changed'
+  if item['source_revision']!=candidate['source_revision']: changed.append(name)
+ else:
+  assert item==candidate, 'Original released inputs changed; use fresh evidence'
+root=previous.parent
+if changed:
+ history=root/'history'
+ history.mkdir(mode=0o700,exist_ok=True)
+ assert stat.S_ISDIR(history.lstat().st_mode) and not history.is_symlink()
+ retained=Path(tempfile.mkdtemp(prefix='candidate-',dir=history))
+ # Archive bytes and bundle JSON live at immutable attempt paths. Preserve the
+ # exact old referring documents before retiring their current entry pointers.
+ files={}
+ for path in sorted(root.iterdir()):
+  mode=path.lstat().st_mode
+  assert not stat.S_ISLNK(mode), 'Candidate evidence cannot contain symlinks'
+  if stat.S_ISREG(mode):
+   shutil.copy2(path,retained/path.name)
+   files[path.name]=hashlib.sha256(path.read_bytes()).hexdigest()
+ record={'schema':'medfabric.candidate_history.v1','changed_candidates':sorted(changed),
+         'files':files,'replacement_expectations_sha256':hashlib.sha256(current.read_bytes()).hexdigest()}
+ with (retained/'history.json').open('x') as stream:
+  json.dump(record,stream,sort_keys=True);stream.write('\n');stream.flush();os.fsync(stream.fileno())
+ for name in changed:
+  (root/(name+'.entry.json')).unlink(missing_ok=True)
+ # A crash before this replacement repeats the same invalidation safely. Once
+ # it is visible, every changed candidate entry is absent and must be rebuilt.
+temporary=previous.with_name(previous.name+'.new')
+with temporary.open('wb') as stream:
+ stream.write(current.read_bytes());stream.flush();os.fsync(stream.fileno())
+temporary.replace(previous)
 PYEXPECT
-      cp -- "$expected" "$out/expectations.json"
     fi
   fi
 fi
@@ -108,15 +146,21 @@ fi
 common=(--selection "$plan" --expectations "$expected")
 [[ -z $released ]] || common+=(--released "$released")
 [[ -z $fabric ]] || common+=(--fabric "$fabric")
+artifact_attempt=
+if [[ $mode == sync || $mode == build || $mode == _build ]]; then
+  artifact_attempt=$(mktemp -d "$out/archives/attempt.XXXXXXXX")
+fi
 version() { jq -er --arg n "$1" '.packages[] | select(.name==$n) | .version' "$matrix"; }
-archive() { printf '%s/archives/%s-%s.tar\n' "$out" "$1" "$(version "$1")"; }
+archive() { printf '%s/%s-%s.tar\n' "$artifact_attempt" "$1" "$(version "$1")"; }
 entry() {
-  local name=$1 repo=$2 kind=$3 bundle=${4:-} path
+  local name=$1 repo=$2 kind=$3 bundle=${4:-} path temporary
   path=$(archive "$name")
+  temporary="$out/$name.entry.$$.new"
   [[ -f $path && ! -L $path ]]
   jq -cn --slurpfile e "$expected" --slurpfile m "$matrix" --arg n "$name" --arg a "$path" \
     --arg h "$(sha256sum "$path" | cut -d' ' -f1)" --arg b "$kind" --arg p "$bundle" \
-    '$m[0].packages[] | select(.name==$n) | {($n):({archive:$a,sha256:$h,source_revision:$e[0].packages[$n].source_revision,build:$b,origin:"candidate",version:.version,requirement:.requirement} + (if $b=="weld" then {prepared_release:$p} else {} end))}' > "$out/$name.entry.json"
+    '$m[0].packages[] | select(.name==$n) | {($n):({archive:$a,sha256:$h,source_revision:$e[0].packages[$n].source_revision,build:$b,origin:"candidate",version:.version,requirement:.requirement} + (if $b=="weld" then {prepared_release:$p} else {} end))}' > "$temporary"
+  mv -- "$temporary" "$out/$name.entry.json"
 }
 import_released() {
   local name=$1
@@ -133,18 +177,19 @@ Path(output).write_text(json.dumps({name:entry})+'\n')
 PY
 }
 prepare_sdk() {
-  local name origin bundle
+  local name origin bundle preparation
   for name in "${keys[@]}"; do
     [[ $name == med_ex* ]] || continue
     origin=$(jq -er --arg n "$name" '.packages[$n].origin' "$expected")
     if [[ $origin == released ]]; then import_released "$name"; continue; fi
     if [[ -f "$out/$name.entry.json" ]]; then continue; fi
     if [[ $name == med_ex ]]; then
-      "$sdk/build_support/prepare_qualification.sh" "$out/sdk-prepared"
+      preparation=$(mktemp -d "$out/sdk-preparation.XXXXXXXX")
+      "$sdk/build_support/prepare_qualification.sh" "$preparation/run"
       bundle=$(cd "$sdk/tools/maintainer"; mix weld path --manifest "$sdk/build_support/weld.exs" --artifact med_ex --kind bundle)
       cp -- "$bundle/package.tar" "$(archive "$name")"
-      cp -- "$bundle/bundle.json" "$out/archives/med_ex.bundle.json"
-      entry "$name" "$sdk" weld "$out/archives/med_ex.bundle.json"
+      cp -- "$bundle/bundle.json" "$artifact_attempt/med_ex.bundle.json"
+      entry "$name" "$sdk" weld "$artifact_attempt/med_ex.bundle.json"
     else
       (cd "$sdk/extensions/$name"; mix deps.get --check-locked; mix hex.build --output "$(archive "$name")")
       entry "$name" "$sdk" mix
@@ -250,10 +295,12 @@ case "$mode" in
       if [[ $(jq -er --arg n "$name" '.packages[$n].origin' "$expected") == released ]]; then import_released "$name"; continue; fi
       if [[ -f "$out/$name.entry.json" ]]; then continue; fi
       if [[ $name == mf_exam ]]; then
-        "$fabric/build_support/prepare_qualification.sh" "$out/fabric-prepared"
-        bundle=$(cat "$out/fabric-prepared/bundle-path")
-        cp -- "$bundle/package.tar" "$(archive "$name")"; cp -- "$bundle/bundle.json" "$out/archives/mf_exam.bundle.json"
-        entry "$name" "$fabric" weld "$out/archives/mf_exam.bundle.json"
+        preparation=$(mktemp -d "$out/fabric-preparation.XXXXXXXX")
+        "$fabric/build_support/prepare_qualification.sh" "$preparation/run"
+        bundle=$(cat "$preparation/run/bundle-path")
+        cp -- "$bundle/package.tar" "$(archive "$name")"
+        cp -- "$bundle/bundle.json" "$artifact_attempt/mf_exam.bundle.json"
+        entry "$name" "$fabric" weld "$artifact_attempt/mf_exam.bundle.json"
       else
         path=$(jq -er --arg n "$name" '.packages[] | select(.name==$n) | .path' "$matrix")
         (cd "$fabric/$path"; mix deps.get --check-locked; mix hex.build --output "$(archive "$name")")

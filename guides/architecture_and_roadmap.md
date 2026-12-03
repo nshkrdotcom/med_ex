@@ -12,7 +12,7 @@ the same declared membership for development, not a second release candidate.
 | Pure recording composition | RecordingPlan |
 | Receipt identity, durable progression and terminal comparison | Receipt |
 | Technical and configured recording budgets | RecordingLimits |
-| Immutable bytes, journal and verified terminal index | Storage.File |
+| Append chunks, verified ranges and terminal index | Storage.File |
 | Fresh POSIX identity and checked host proof | Storage.EffectiveUID, Storage.RootAuthority |
 | Speculative pending cursor and current storage handle | StreamWriter |
 | Pure oldest-pending deadline and pressure decision | CheckpointSchedule |
@@ -42,9 +42,11 @@ Recovery produces a live prefix without an index; only a real terminal record
 can be independently reconciled into a verified index.
 
 Aggregate import budgets reserve the ordinary terminal and a terminal-only
-successor before admitting source bytes. Preparing a successor copies its exact
-confirmed prefix outside protected host SQL scope; identity publication remains
-the short authorized effect. This is an explicit operation on the same file
+successor before admitting source bytes. Preparing a successor binds its exact
+confirmed predecessor chunk boundary outside protected host SQL scope; publication
+of its fresh preamble and identity remains the short authorized effect. Same-root
+quiescent handoff reuses a continuously verified view and change stamps; cold
+recovery validates the full referenced history. This is an explicit operation on the same file
 adapter, not another backend or persistent job service.
 
 The [current format guide](current_format.md), independent Python verifier,

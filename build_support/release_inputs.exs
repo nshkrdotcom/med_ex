@@ -23,6 +23,67 @@ defmodule MedEx.Build.ReleaseInputs do
     {Receipt.sha256(bytes), report["selection"], scope.expected_keys}
   end
 
+  # A reusable leaf binds verified capability facts, not the report's source
+  # commit or unrelated checks. Final verdicts still call preflight!/4.
+  def leaf_preflight!(root, evidence, ids) do
+    report = evidence |> Path.join("host-preflight.json") |> File.read!() |> JSON.decode!()
+
+    unless report["schema_revision"] == 1 and report["repository"] == "med_ex" and
+             report["status"] == "ready" and report["qualification_receipt"] == false,
+           do: raise("Reusable release leaf requires successful host preflight")
+
+    checks = Map.new(report["checks"], &{&1["id"], &1})
+
+    facts =
+      Enum.map(ids, fn id ->
+        check = Map.fetch!(checks, id)
+        unless check["status"] == "ready", do: raise("Host check is not ready: #{id}")
+        measured = Map.fetch!(check, "measured")
+        recheck!(measured)
+        {id, stable_fact(measured)}
+      end)
+
+    {File.read!(Path.join(root, ".tool-versions")), facts}
+  end
+
+  # Free capacity is checked again on every invocation; its changing quantity
+  # is not an input artifact. Required fixture identity remains part of facts.
+  defp stable_fact(value) when is_map(value) do
+    value
+    |> Map.drop(~w(available_bytes available_inodes))
+    |> Map.new(fn {key, item} -> {key, stable_fact(item)} end)
+  end
+
+  defp stable_fact(value) when is_list(value), do: Enum.map(value, &stable_fact/1)
+  defp stable_fact(value), do: value
+
+  def selected_external!(opts, names) do
+    for key <- [:artifacts, :expectations, :released], path = opts[key], path do
+      document = path |> File.read!() |> JSON.decode!()
+      packages = Map.take(document["packages"] || %{}, names)
+      directory = Path.dirname(Path.expand(path))
+
+      identities =
+        for {name, entry} <- Enum.sort(packages) do
+          files =
+            for field <- ~w(archive prepared_release released_lock),
+                value = entry[field], value do
+              file = Path.expand(value, directory)
+              digest = file_digest!(file)
+
+              if field == "archive" and digest != entry["sha256"],
+                do: raise("Archive checksum changed for #{name}")
+
+              {field, file, digest}
+            end
+
+          {name, entry, files}
+        end
+
+      {key, identities}
+    end
+  end
+
   defp preflight_matches?(report, head, matrix, scope, selection) do
     report["schema_revision"] == 1 and report["repository"] == "med_ex" and
       report["commit"] == head and report["selection"] == selection and

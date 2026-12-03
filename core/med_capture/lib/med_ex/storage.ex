@@ -76,7 +76,9 @@ defmodule MedEx.Storage.Usage do
     :journal_generation,
     :aggregate_generations,
     :index_bytes,
-    :predecessor_depth
+    :predecessor_depth,
+    :chunk_offset,
+    :preamble_bytes
   ]
   defstruct @enforce_keys
 
@@ -88,7 +90,9 @@ defmodule MedEx.Storage.Usage do
           journal_generation: non_neg_integer(),
           aggregate_generations: non_neg_integer(),
           index_bytes: non_neg_integer(),
-          predecessor_depth: non_neg_integer()
+          predecessor_depth: non_neg_integer(),
+          chunk_offset: non_neg_integer(),
+          preamble_bytes: non_neg_integer()
         }
 
   @field_count length(@enforce_keys) + 1
@@ -124,7 +128,7 @@ defmodule MedEx.Storage.RecoveredPrefix do
 end
 
 defmodule MedEx.Storage.VerifiedIndex do
-  @moduledoc "An immutable index bound to expected technical identity and exclusive root provenance."
+  @moduledoc "An immutable index bound to expected identity and exclusive root provenance."
   @enforce_keys [:artifact_dir, :index, :index_digest, :provenance, :segments]
   defstruct @enforce_keys
   @type t :: %__MODULE__{}

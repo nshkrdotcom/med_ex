@@ -35,7 +35,11 @@ defmodule MedEx.Storage.Records do
       terminal_reason: nil,
       predecessor: nil,
       ancestor_receipts: [],
-      prefixes: %{},
+      attempts: %{},
+      chunks: %{},
+      boundaries: %{},
+      chunk: 1,
+      end_offset: 0,
       aggregate_generations: 0,
       aggregate_journal_bytes: 0,
       index_bytes: byte_size(Serialization.bytes(stream)) + 4096
@@ -136,35 +140,49 @@ defmodule MedEx.Storage.Records do
       | kind: :gap,
         gap: gap,
         count: 1,
-        encoded_bytes: byte_size(Serialization.bytes(%{type: "gap", gap: gap}))
+        encoded_bytes:
+          byte_size(Serialization.bytes(%{schema: "medex.journal.v4", type: "gap", gap: gap}))
     }
 
-  defp segment(group, hash) do
-    %SegmentRef{
-      key: hash <> ".pcm",
-      sha256: hash,
-      byte_size: group.bytes,
+  defp logical(group, hash) do
+    %{
+      schema: "medex.journal.v4",
+      type: "group",
+      payload_sha256: hash,
+      payload_bytes: group.bytes,
       first_sample: group.first.first_sample,
       end_sample: group.last.first_sample + group.last.sample_count,
       first_sequence: group.first.sequence,
       next_sequence: group.last.sequence + 1,
       descriptor_ref: group.first.descriptor_ref,
-      config_epoch: group.first.config_epoch
+      config_epoch: group.first.config_epoch,
+      frames: []
     }
   end
 
-  # Only the fixed-size segment map is re-encoded while staging. Prior metadata
-  # and native bytes are never concatenated, hashed or re-serialized here.
-  defp chunk_body_size(group) do
-    byte_size(
-      Serialization.bytes(%{
-        type: "chunk",
-        segment: segment(group, String.duplicate("0", 64)),
-        frames: []
-      })
-    ) +
-      group.metadata_bytes
+  # Physical offsets are derived only after the exact canonical metadata size
+  # and destination chunk are known. They never appear in the group JSON.
+  def segment(record, position) do
+    %SegmentRef{
+      fence: position.fence,
+      chunk: position.chunk,
+      record_offset: position.record_offset,
+      payload_offset: position.payload_offset,
+      byte_size: n(record["payload_bytes"]),
+      sha256: record["payload_sha256"],
+      first_sample: n(record["first_sample"]),
+      end_sample: n(record["end_sample"]),
+      first_sequence: n(record["first_sequence"]),
+      next_sequence: n(record["next_sequence"]),
+      descriptor_ref: record["descriptor_ref"],
+      config_epoch: if(record["config_epoch"] == "unknown", do: :unknown,
+        else: n(record["config_epoch"]))
+    }
   end
+
+  defp chunk_body_size(group),
+    do: byte_size(Serialization.bytes(logical(group, String.duplicate("0", 64)))) +
+      group.metadata_bytes
 
   def next_body_upper_bound(%{kind: :frames} = group) do
     maximum = 0xFFFFFFFFFFFFFFFF
@@ -178,13 +196,13 @@ defmodule MedEx.Storage.Records do
     }
 
     fixed =
-      segment(group, String.duplicate("f", 64))
+      logical(group, String.duplicate("f", 64))
       |> Map.put(:end_sample, maximum)
       |> Map.put(:next_sequence, maximum)
-      |> Map.put(:byte_size, 262_144)
+      |> Map.put(:payload_bytes, 262_144)
 
-    byte_size(Serialization.bytes(%{type: "chunk", segment: fixed, frames: []})) +
-      group.metadata_bytes + 1 + byte_size(Serialization.bytes(metadata))
+    byte_size(Serialization.bytes(fixed)) + group.metadata_bytes + 1 +
+      byte_size(Serialization.bytes(metadata))
   end
 
   def pressure?(%{kind: nil}, _), do: false
@@ -198,14 +216,12 @@ defmodule MedEx.Storage.Records do
 
   def assemble(%{kind: :frames} = group) do
     bytes = group.frames |> Enum.reverse() |> Enum.map(& &1.payload) |> IO.iodata_to_binary()
-    seg = segment(group, Serialization.sha256(bytes))
-
-    record =
-      Serialization.to_map(%{type: "chunk", segment: seg, frames: Enum.reverse(group.metadata)})
+    metadata = logical(group, Serialization.sha256(bytes))
+    record = Serialization.to_map(%{metadata | frames: Enum.reverse(group.metadata)})
 
     if byte_size(Serialization.bytes(record)) == group.encoded_bytes and
          group.encoded_bytes <= RecordingLimits.max_record_bytes(),
-       do: {:ok, record, bytes, seg},
+       do: {:ok, record, bytes, metadata},
        else: {:error, :journal_limit}
   end
 
@@ -227,7 +243,8 @@ defmodule MedEx.Storage.Records do
     do: byte_size(Serialization.bytes(gap)) + byte_size(Serialization.bytes(gap.span)) + 2
 
   defp group_index_bytes(group) do
-    seg = segment(group, String.duplicate("f", 64))
+    record = logical(group, String.duplicate("f", 64)) |> Serialization.to_map()
+    seg = segment(record, maximum_position())
 
     byte_size(Serialization.bytes(seg)) + 1 +
       unknown_span_bytes(seg, group.first.stream_id, group.first.source_epoch)
@@ -248,20 +265,29 @@ defmodule MedEx.Storage.Records do
 
   defp unknown_span_bytes(_, _, _), do: 0
 
-  def index_growth(%{"type" => "chunk", "segment" => raw}, stream) do
-    {:ok, seg} = Serialization.segment_ref(raw)
+  defp maximum_position,
+    do: %{
+      fence: String.duplicate(<<1>>, 256),
+      chunk: 99_999_999,
+      record_offset: 16_777_216,
+      payload_offset: 16_777_216
+    }
 
-    byte_size(Serialization.bytes(raw)) + 1 +
+  def index_growth(record, stream, segment \\ nil)
+
+  def index_growth(%{"type" => "group"} = record, stream, segment) do
+    seg = segment || segment(record, maximum_position())
+    byte_size(Serialization.bytes(seg)) + 1 +
       unknown_span_bytes(seg, stream.stream_id, stream.source_epoch)
   end
 
-  def index_growth(%{"type" => "gap", "gap" => gap}, _),
+  def index_growth(%{"type" => "gap", "gap" => gap}, _, _),
     do: byte_size(Serialization.bytes(gap)) + byte_size(Serialization.bytes(gap["span"])) + 2
 
-  def index_growth(%{"type" => "identity"} = header, _),
+  def index_growth(%{"type" => "identity"} = header, _, _),
     do: byte_size(Serialization.bytes(header)) + 4096
 
-  def index_growth(%{"type" => "terminal"} = record, _),
+  def index_growth(%{"type" => "terminal"} = record, _, _),
     do: 2 * byte_size(Serialization.bytes(record)) + 512
 
   def commit_group(view, group, segment) do
@@ -301,18 +327,23 @@ defmodule MedEx.Storage.Records do
   def apply_record(%{terminal: status}, _, _) when not is_nil(status),
     do: {:error, :record_after_terminal}
 
-  def apply_record(s, %{"type" => "chunk", "segment" => raw, "frames" => frames} = record, read)
-      when map_size(record) == 3 and is_list(frames) and length(frames) in 1..64 do
-    with {:ok, seg} <- Serialization.segment_ref(raw),
-         true <- seg.key == seg.sha256 <> ".pcm",
+  def apply_record(
+        s,
+        %{"schema" => "medex.journal.v4", "type" => "group", "frames" => frames} = record,
+        %{payload: bytes} = position
+      )
+      when map_size(record) == 11 and is_list(frames) and length(frames) in 1..64 do
+    seg = segment(record, position)
+
+    with :ok <- SegmentRef.validate(seg),
          true <-
-           seg.descriptor_ref == s.cursor.stream.descriptor_ref and
+           seg.fence == s.fence and seg.descriptor_ref == s.cursor.stream.descriptor_ref and
              seg.first_sample == s.cursor.next_sample and
              seg.first_sequence == s.cursor.next_sequence,
          true <-
            map_size(s.frames) + length(frames) <= RecordingLimits.maximum().frames and
              s.byte_total + seg.byte_size <= RecordingLimits.maximum().artifact_bytes,
-         {:ok, bytes} <- read.(seg),
+         true <- byte_size(bytes) == seg.byte_size and Serialization.sha256(bytes) == seg.sha256,
          {:ok, next} <- verify_frames(s, seg, frames, bytes),
          true <-
            {seg.end_sample, seg.next_sequence} ==
@@ -320,27 +351,29 @@ defmodule MedEx.Storage.Records do
       next = %{next | segments: [seg | next.segments], byte_total: s.byte_total + seg.byte_size}
 
       if seg.config_epoch == :unknown do
-        span = %IntegritySpan{
+        add_span(next, %IntegritySpan{
           stream_id: s.cursor.stream.stream_id,
           source_epoch: s.cursor.stream.source_epoch,
           code: :configuration_unknown,
           source: "frame_header",
           first_sample: seg.first_sample,
           end_sample: seg.end_sample
-        }
-
-        add_span(next, span)
+        })
       else
         {:ok, next}
       end
     else
-      false -> {:error, :invalid_chunk}
+      false -> {:error, :invalid_group}
       error -> error
     end
   end
 
-  def apply_record(s, %{"type" => "gap", "gap" => raw} = record, _read)
-      when map_size(record) == 2 do
+  def apply_record(
+        s,
+        %{"schema" => "medex.journal.v4", "type" => "gap", "gap" => raw} = record,
+        _position
+      )
+      when map_size(record) == 3 do
     with {:ok, gap} <- Serialization.gap(raw),
          true <- not Map.has_key?(s.gap_ids, gap.id),
          {:ok, cursor, _} <- StreamCursor.plan_bound(s.cursor, {:gap, gap}),
@@ -361,6 +394,7 @@ defmodule MedEx.Storage.Records do
   def apply_record(
         s,
         %{
+          "schema" => "medex.journal.v4",
           "type" => "terminal",
           "status" => "failed",
           "reason" => "duplicate_conflict",
@@ -374,7 +408,7 @@ defmodule MedEx.Storage.Records do
         } = record,
         _read
       )
-      when map_size(record) == 4 and map_size(conflict) == 4 do
+      when map_size(record) == 5 and map_size(conflict) == 4 do
     if valid_conflict?(s, family, id, attempted, stored) do
       # The replay's claimed sample range may itself conflict. Refer to the
       # operation identity, without inventing a verified sample interval.
@@ -398,12 +432,15 @@ defmodule MedEx.Storage.Records do
     end
   end
 
-  def apply_record(s, %{"type" => "terminal", "status" => raw, "reason" => reason} = record, _)
-      when map_size(record) == 3 do
+  def apply_record(s, %{"schema" => "medex.journal.v4", "type" => "terminal",
+      "status" => raw, "reason" => reason} = record, _)
+      when map_size(record) == 4 do
     status = Serialization.enum!(raw, [:finished, :interrupted, :failed])
 
     if ContractRules.id?(reason) and (status != :finished or s.segments != []) and
-         (status != :failed or reason == "volatile_duplicate_conflict"),
+         ((status == :failed and reason == "volatile_duplicate_conflict") or
+            (status in [:finished, :interrupted] and
+               reason not in ["duplicate_conflict", "volatile_duplicate_conflict"])),
        do: {:ok, %{s | terminal: status, terminal_reason: reason}},
        else: {:error, :invalid_terminal}
   end
@@ -418,9 +455,8 @@ defmodule MedEx.Storage.Records do
         _ -> :invalid
       end
 
-    ContractRules.id?(id) and ContractRules.digest?(attempted) and ContractRules.digest?(stored) and
-      known == stored and
-      attempted != stored
+    ContractRules.id?(id) and ContractRules.digest?(attempted) and
+      ContractRules.digest?(stored) and known == stored and attempted != stored
   end
 
   defp n(v), do: Serialization.integer!(v)

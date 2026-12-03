@@ -49,14 +49,16 @@ invalid-value error before field access.
 in 0..2^64−1. No atoms are interned from input, JS numbers are not used for
 counters, and parse validates semantic round-trip equality. Byte decoding checks
 256 MiB maximum, at most 16 nested containers and at most 100,000 entries per
-array before JSON allocation. Journal bodies have a smaller 65,424-byte limit.
+array before JSON allocation. Record metadata has a separate 65,424-byte limit; group payloads are at most
+262,144 bytes and the complete MEC4 record is at most 327,684 bytes.
 Index parsing checks structure, not object bytes, authority or the terminal
 journal.
 
 The current byte-level specification and independent golden fixtures are in
-[current_format.md](current_format.md). MEX1's 48-byte header and MEJ1's 112-byte
-envelope/hash domains are unchanged. Identity body schema is
-`medex.journal.v3`, index schema is 3, and only those current schemas are read.
+[current_format.md](current_format.md). MEX1 retains its 48-byte wire header.
+Storage uses non-generation MEH4 chunk preambles and 116-byte MEC4 envelopes with
+revision-4 hash domains, `medex.journal.v4` metadata and schema-4 indexes. Only
+these current storage schemas are read.
 There is no SDK control-wire codec. Fabric owns its own protocol revision.
 
 ## Three distinct public outcomes
@@ -79,10 +81,12 @@ to oldest order. Each entry is the final receipt of the exact predecessor bytes
 verified during recursive import. A fresh journal has an empty list.
 
 `StreamIndex.predecessor` is nil or exactly the typed atom-key map
-`%{prefix: digest <> ".prefix", size: positive_integer, receipt: Receipt.t()}`.
-Its receipt must match descriptor identity and precede a distinct fence/journal.
-The independent verifier checks the actual frozen length, content-address, chain,
-receipt and allowed disposition. Gaps are exactly `%{id, irreversible: true,
+`%{fence: path_identifier, journal_id: identifier, chunk: positive_ordinal,
+end_offset: nonnegative_integer, receipt: Receipt.t()}`. Its receipt must exactly
+match that fence/journal and the descriptor identity, preceding a distinct
+successor fence/journal. The verifier resolves the validated sibling fence and
+checks the exact chunk boundary, complete referenced chain, receipt and allowed
+disposition. No historical bytes or per-group directory entries are copied. Gaps are exactly `%{id, irreversible: true,
 span, first_sequence, next_sequence}`; the same validator is used by planner,
 index and parser. Sample-only gaps advance samples without consuming sequence.
 Missing packets remain replay requests until the source declares irreversible
@@ -126,7 +130,12 @@ unknown result so the host can retire/monitor it.
 
 No client timeout kills or unlinks the writer. `retire/3` validates actual owner
 and fence, is allowed after expiry or closure, discards staging and closes through
-the normal path without sealing. Retirement queues behind admitted effects. An
+the normal path without sealing. `retire_with_prefix/3` retires a live File writer
+and returns its continuously verified `RecoveredPrefix` after known closure.
+It discards volatile staging and never flushes or seals. Its provenance is bound
+to the complete chunk set, exact current boundary and receipt, root incarnation,
+file identities and nanosecond modification/change stamps. Retirement queues
+behind admitted effects. An
 expired original outcome wait makes the writer close and retire after that
 operation completes. Owner/root death follows the same fail-stop path. A process
 DOWN, SQL rollback or timeout does not independently prove cancellation of an OS
@@ -145,6 +154,7 @@ It does not authenticate, allocate or check a remote envelope.
 |---|---:|---:|
 | Pending native bytes | 262,144 | 262,144 |
 | Group frames | 16 | 64 |
+| Physical chunk bytes | 16,777,216 | 16,777,216 |
 | Selected frame payload | 65,536, aligned to declared feasible frame | 65,536 |
 | Duration policy | None | u64 coordinates; no format duration cap |
 | Logical native bytes | 536,870,912 | 536,870,912 |
@@ -160,8 +170,12 @@ Selected limits may be narrower. `duration_seconds` is optional host policy.
 maximum; a lower source promise requires a correspondingly narrower descriptor.
 `defaults/0` and `maximum/0` are separate. No checkpoint interval is a limit.
 
-Every source attempt reserves a normal terminal plus a distinct terminal-only
-successor identity/terminal, two closure spans and one future predecessor link.
+Every source attempt reserves its worst legal terminal plus a distinct
+terminal-only successor identity/terminal, two closure spans and one future
+predecessor reference. The terminal byte reserve includes the maximum durable
+conflict witness and a possible full rollover preamble. Every new physical chunk
+charges `160 + preamble_meta_bytes`; metadata/envelope and native-payload budgets
+remain separate.
 Before its identity, five generations must remain: identity, one operation,
 normal terminal and two successor records. Source attempts have at most 31
 predecessors. Terminal-only admission needs an imported exact prefix and two
@@ -175,9 +189,11 @@ It detaches a payload sliced from a larger backing binary when retaining it, so
 pending native-byte accounting also bounds retained payload backing storage.
 After a successful open, the writer releases startup options and recovered-prefix
 inputs; the adopted storage view owns the retained recording history.
-Exact group-body size adds each metadata contribution and re-encodes only fixed
-segment fields. Commit concatenates native bytes and hashes that object once,
-then checks final actual canonical body size. Pressure is true when the next
+Exact group-metadata size adds each frame's contribution and re-encodes only
+fixed logical/commitment fields. Commit concatenates native bytes, hashes the
+payload once, checks final canonical metadata size, then derives physical segment
+offsets from the selected chunk and exact encoded record position. Offsets never
+appear in record metadata. Pressure is true when the next
 selected maximum payload cannot fit, the frame cap is reached, or a conservative
 complete next-body bound exceeds 65,424 bytes. A gap is always pressure-due.
 Conservative index entry growth is charged incrementally so admitted evidence
@@ -194,26 +210,40 @@ pipelined suffix, and ignore stale tokens. Stats expose exact pending body bytes
 accepted coordinates, pressure and oldest pending age. The SDK never flushes on behalf of a late owner. The oldest timestamp and age
 are both nil when staging is empty.
 
-`Storage.File.recover/2` is read-only and verifies every referenced journal and
-logical object occurrence in one chain-order pass. Unterminated prefixes have
-`index: nil`, no invented interrupted index. `confirm_prefix/2` additionally
-reestablishes all surviving object/prefix file and directory barriers before
-journal and journal-directory sync; recovery alone is not a new ACK for an
-uncertain formerly unsynced tail. `reconcile_terminal/2` performs independent
-verification and barriers, then exclusively installs and verifies the exact
-terminal index. It never synthesizes a missing terminal. Timeouts are positive
-and bounded to 300 s; read cancellation and uncertain index publication remain
-distinct, and blocked workers keep their local attempt lock until quiescence.
+`Storage.File.recover/2` is read-only and verifies every referenced chunk and
+logical waveform occurrence in chain order. It checks preambles, complete record
+checksums, canonical metadata, exact receipt boundaries and logical coverage.
+Unterminated prefixes have `index: nil`. A valid empty rolled preamble returns
+the preceding chunk's receipt and marks the uncommitted tail; a known receipt
+requiring a missing later generation returns `:missing_committed_record`.
+A complete conflicting preamble is corruption. Old fences remain read-only.
+Recovery never truncates evidence or reuses an old chunk filename for writing.
 
-`prepare_successor/2` is a specific technical preparation boundary for protected
-hosts: verify/copy and sync immutable predecessor dependencies outside SQL, returning a
-`RecoveredPrefix` carrying a local opaque preparation bound to target path,
-fence, descriptor, exact predecessor receipt, root incarnation and directory
-stamp. No journal identity is published. Fresh `start_link` admission checks
-those bindings and publishes only the preflighted identity. Unpublished files
-are unreachable evidence; losing authority does not justify publication or
-removal. Preparation uses the same storage implementation; it creates no process or
-durable ticket.
+`confirm_prefix/2` additionally syncs surviving referenced chunks and their
+directories before confirming uncertain writes. Pass `verified_prefix: prefix`
+from quiescent retirement or prior confirmation to reuse a continuously verified
+view from the same root incarnation. Reuse checks the exact identity/receipt,
+full chunk set, trusted namespace and inode/nanosecond timestamps in bounded
+batches. It performs no historical payload reads, per-segment links or historical
+file syncs. A changed root, stale token, unexpected mutation or uncertain tail
+forces cold validation. GNU `stat` supplies the nanosecond stamps on the supported
+Linux host; missing or failing stamp evidence cannot authorize warm reuse.
+
+`reconcile_terminal/2` independently verifies and confirms the terminal history,
+then exclusively installs and verifies the exact index. It never synthesizes a
+missing terminal. Timeouts are positive and bounded to 300 seconds; read failure
+and uncertain publication remain distinct, and blocked workers retain their
+attempt/root obligations until actual quiescence.
+
+`prepare_successor/2` verifies an exact predecessor reference outside SQL and
+creates the fresh target directory. It returns a `RecoveredPrefix` carrying
+local preparation bound to target path/fence, descriptor, exact predecessor
+receipt/offset, root incarnation and source/target change stamps. It does not
+copy, link or rewrite historical data and publishes no new identity. Under fresh
+host authority, `start_link` validates those bindings and publishes only the
+preflighted new MEH4 preamble and generation-1 identity. A partial preparation
+earns no receipt; the host retains its quota until quiescence is established.
+Preparation uses the same File adapter and creates no durable ticket or daemon.
 
 `read_verified_index(dir, digest, expected, max_bytes)` requires an explicit
 positive byte cap no larger than `RecordingLimits.maximum().index_bytes`. The
@@ -221,8 +251,11 @@ expected map contains exactly root_owner,
 index_digest, stream_id, source_epoch, descriptor_ref, fence and journal_id. It
 checks actual immutable index bytes/digest and provenance. The returned
 `VerifiedIndex` holds index identity, stamp/root token and segment lookup, with
-no clinical manifest. `read_verified_segment/3` rechecks provenance and actual
-bounded returned PCM bytes. Authorization belongs to the host before every read.
+no clinical manifest. Each segment has exactly `fence`, `chunk`, `record_offset`,
+`payload_offset`, `byte_size`, `sha256`, `first_sample`, `end_sample`,
+`first_sequence`, `next_sequence`, `descriptor_ref`, `config_epoch`.
+`read_verified_segment/3` rechecks provenance, resolves the validated sibling
+fence and bounded chunk range, and hashes the exact returned native bytes. Authorization belongs to the host before every read.
 Tokens cannot survive a root restart or replace full journal verification.
 
 Root ownership is the host's real Linux/POSIX `flock`, stable incarnation and

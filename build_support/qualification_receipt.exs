@@ -47,13 +47,34 @@ defmodule MedEx.Build.QualificationReceipt do
   def digests(files) do
     Enum.reduce_while(files, {:ok, %{}}, fn {name, path}, {:ok, acc} ->
       with {:ok, %{type: :regular}} <- File.lstat(path),
-           {:ok, bytes} <- File.read(path) do
-        {:cont, {:ok, Map.put(acc, name, sha256(bytes))}}
+           {:ok, digest} <- file_sha256(path) do
+        {:cont, {:ok, Map.put(acc, name, digest)}}
       else
         {:ok, %{type: type}} -> {:halt, {:error, {path, {:not_regular, type}}}}
         {:error, reason} -> {:halt, {:error, {path, reason}}}
       end
     end)
+  end
+
+  # Images and native fixtures may be large; proof hashing stays bounded.
+  def file_sha256(path) do
+    case :file.open(String.to_charlist(path), [:read, :binary, :raw]) do
+      {:ok, file} ->
+        try do
+          hash_blocks(file, :crypto.hash_init(:sha256))
+        after
+          :file.close(file)
+        end
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp hash_blocks(file, hash) do
+    case :file.read(file, 1_048_576) do
+      {:ok, block} -> hash_blocks(file, :crypto.hash_update(hash, block))
+      :eof -> {:ok, hash |> :crypto.hash_final() |> Base.encode16(case: :lower)}
+      {:error, reason} -> {:error, reason}
+    end
   end
 
   # Only retained proof inputs and reports belong in a native receipt. The

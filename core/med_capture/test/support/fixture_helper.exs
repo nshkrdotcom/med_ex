@@ -84,7 +84,7 @@ defmodule MedEx.CaptureFixture do
     root = Path.join(System.tmp_dir!(), "med_ex_artifacts_" <> suffix)
     File.mkdir!(root)
     {:ok, owner} = MedEx.TestRootOwner.start(root)
-    %{root: root, root_owner: owner, dir: Path.join(root, "attempt"), spec: spec()}
+    %{root: root, root_owner: owner, dir: Path.join(root, "f1"), spec: spec()}
   end
 
   def cleanup(fixture) do

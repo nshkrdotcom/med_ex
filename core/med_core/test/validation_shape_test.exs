@@ -5,7 +5,7 @@ defmodule MedEx.ValidationShapeTest do
   @fixtures Path.join(__DIR__, "fixtures/current_format/golden")
 
   setup do
-    [path] = Path.wildcard(Path.join(@fixtures, "terminal-v3/*.index.mej1"))
+    [path] = Path.wildcard(Path.join(@fixtures, "terminal-v4/*.index.mej1"))
     {:ok, index} = path |> File.read!() |> Serialization.stream_index()
     {:ok, measurement} = read("measurement.mej1", &Serialization.measurement/1)
     {:ok, status} = read("status.mej1", &Serialization.status_event/1)
@@ -19,7 +19,8 @@ defmodule MedEx.ValidationShapeTest do
       first_sample: segment.first_sample,
       sample_count: segment.end_sample - segment.first_sample,
       config_epoch: segment.config_epoch,
-      payload: File.read!(Path.join([@fixtures, "terminal-v3", segment.key]))
+      payload: Path.join([@fixtures, "terminal-v4", "00000001.mec4"])
+        |> File.read!() |> binary_part(segment.payload_offset, segment.byte_size)
     }
 
     %{index: index, frame: frame, measurement: measurement, status: status}

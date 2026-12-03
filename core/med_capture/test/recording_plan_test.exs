@@ -44,7 +44,7 @@ defmodule MedEx.RecordingPlanTest do
       end
 
     [short, long] = plans
-    assert long.identity_bytes - short.identity_bytes == 64
+    assert long.identity_bytes - short.identity_bytes == 128
     assert long.reserve == short.reserve
   end
 

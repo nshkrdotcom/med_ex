@@ -66,6 +66,13 @@ mix run --no-start -e '
     other -> raise("cannot load installed SDK: #{inspect(other)}")
   end
   if MedEx.Contract.api_revision() != 3, do: raise("wrong API revision")
+  segment_keys = ~w(fence chunk record_offset payload_offset byte_size sha256
+                    first_sample end_sample first_sequence next_sequence
+                    descriptor_ref config_epoch)a
+  unless Enum.sort(Map.keys(Map.from_struct(MedEx.SegmentRef.__struct__()))) ==
+           Enum.sort(segment_keys), do: raise("wrong revision-4 SegmentRef shape")
+  unless MedEx.StreamIndex.__struct__().schema_version == 4,
+    do: raise("wrong physical storage index revision")
   deps = Mix.Project.deps_paths()
   unless Map.keys(deps) == [:med_ex], do: raise("SDK example dependency closure is not standalone")
   path = Path.expand(deps.med_ex)

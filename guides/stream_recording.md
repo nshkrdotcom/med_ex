@@ -52,6 +52,8 @@ transaction and does not allocate a waveform writer.
 
 Every source-writable attempt reserves capacity for its ordinary terminal and
 a terminal-only recovery successor, including five aggregate generations at
-admission and a future predecessor link. Durations are optional host policy, not part of the recording format.
+admission, maximum conflict evidence and possible rollover preambles. Successors
+reference exact sibling-fence chunk boundaries; old fences remain read-only.
+Durations are optional host policy, separate from the recording format.
 See [technical_contract.md](technical_contract.md) for complete budgets and
 [current_format.md](current_format.md) for independent byte verification.

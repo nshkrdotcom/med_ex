@@ -19,6 +19,7 @@ groups = [
      {"guides/host_integration.md", "Host Integration and Root Ownership"},
      {"guides/source_development.md", "Consumption, Extensions, and Verification"},
      {"guides/current_format.md", "Current Binary and Typed Formats"},
+     {"guides/power_loss_qualification.md", "Disposable VM Power-Loss Qualification"},
      {"guides/releasing.md", "Coordinated Release"}
    ]},
   {"Horizon", [{"guides/product_horizon.md", "Medical-Device Product Horizon"}]},

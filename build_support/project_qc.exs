@@ -192,7 +192,11 @@ defmodule MedEx.Build.ProjectQC do
     patterns =
       case Mix.Project.config()[:app] do
         :med_ex ->
-          ~w(mix.exs .formatter.exs .credo.exs core/*/{mix,.formatter}.exs core/*/{lib,test}/**/*.{ex,exs} test/**/*.{ex,exs} build_support/**/*.{ex,exs} tools/cli_recorder.exs tools/maintainer/**/*.{ex,exs} examples/standalone_owner/**/*.{ex,exs})
+          ~w(mix.exs .formatter.exs .credo.exs core/*/{mix,.formatter}.exs
+             core/*/{lib,test}/**/*.{ex,exs} test/**/*.{ex,exs}
+             build_support/**/*.{ex,exs} qualification/**/*.{ex,exs}
+             tools/cli_recorder.exs tools/maintainer/**/*.{ex,exs}
+             examples/standalone_owner/**/*.{ex,exs})
 
         @coordinator ->
           ~w(mix.exs .formatter.exs .credo.exs {config,build_support,ops,examples,tools}/**/*.{ex,exs})

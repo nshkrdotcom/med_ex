@@ -70,6 +70,18 @@ defmodule MedEx.StreamWriter do
 
   def retire(_, _, _), do: {:error, :invalid_call}
 
+  @doc "Retire after admitted I/O and return the exact continuously verified durable view."
+  def retire_with_prefix(pid, fence, timeout)
+      when is_pid(pid) and is_integer(timeout) and timeout > 0 do
+    GenServer.call(pid, {fence, :retire_with_prefix}, timeout)
+  catch
+    :exit, reason ->
+      MedEx.Storage.report_failure(:exit, reason, __STACKTRACE__)
+      {:error, {:unknown, :retirement_unavailable}}
+  end
+
+  def retire_with_prefix(_, _, _), do: {:error, :invalid_call}
+
   defp local_call(pid, fence, request, timeout, kind)
        when is_pid(pid) and is_integer(timeout) and timeout > 0 do
     cutoff = now() + timeout
@@ -200,6 +212,16 @@ defmodule MedEx.StreamWriter do
     do: {:reply, {:error, :stale_fence}, s}
 
   def handle_call({fence, _}, _, s) when fence != s.fence, do: {:reply, {:error, :stale_fence}, s}
+
+  def handle_call({_, :retire_with_prefix}, _, %{lifecycle: :live, storage: File} = s) do
+    case safely(fn -> File.retire_with_prefix(s.adapter) end) do
+      {:ok, prefix} -> {:stop, :normal, {:ok, prefix}, %{s | adapter: nil}}
+      error -> {:stop, :normal, error, s}
+    end
+  end
+
+  def handle_call({_, :retire_with_prefix}, _, s),
+    do: {:reply, {:error, :not_live}, s}
 
   def handle_call({_, :retire}, _, s) do
     case close_adapter(s) do
@@ -426,7 +448,9 @@ defmodule MedEx.StreamWriter do
     do: {:reply, {:error, :profile_message_limit}, s}
 
   defp admit_stage(s, group, cursor) do
-    case RecordingLimits.admit(s.limits, s.usage, Records.pending_usage(group), cursor, s.reserve) do
+    pending = Records.pending_usage(group)
+
+    case RecordingLimits.admit(s.limits, s.usage, pending, cursor, s.reserve) do
       :ok ->
         next = %{
           s

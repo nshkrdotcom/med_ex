@@ -39,7 +39,7 @@ class PrepareCandidatesTest(unittest.TestCase):
             (repo / "mix.lock").write_text("[]")
             shutil.copy2(matrix, repo / "build_support/release_matrix.json")
             self.git(repo, "init", "-q")
-        for name in ("prepare_candidates.sh", "host_inputs.py"):
+        for name in ("prepare_candidates.sh", "host_inputs.py", "with_host_lock.sh"):
             shutil.copy2(SOURCE / "build_support" / name, self.sdk / "build_support")
         (self.sdk / "build_support/detached_artifacts.exs").write_text("# External verifier boundary\n")
         (self.sdk / ".gitignore").write_text("__pycache__/\n")
@@ -146,6 +146,8 @@ else:
             self.commit(repo)
         self.bundle(self.sdk, "med_ex", "sdk-bundle", (self.registry / "tarballs" / f"med_ex-{self.versions['med_ex']}.tar").read_bytes())
         self.env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", TEST_ROOT=str(self.root), PYTHONDONTWRITEBYTECODE="1")
+        # The fixture acquires the shipped real host lock for every invocation.
+        self.env.pop("MED_QUALIFICATION_HELD_LOCK", None)
         self.update_expectations()
 
     def update_expectations(self):

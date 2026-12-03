@@ -35,7 +35,7 @@ defmodule StandaloneOwnerTest do
 
   test "pressure settles synchronously and a stale timer cannot checkpoint the next group", f do
     {:ok, state} =
-      StandaloneOwner.open(Path.join(f.root, "attempt"), f.guard,
+      StandaloneOwner.open(Path.join(f.root, "local-1"), f.guard,
         pending_frames: 2,
         interval_ms: 10_000
       )
@@ -55,7 +55,7 @@ defmodule StandaloneOwnerTest do
   end
 
   test "oldest deadline causes explicit timer checkpoint without a fresh source record", f do
-    {:ok, state} = StandaloneOwner.open(Path.join(f.root, "attempt"), f.guard, interval_ms: 20)
+    {:ok, state} = StandaloneOwner.open(Path.join(f.root, "local-1"), f.guard, interval_ms: 20)
 
     {:ok, pending} =
       StandaloneOwner.stage(
@@ -75,7 +75,7 @@ defmodule StandaloneOwnerTest do
 
   test "owner death drops stage; explicit confirmation and successor replay preserve source", f do
     test = self()
-    dir = Path.join(f.root, "attempt")
+    dir = Path.join(f.root, "local-1")
 
     owner =
       spawn(fn ->
@@ -102,7 +102,7 @@ defmodule StandaloneOwnerTest do
     assert prefix.receipt.durable_sequence == 0 and prefix.index == nil
 
     {:ok, next} =
-      StandaloneOwner.open(Path.join(f.root, "successor"), f.guard,
+      StandaloneOwner.open(Path.join(f.root, "local-2"), f.guard,
         fence: "local-2",
         predecessor: prefix
       )
@@ -114,6 +114,36 @@ defmodule StandaloneOwnerTest do
     {:ok, replayed} = StandaloneOwner.stage(reset, frame)
     assert {:ok, verified} = StandaloneOwner.close(replayed)
     assert verified.receipt.durable_sequence == 1
+  end
+
+  test "quiescent handoff retains exact chunk references without copying history", f do
+    directory = Path.join(f.root, "local-1")
+    {:ok, state} = StandaloneOwner.open(directory, f.guard, interval_ms: 10_000)
+    frame = StandaloneOwner.frame(state.stream, 0, :binary.copy(<<1>>, 32))
+    {:ok, staged} = StandaloneOwner.stage(state, frame)
+    {:ok, ready} = StandaloneOwner.settle(staged)
+    {:ok, prefix} = StreamWriter.retire_with_prefix(ready.writer, ready.fence, 5_000)
+    :ok = StandaloneOwner.stop(ready)
+    assert prefix.receipt == ready.receipt
+    assert prefix.provenance.durability == :confirmed
+
+    {:ok, confirmed} = Store.confirm_prefix(directory,
+      stream: ready.stream, fence: ready.fence, root_owner: f.guard,
+      known_receipt: ready.receipt, verified_prefix: prefix)
+    target = Path.join(f.root, "local-2")
+    {:ok, prepared} = Store.prepare_successor(target,
+      stream: ready.stream, fence: "local-2", root_owner: f.guard, predecessor: confirmed)
+    assert File.ls!(target) == []
+    {:ok, next} = StandaloneOwner.open(target, f.guard,
+      fence: "local-2", predecessor: prepared)
+    {:ok, staged} = StandaloneOwner.stage(next,
+      StandaloneOwner.frame(next.stream, 1, :binary.copy(<<2>>, 32)))
+    {:ok, verified} = StandaloneOwner.close(staged)
+    assert verified.index.schema_version == 4
+    assert Enum.map(verified.index.segments, & &1.fence) == ["local-1", "local-2"]
+    assert verified.receipt.durable_sequence == 2
+    assert File.exists?(Path.join(directory, "00000001.mec4"))
+    assert length(Path.wildcard(Path.join(target, "*.mec4"))) == 1
   end
 
   test "sparse event-only use validates exact decimal and raw bytes without a writer" do
