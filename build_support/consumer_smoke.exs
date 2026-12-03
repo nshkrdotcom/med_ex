@@ -1,6 +1,5 @@
 defmodule ExternalDeviceDriverTest do
   use ExUnit.Case, async: true
-  alias MedEx.Build.PublicAPI
   alias Mix.Dep.Lock
 
   setup context do
@@ -84,6 +83,8 @@ defmodule ExternalDeviceDriverTest do
   end
 
   if System.fetch_env!("SDK_PROFILE") in ["base", "both"] do
+    alias MedEx.Build.PublicAPI
+
     Code.require_file("public_api.exs", __DIR__)
 
     test "installed base exposes exactly the current supported contracts" do
