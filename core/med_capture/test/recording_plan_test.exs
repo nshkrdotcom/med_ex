@@ -2,6 +2,7 @@ defmodule MedEx.RecordingPlanTest do
   use ExUnit.Case, async: true
   alias MedEx.CaptureFixture, as: F
   alias MedEx.{RecordingLimits, RecordingPlan, StreamWriter}
+  alias MedEx.Storage.Preflight
 
   test "pure caller preflights keep both actual fence sizes and allocate no path" do
     path = Path.join(System.tmp_dir!(), "preflight-no-io-#{System.unique_integer([:positive])}")
@@ -35,7 +36,7 @@ defmodule MedEx.RecordingPlanTest do
         ]
 
         assert {:ok, plan} = RecordingPlan.preflight(opts)
-        assert {:ok, ^plan} = MedEx.Storage.Preflight.run(opts)
+        assert {:ok, ^plan} = Preflight.run(opts)
         assert plan.max_frame_payload_bytes == 1920 and plan.max_frame_samples == 960
         refute Elixir.File.exists?(path)
         plan

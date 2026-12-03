@@ -97,14 +97,18 @@ defmodule MedEx.Storage.RootAuthority do
       {:ok, %{type: :directory, uid: owner} = stat} when owner == uid or owner == 0 ->
         # Sticky ancestors protect the owned next directory from replacement;
         # the granted root itself has the stricter ownership and mode check.
-        if trusted_directory_stat?(stat, uid, :ancestor) do
-          if path == "/", do: :ok, else: check_ancestors(Path.dirname(path), uid)
-        else
-          {:error, :untrusted_root_permissions}
-        end
+        continue_ancestors(path, stat, uid)
 
       _ ->
         {:error, :untrusted_root_path}
+    end
+  end
+
+  defp continue_ancestors(path, stat, uid) do
+    cond do
+      not trusted_directory_stat?(stat, uid, :ancestor) -> {:error, :untrusted_root_permissions}
+      path == "/" -> :ok
+      true -> check_ancestors(Path.dirname(path), uid)
     end
   end
 end

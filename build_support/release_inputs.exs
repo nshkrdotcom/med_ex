@@ -11,13 +11,8 @@ defmodule MedEx.Build.ReleaseInputs do
     head = root |> Receipt.git!(["rev-parse", "HEAD"]) |> String.trim()
     matrix = Path.join(root, "build_support/release_matrix.json")
 
-    unless report["schema_revision"] == 1 and report["repository"] == "med_ex" and
-             report["commit"] == head and report["selection"] == selection and
-             report["expected_keys"] == scope.expected_keys and report["stages"] == scope.stages and
-             report["matrix_sha256"] == file_digest!(matrix) and
-             report["status"] == "ready" and report["qualification_receipt"] == false and
-             is_list(report["checks"]) and Enum.map(report["checks"], & &1["id"]) == scope.inputs and
-             Enum.all?(report["checks"], &(&1["status"] == "ready")),
+    unless preflight_matches?(report, head, matrix, scope, selection) and
+             preflight_checks_ready?(report["checks"], scope.inputs),
            do:
              raise("Release requires current successful preflight for its exact selected inputs")
 
@@ -26,6 +21,19 @@ defmodule MedEx.Build.ReleaseInputs do
 
     recheck!(report["checks"])
     {Receipt.sha256(bytes), report["selection"], scope.expected_keys}
+  end
+
+  defp preflight_matches?(report, head, matrix, scope, selection) do
+    report["schema_revision"] == 1 and report["repository"] == "med_ex" and
+      report["commit"] == head and report["selection"] == selection and
+      report["expected_keys"] == scope.expected_keys and report["stages"] == scope.stages and
+      report["matrix_sha256"] == file_digest!(matrix) and
+      report["status"] == "ready" and report["qualification_receipt"] == false
+  end
+
+  defp preflight_checks_ready?(checks, inputs) do
+    is_list(checks) and Enum.map(checks, & &1["id"]) == inputs and
+      Enum.all?(checks, &(&1["status"] == "ready"))
   end
 
   # Rehash the canonical object used by each functional host probe. In
@@ -45,24 +53,27 @@ defmodule MedEx.Build.ReleaseInputs do
   def external!(opts) do
     for key <- [:artifacts, :expectations, :released], path = opts[key], path do
       document = path |> File.read!() |> JSON.decode!()
-
-      files =
-        if key == :expectations do
-          for {_name, entry} <- document["packages"],
-              key <- ~w(public_key signature),
-              value = entry[key],
-              value do
-            unless Path.type(value) == :absolute,
-              do: raise("Released trust inputs must use absolute paths")
-
-            {value, file_digest!(value)}
-          end
-        else
-          manifest_files!(path)
-        end
-
+      files = external_files!(key, path, document)
       {key, Path.expand(path), file_digest!(path), files, document}
     end
+  end
+
+  defp external_files!(:expectations, _path, document) do
+    for {_name, entry} <- document["packages"],
+        key <- ~w(public_key signature),
+        value = entry[key],
+        value do
+      trust_input_digest!(value)
+    end
+  end
+
+  defp external_files!(_key, path, _document), do: manifest_files!(path)
+
+  defp trust_input_digest!(value) do
+    unless Path.type(value) == :absolute,
+      do: raise("Released trust inputs must use absolute paths")
+
+    {value, file_digest!(value)}
   end
 
   def manifest_files!(path) do

@@ -17,12 +17,12 @@ defmodule MedEx.Storage.File do
   }
 
   alias MedEx.Storage.{
-    RootAuthority,
     Journal,
     Objects,
     Preflight,
     Records,
     RecoveredPrefix,
+    RootAuthority,
     Transfer,
     Usage,
     VerifiedIndex

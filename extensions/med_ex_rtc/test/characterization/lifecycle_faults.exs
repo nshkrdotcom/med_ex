@@ -1,3 +1,4 @@
+# credo:disable-for-this-file Credo.Check.Warning.WrongTestFilename
 # Explicit isolated VM: mix test test/characterization/lifecycle_faults.exs
 # MED_EX_RTC_FAULT_SOURCE_ROOT may point to the pinned baseline checkout. The
 # same external invariants run against it; a baseline violation is evidence.
@@ -207,14 +208,14 @@ defmodule MedEx.RTC.LifecycleFaults do
     assert length(children) == 2 and Enum.all?(children, &is_pid/1)
     refs = Enum.map([provider, pc | children], &{Process.monitor(&1), &1})
 
-    on_exit(fn ->
-      Enum.each([provider, pc | children], fn pid ->
-        Process.unlink(pid)
-        if Process.alive?(pid), do: Process.exit(pid, :kill)
-      end)
-    end)
+    on_exit(fn -> Enum.each([provider, pc | children], &kill_process/1) end)
 
     refs
+  end
+
+  defp kill_process(pid) do
+    Process.unlink(pid)
+    if Process.alive?(pid), do: Process.exit(pid, :kill)
   end
 
   defp observe_all(refs, timeout) do

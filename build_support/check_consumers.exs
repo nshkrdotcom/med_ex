@@ -5,9 +5,9 @@ Code.require_file("release_inputs.exs", __DIR__)
 defmodule MedEx.ConsumerCheck do
   @moduledoc false
 
+  alias MedEx.Build.ArchiveRegistry, as: Registry
   alias MedEx.Build.QualificationReceipt, as: Receipt
   alias MedEx.Build.QualificationScope, as: Scope
-  alias MedEx.Build.ArchiveRegistry, as: Registry
   alias MedEx.Build.ReleaseInputs
 
   @repo Path.expand("..", __DIR__)
@@ -238,34 +238,31 @@ defmodule MedEx.ConsumerCheck do
     end
 
     with_registry(ctx, archives, fn env, _packages ->
-      if opts[:verify_installed] do
-        verify_manifest_consumers!(ctx, inputs, manifest, env)
-      else
-        {_, status} =
-          System.cmd(program, args,
-            cd: File.cwd!(),
-            env: env,
-            stderr_to_stdout: true,
-            into: IO.stream(:stdio, :line)
-          )
-
-        if status != 0, do: raise("Selected registry command exited #{status}")
-      end
+      run_manifest_registry_action!(ctx, inputs, manifest, opts, program, args, env)
     end)
   end
 
+  defp run_manifest_registry_action!(ctx, inputs, manifest, opts, program, args, env) do
+    if opts[:verify_installed] do
+      verify_manifest_consumers!(ctx, inputs, manifest, env)
+    else
+      {_, status} =
+        System.cmd(program, args,
+          cd: File.cwd!(),
+          env: env,
+          stderr_to_stdout: true,
+          into: IO.stream(:stdio, :line)
+        )
+
+      if status != 0, do: raise("Selected registry command exited #{status}")
+    end
+  end
+
   defp verify_manifest_consumers!(ctx, inputs, manifest, env) do
-    keys = inputs["expected_keys"]
-
-    unless Enum.all?(keys, &(&1 in Enum.map(@apps, fn app -> to_string(app) end))),
-      do: raise("SDK installed verification accepts only the selected SDK closure")
-
-    apps = Enum.map(keys, &String.to_existing_atom/1)
+    apps = verified_manifest_apps!(inputs["expected_keys"])
 
     profiles =
-      Enum.filter(@profiles, fn {_profile, wanted} ->
-        Enum.all?(wanted, &(&1 in apps))
-      end)
+      Enum.filter(@profiles, fn {_profile, wanted} -> Enum.all?(wanted, &(&1 in apps)) end)
 
     archives =
       Map.new(inputs["packages"], fn {name, entry} ->
@@ -274,7 +271,21 @@ defmodule MedEx.ConsumerCheck do
       end)
 
     consumer_matrix!(ctx, "registry", registry_specs(), profiles, env, archives)
+    verify_installed_profiles!(ctx, profiles)
+    if :med_ex_rtc in apps, do: verify_installed_srtp_source!(ctx, env)
+    if :med_ex in apps, do: verify_installed_standalone!(ctx, manifest, env)
+  end
 
+  defp verified_manifest_apps!(keys) do
+    allowed = Enum.map(@apps, &to_string/1)
+
+    unless Enum.all?(keys, &(&1 in allowed)),
+      do: raise("SDK installed verification accepts only the selected SDK closure")
+
+    Enum.map(keys, &String.to_existing_atom/1)
+  end
+
+  defp verify_installed_profiles!(ctx, profiles) do
     for {profile, _apps} <- profiles do
       role = if profile == :both, do: "sdk", else: to_string(profile)
       work = Path.join([ctx.stage, "consumers", "registry-#{profile}"])
@@ -295,73 +306,64 @@ defmodule MedEx.ConsumerCheck do
         ctx.stage
       )
     end
+  end
 
-    if :med_ex_rtc in apps do
-      project = Path.join([ctx.stage, "consumers", "registry-rtc"])
-      target = Path.join(ctx.evidence || ctx.stage, "srtp-source-consumer")
-      report = Path.join(ctx.evidence || ctx.stage, "srtp-source-input.json")
+  defp verify_installed_srtp_source!(ctx, env) do
+    project = Path.join([ctx.stage, "consumers", "registry-rtc"])
+    target = Path.join(ctx.evidence || ctx.stage, "srtp-source-consumer")
+    report = Path.join(ctx.evidence || ctx.stage, "srtp-source-input.json")
 
-      command!(
-        ctx,
-        "srtp-source",
-        "bash",
-        [
-          Path.join(@repo, "build_support/check_srtp_source.sh"),
-          project,
-          target,
-          report
-        ],
-        @repo,
-        env
-      )
+    command!(
+      ctx,
+      "srtp-source",
+      "bash",
+      [Path.join(@repo, "build_support/check_srtp_source.sh"), project, target, report],
+      @repo,
+      env
+    )
 
-      mix!(ctx, "srtp-source-test", target, ["test", "--warnings-as-errors"], [
-        {"SDK_PROFILE", "rtc"},
-        {"SDK_TRANSPORT", "registry"},
-        {"SDK_SOURCE_ROOT", @repo},
-        {"SDK_MODULE_INVENTORY", Path.join(ctx.evidence || ctx.stage, "srtp-source-modules.json")}
-        | env
-      ])
+    mix!(ctx, "srtp-source-test", target, ["test", "--warnings-as-errors"], [
+      {"SDK_PROFILE", "rtc"},
+      {"SDK_TRANSPORT", "registry"},
+      {"SDK_SOURCE_ROOT", @repo},
+      {"SDK_MODULE_INVENTORY", Path.join(ctx.evidence || ctx.stage, "srtp-source-modules.json")}
+      | env
+    ])
 
-      command!(
-        ctx,
-        "installed-srtp-source",
-        "elixir",
-        [
-          Path.join(__DIR__, "detached_artifacts.exs"),
-          "installed",
-          ctx.verified_inputs,
-          target,
-          "rtc",
-          Path.join(ctx.evidence || ctx.stage, "installed-srtp-source.json")
-        ],
-        ctx.stage
-      )
+    command!(
+      ctx,
+      "installed-srtp-source",
+      "elixir",
+      [
+        Path.join(__DIR__, "detached_artifacts.exs"),
+        "installed",
+        ctx.verified_inputs,
+        target,
+        "rtc",
+        Path.join(ctx.evidence || ctx.stage, "installed-srtp-source.json")
+      ],
+      ctx.stage
+    )
 
-      File.cp!(
-        Path.join(target, "mix.lock"),
-        Path.join(ctx.evidence || ctx.stage, "srtp-source.mix.lock")
-      )
+    File.cp!(
+      Path.join(target, "mix.lock"),
+      Path.join(ctx.evidence || ctx.stage, "srtp-source.mix.lock")
+    )
 
-      File.rm_rf!(target)
-    end
+    File.rm_rf!(target)
+  end
 
-    if :med_ex in apps do
-      target = Path.join(ctx.evidence || ctx.stage, "standalone-installed")
+  defp verify_installed_standalone!(ctx, manifest, env) do
+    target = Path.join(ctx.evidence || ctx.stage, "standalone-installed")
 
-      command!(
-        ctx,
-        "installed-standalone",
-        "bash",
-        [
-          Path.join(@repo, "qualification/check_installed.sh"),
-          target,
-          manifest
-        ],
-        @repo,
-        env
-      )
-    end
+    command!(
+      ctx,
+      "installed-standalone",
+      "bash",
+      [Path.join(@repo, "qualification/check_installed.sh"), target, manifest],
+      @repo,
+      env
+    )
   end
 
   defp selected_manifest_locks(manifest, matrix) do
@@ -369,21 +371,23 @@ defmodule MedEx.ConsumerCheck do
     document = read_json!(manifest)
 
     Enum.map(document["expected_keys"], fn name ->
-      entry = document["packages"][name]
-
-      if entry["origin"] == "released" do
-        Path.expand(entry["released_lock"], Path.dirname(manifest))
-      else
-        declaration = Map.fetch!(catalog, name)
-
-        root =
-          if declaration["repository"] == "med_ex",
-            do: @repo,
-            else: Path.expand("../med_fabric", @repo)
-
-        Path.join([root, declaration["path"], "mix.lock"])
-      end
+      manifest_lock_path(manifest, catalog, name, document["packages"][name])
     end)
+  end
+
+  defp manifest_lock_path(manifest, _catalog, _name, %{"origin" => "released"} = entry) do
+    Path.expand(entry["released_lock"], Path.dirname(manifest))
+  end
+
+  defp manifest_lock_path(_manifest, catalog, name, _entry) do
+    declaration = Map.fetch!(catalog, name)
+
+    root =
+      if declaration["repository"] == "med_ex",
+        do: @repo,
+        else: Path.expand("../med_fabric", @repo)
+
+    Path.join([root, declaration["path"], "mix.lock"])
   end
 
   defp run_sdk_registry(ctx, opts, program, args) do
@@ -465,12 +469,21 @@ defmodule MedEx.ConsumerCheck do
     (!needs_registry or opts[:registry] == true) and
       Enum.count(selections, &opts[&1]) <= 1 and
       valid_invoker?(opts[:weld_invoker], opts[:projected_packages]) and
-      is_nil(opts[:registry_manifest]) == is_nil(opts[:registry_expectations]) and
-      (is_nil(opts[:registry_manifest]) or Keyword.get_values(opts, :package) == []) and
-      Enum.all?(Keyword.get_values(opts, :package), &(&1 in ~w(med_ex med_ex_opus med_ex_rtc))) and
-      length(Keyword.get_values(opts, :package)) ==
-        length(Enum.uniq(Keyword.get_values(opts, :package))) and
-      (!opts[:verify_installed] or is_binary(opts[:registry_manifest])) and
+      registry_manifest_options?(opts) and
+      registry_command_options?(opts, command)
+  end
+
+  defp registry_manifest_options?(opts) do
+    packages = Keyword.get_values(opts, :package)
+
+    is_nil(opts[:registry_manifest]) == is_nil(opts[:registry_expectations]) and
+      (is_nil(opts[:registry_manifest]) or packages == []) and
+      Enum.all?(packages, &(&1 in ~w(med_ex med_ex_opus med_ex_rtc))) and
+      length(packages) == length(Enum.uniq(packages))
+  end
+
+  defp registry_command_options?(opts, command) do
+    (!opts[:verify_installed] or is_binary(opts[:registry_manifest])) and
       opts[:registry] == true == (command != [] or opts[:verify_installed] == true) and
       (!opts[:verify_installed] or command == [])
   end
@@ -816,16 +829,18 @@ defmodule MedEx.ConsumerCheck do
 
   defp selected_registry_apps(opts) do
     case Keyword.get_values(opts, :package) do
-      [] ->
-        @apps
-
-      names ->
-        unless length(names) == length(Enum.uniq(names)) and
-                 Enum.all?(names, &(&1 in Enum.map(@apps, fn app -> to_string(app) end))),
-               do: raise("Select known SDK packages without duplicates")
-
-        Enum.filter(@apps, &(to_string(&1) in names))
+      [] -> @apps
+      names -> validate_registry_apps!(names)
     end
+  end
+
+  defp validate_registry_apps!(names) do
+    allowed = Enum.map(@apps, &to_string/1)
+
+    unless length(names) == length(Enum.uniq(names)) and Enum.all?(names, &(&1 in allowed)),
+      do: raise("Select known SDK packages without duplicates")
+
+    Enum.filter(@apps, &(to_string(&1) in names))
   end
 
   defp transport_specs!(ctx, name, apps \\ @apps) do
@@ -1208,32 +1223,29 @@ defmodule MedEx.ConsumerCheck do
 
     mix!(ctx, "#{label}-tree", work, ["deps.tree"], test_env)
 
-    if :med_ex_rtc in apps do
-      report = Path.join(ctx.stage, "#{label}-srtp-input.json")
-
-      command!(
-        ctx,
-        "#{label}-srtp-input",
-        "bash",
-        [
-          Path.join(@repo, "build_support/prepare_srtp_input.sh"),
-          work,
-          report
-        ],
-        @repo,
-        [{"MIX_ENV", "test"} | test_env]
-      )
-
-      if ctx.evidence,
-        do:
-          File.cp!(
-            report,
-            Path.join(ctx.evidence, "#{label}-srtp-input.json")
-          )
-    end
+    if :med_ex_rtc in apps, do: prepare_cell_srtp!(ctx, label, work, test_env)
 
     mix!(ctx, "#{label}-compile", work, ["compile", "--warnings-as-errors"], test_env)
+    execute_cell_tests!(ctx, name, label, profile, work, inventory, outputs, test_env)
+  end
 
+  defp prepare_cell_srtp!(ctx, label, work, test_env) do
+    report = Path.join(ctx.stage, "#{label}-srtp-input.json")
+
+    command!(
+      ctx,
+      "#{label}-srtp-input",
+      "bash",
+      [Path.join(@repo, "build_support/prepare_srtp_input.sh"), work, report],
+      @repo,
+      [{"MIX_ENV", "test"} | test_env]
+    )
+
+    if ctx.evidence,
+      do: File.cp!(report, Path.join(ctx.evidence, "#{label}-srtp-input.json"))
+  end
+
+  defp execute_cell_tests!(ctx, name, label, profile, work, inventory, outputs, test_env) do
     if ctx.optimized && name != "direct" do
       output =
         mix!(ctx, "#{label}-smoke", work, ["test", "test/consumer_smoke_test.exs"], test_env)

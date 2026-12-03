@@ -9,30 +9,40 @@ defmodule MedEx.Build.QualificationScope do
   # launcher validates flags before probing dependencies or resolving siblings.
   def release(matrix, repository, package, all?) do
     catalog = Map.new(matrix["packages"], &{&1["name"], &1})
+    validate_release_catalog!(matrix, repository, catalog)
+    owned = for p <- matrix["packages"], p["repository"] == repository, do: p["name"]
+    selected = select_release_packages!(matrix, repository, owned, package, all?)
+    closure = release_closure(selected, catalog, MapSet.new()) |> MapSet.to_list() |> Enum.sort()
+    host = matrix["qualification_host"]
+    stages = select_release_stages!(host, repository, selected, all?)
+    inputs = resolve_release_inputs(host, stages, closure -- selected)
+    %{packages: selected, expected_keys: closure, stages: stages, inputs: inputs}
+  end
+
+  defp validate_release_catalog!(matrix, repository, catalog) do
     family = ~w(med_ex med_ex_opus med_ex_rtc mf_exam mf_handheld mf_preview)
 
     unless repository in ["med_ex", "med_fabric"] and
              Enum.sort(Map.keys(catalog)) == Enum.sort(family) and
              length(matrix["packages"]) == 6,
            do: raise(ArgumentError, "Invalid release repository or six-package catalog")
+  end
 
-    owned = for p <- matrix["packages"], p["repository"] == repository, do: p["name"]
-
+  defp select_release_packages!(matrix, repository, owned, package, all?) do
     unless not is_nil(package) != (all? == true),
       do: raise(ArgumentError, "Select exactly one of --package and --all")
 
     unless is_nil(package) or package in owned,
       do: raise(ArgumentError, "Package does not belong to #{repository}")
 
-    selected =
-      cond do
-        all? == true and repository == "med_fabric" -> Enum.map(matrix["packages"], & &1["name"])
-        all? -> owned
-        true -> [package]
-      end
+    cond do
+      all? == true and repository == "med_fabric" -> Enum.map(matrix["packages"], & &1["name"])
+      all? -> owned
+      true -> [package]
+    end
+  end
 
-    closure = release_closure(selected, catalog, MapSet.new()) |> MapSet.to_list() |> Enum.sort()
-    host = matrix["qualification_host"]
+  defp select_release_stages!(host, repository, selected, all?) do
     stages = Enum.flat_map(selected, &Map.fetch!(host["packages"], &1)) |> Enum.uniq()
 
     stages =
@@ -43,13 +53,15 @@ defmodule MedEx.Build.QualificationScope do
     unless Enum.all?(stages, &Map.has_key?(host["stages"], &1)),
       do: raise(ArgumentError, "Selected release stage has no host declaration")
 
-    inputs = Enum.flat_map(stages, &host["stages"][&1]["inputs"])
+    stages
+  end
 
+  defp resolve_release_inputs(host, stages, runtime_deps) do
     inputs =
-      inputs ++ Enum.flat_map(closure -- selected, &Map.get(host["runtime_inputs"], &1, []))
+      Enum.flat_map(stages, &host["stages"][&1]["inputs"]) ++
+        Enum.flat_map(runtime_deps, &Map.get(host["runtime_inputs"], &1, []))
 
-    inputs = Enum.reduce(inputs, [], &release_input(&1, host["inputs"], &2, []))
-    %{packages: selected, expected_keys: closure, stages: stages, inputs: inputs}
+    Enum.reduce(inputs, [], &release_input(&1, host["inputs"], &2, []))
   end
 
   defp release_input(name, catalog, ordered, stack) do

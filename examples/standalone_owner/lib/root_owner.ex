@@ -2,6 +2,7 @@ defmodule StandaloneOwner.RootOwner do
   @moduledoc "Example-local exclusive root owner. Unexpected ownership loss stops the whole VM."
   use GenServer
   import Bitwise
+  alias MedEx.Storage.EffectiveUID
 
   def start_link(root), do: GenServer.start_link(__MODULE__, {self(), root}, timeout: 5_000)
 
@@ -275,7 +276,7 @@ defmodule StandaloneOwner.RootOwner do
   end
 
   defp effective_uid do
-    case MedEx.Storage.EffectiveUID.resolve() do
+    case EffectiveUID.resolve() do
       {:ok, uid} -> {:ok, uid}
       {:error, _} -> {:error, :effective_uid_unavailable}
     end

@@ -1,3 +1,4 @@
+# credo:disable-for-this-file Credo.Check.Warning.WrongTestFilename
 # Run explicitly in the owning project, separate from the native encoder proof:
 # mix test test/characterization/port_submit.exs
 # This exercises real ERTS refusal, not a mocked Port.command return value.
