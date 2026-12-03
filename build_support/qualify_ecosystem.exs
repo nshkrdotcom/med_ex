@@ -1094,11 +1094,12 @@ defmodule MedEx.Build.EcosystemQC do
         for suffix <- ~w(resolve.log tree.log compile.log test.log inputs.json),
             do: Path.join(directory, "#{transport}-#{profile}-#{suffix}")
 
-      logs ++
-        [
-          Path.join(directory, "#{transport}-#{profile}.mix.lock"),
-          Path.join(directory, "modules-#{profile}.json")
-        ]
+      lock =
+        if transport in ~w(direct live full prepared) and profile == "base",
+          do: [],
+          else: [Path.join(directory, "#{transport}-#{profile}.mix.lock")]
+
+      logs ++ lock ++ [Path.join(directory, "modules-#{profile}.json")]
     end)
   end
 

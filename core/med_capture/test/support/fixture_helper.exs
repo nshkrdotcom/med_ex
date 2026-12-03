@@ -16,12 +16,13 @@ defmodule MedEx.TestRootOwner do
         :exit_status,
         {:line, 1024},
         args: [
+          "--no-fork",
           "--exclusive",
           "--nonblock",
           Path.join(root, ".root.lock"),
           "sh",
           "-c",
-          "printf 'locked\\n'; cat >/dev/null"
+          "printf 'locked\\n'; exec cat >/dev/null"
         ]
       ])
 
@@ -48,8 +49,26 @@ defmodule MedEx.TestRootOwner do
   def handle_info(_, state), do: {:noreply, state}
 
   def terminate(_, state) do
+    os_pid =
+      case Port.info(state.port, :os_pid) do
+        {:os_pid, pid} -> pid
+        nil -> nil
+      end
+
     if Port.info(state.port), do: Port.close(state.port)
+    if os_pid, do: await_os_exit(os_pid, 250)
     :ok
+  end
+
+  defp await_os_exit(_pid, 0), do: :ok
+
+  defp await_os_exit(pid, attempts) do
+    if File.exists?("/proc/#{pid}") do
+      Process.sleep(2)
+      await_os_exit(pid, attempts - 1)
+    else
+      :ok
+    end
   end
 end
 

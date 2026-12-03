@@ -40,16 +40,14 @@ if [ "$#" -eq 1 ]; then
   projection=$(cd "$1" && pwd -P)
   root=$(pwd -P)
   report=$(mktemp)
-  tmpproj=$(mktemp -d)
-  trap 'rm -rf "$report" "$tmpproj"' EXIT
+  trap 'rm -rf "$report" "$projection/_build" "$projection/deps"' EXIT
   (
     cd tools/maintainer
     MIX_ENV=dev mix compile --warnings-as-errors
     MIX_ENV=dev mix weld plan --root "$root" --artifact med_ex --format json > "$report"
   )
-  cp -a "$projection/." "$tmpproj/"
   (
-    cd "$tmpproj"
+    cd "$projection"
     mix deps.get
     mix compile --warnings-as-errors
     mix test
