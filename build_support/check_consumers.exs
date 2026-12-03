@@ -1331,7 +1331,7 @@ defmodule MedEx.ConsumerCheck do
             "test/test_helper.exs",
             "test/public_api.exs",
             "test/support/fixture_helper.exs",
-            ~r{^test/providers/[^/]+/test_helper\.exs$}
+            ~r{^test/providers/[^/]+/test_helper[.]exs$}
           ],
           deps: #{inspect(deps)}
         ]
