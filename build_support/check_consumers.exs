@@ -1216,7 +1216,7 @@ defmodule MedEx.ConsumerCheck do
 
     lock_path = Path.join(work, "mix.lock")
 
-    if ctx.evidence and File.regular?(lock_path),
+    if is_binary(ctx.evidence) and File.regular?(lock_path),
       do: File.cp!(lock_path, Path.join(ctx.evidence, "#{label}.mix.lock"))
 
     mix!(ctx, "#{label}-tree", work, ["deps.tree"], test_env)
