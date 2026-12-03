@@ -1499,9 +1499,18 @@ defmodule MedEx.ConsumerCheck do
   defp inspect_archive!(ctx, app, archive) do
     {:ok, entries} = :erl_tar.extract(String.to_charlist(archive), [:memory])
     entries = Map.new(entries, fn {name, bytes} -> {to_string(name), bytes} end)
-    metadata = Path.join(Path.dirname(archive), "metadata.config")
+    nonce = Base.url_encode64(:crypto.strong_rand_bytes(12), padding: false)
+    metadata = Path.join(ctx.stage, "metadata-#{nonce}.config")
     File.write!(metadata, Map.fetch!(entries, "metadata.config"), [:exclusive])
-    {:ok, fields} = :file.consult(String.to_charlist(metadata))
+
+    fields =
+      try do
+        {:ok, fields} = :file.consult(String.to_charlist(metadata))
+        fields
+      after
+        File.rm!(metadata)
+      end
+
     fields = Map.new(fields, fn {name, value} -> {to_string(name), value} end)
 
     requirements = normalize_requirements!(Map.fetch!(fields, "requirements"))
