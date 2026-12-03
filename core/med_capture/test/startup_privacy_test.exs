@@ -1,4 +1,5 @@
 defmodule MedEx.StartupPrivacyTest do
+  # Logger capture asserts the absence of any startup crash report in this VM.
   use ExUnit.Case, async: false
   require Logger
   alias MedEx.CaptureFixture, as: F

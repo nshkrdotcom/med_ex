@@ -466,7 +466,8 @@ defmodule MedEx.StorageConformanceTest do
   end
 
   test "service-owned root below a sticky temporary ancestor is supported", _f do
-    root = Path.join(System.tmp_dir!(), "med-ex-root-#{System.unique_integer([:positive])}")
+    suffix = Base.url_encode64(:crypto.strong_rand_bytes(12), padding: false)
+    root = Path.join(System.tmp_dir!(), "med-ex-root-" <> suffix)
     {:ok, guard} = MedEx.TestRootOwner.start(root)
     fixture = %{root: root, root_owner: guard, dir: Path.join(root, "attempt"), spec: F.spec()}
     on_exit(fn -> F.cleanup(fixture) end)
@@ -479,7 +480,7 @@ defmodule MedEx.StorageConformanceTest do
 end
 
 defmodule MedEx.IndexCapAdmissionTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
   alias MedEx.CaptureFixture, as: F
   alias MedEx.Storage.File, as: Store
 
@@ -507,26 +508,29 @@ defmodule MedEx.IndexCapAdmissionTest do
             receive do
               :stop -> :ok
             end
+
+          :stop ->
+            :ok
         end
       end)
 
     functions = [{:file, :open, 2}, {:file, :read_file, 1}]
-    Enum.each(functions, &:erlang.trace_pattern(&1, true, [:local]))
-    :erlang.trace(worker, true, [:call])
+    session = :trace.session_create(__MODULE__, self(), [])
 
     try do
+      for function <- functions, do: 1 = :trace.function(session, function, true, [:local])
+      1 = :trace.process(session, worker, true, [:call])
       send(worker, :read)
       assert_receive {:read_result, {:error, :invalid_index_file}}, 2_000
-      delivered = :erlang.trace_delivered(worker)
+      delivered = :trace.delivered(session, worker)
       assert_receive {:trace_delivered, ^worker, ^delivered}
       characters = String.to_charlist(path)
-      refute_receive {:trace, ^worker, :call, {:file, :open, [^path, _]}}
-      refute_receive {:trace, ^worker, :call, {:file, :open, [^characters, _]}}
-      refute_receive {:trace, ^worker, :call, {:file, :read_file, [^path]}}
-      refute_receive {:trace, ^worker, :call, {:file, :read_file, [^characters]}}
+      refute_received {:trace, ^worker, :call, {:file, :open, [^path, _]}}
+      refute_received {:trace, ^worker, :call, {:file, :open, [^characters, _]}}
+      refute_received {:trace, ^worker, :call, {:file, :read_file, [^path]}}
+      refute_received {:trace, ^worker, :call, {:file, :read_file, [^characters]}}
     after
-      Enum.each(functions, &:erlang.trace_pattern(&1, false, [:local]))
-      :erlang.trace(worker, false, [:call])
+      :trace.session_destroy(session)
       send(worker, :stop)
     end
   end

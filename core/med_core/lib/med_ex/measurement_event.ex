@@ -14,17 +14,18 @@ defmodule MedEx.MeasurementEvent do
     :metrics,
     :raw
   ]
-  defstruct @enforce_keys ++
-              [
-                schema_version: 1,
-                source_record_id: nil,
-                device_status: :unknown,
-                device_time: :unknown,
-                receipt_time: :unknown,
-                provenance: []
-              ]
+  @defaults [
+    schema_version: 1,
+    source_record_id: nil,
+    device_status: :unknown,
+    device_time: :unknown,
+    receipt_time: :unknown,
+    provenance: []
+  ]
+  @fields @enforce_keys ++ Keyword.keys(@defaults)
+  defstruct @enforce_keys ++ @defaults
 
-  @field_count length(@enforce_keys) + 7
+  @field_count length(@fields) + 1
 
   @type metric :: {:value, integer(), -18..18, :unknown | String.t()} | {:missing, String.t()}
   @type t :: %__MODULE__{
@@ -46,7 +47,8 @@ defmodule MedEx.MeasurementEvent do
           provenance: [map()]
         }
   def validate(%__MODULE__{} = e) when map_size(e) == @field_count do
-    valid = valid_identity?(e) and valid_observation?(e)
+    valid =
+      Enum.all?(@fields, &Map.has_key?(e, &1)) and valid_identity?(e) and valid_observation?(e)
 
     if valid, do: :ok, else: {:error, :invalid_measurement}
   end

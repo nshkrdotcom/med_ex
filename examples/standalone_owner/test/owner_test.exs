@@ -4,7 +4,8 @@ defmodule StandaloneOwnerTest do
   alias MedEx.StreamWriter
 
   setup do
-    root = Path.join(System.tmp_dir!(), "standalone-#{System.unique_integer([:positive])}")
+    suffix = Base.url_encode64(:crypto.strong_rand_bytes(12), padding: false)
+    root = Path.join(System.tmp_dir!(), "standalone-" <> suffix)
     test = self()
 
     keeper =

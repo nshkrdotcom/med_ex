@@ -1,4 +1,5 @@
 defmodule MedEx.StorageENOSPCTest do
+  # The configured ext4 fixture is a shared physical volume exhausted by each test.
   use ExUnit.Case, async: false
   alias MedEx.CaptureFixture, as: F
   alias MedEx.{Receipt, StreamWriter}
@@ -95,7 +96,13 @@ defmodule MedEx.StorageENOSPCTest do
     {:ok, before} = StreamWriter.receipt(writer, "f1", 1000)
     # Sixteen frame metadata records make this append larger than a filesystem
     # block, so it cannot fit in the identity record's existing allocation.
-    {record, _, _} = Records.chunk_record(Enum.map(0..15, &F.frame/1))
+    group =
+      Enum.reduce(0..15, Records.empty_group(), fn sequence, group ->
+        frame = F.frame(sequence)
+        Records.stage_frame(group, frame, Records.frame_metadata(frame))
+      end)
+
+    {:ok, record, _, _} = Records.assemble(group)
     assert MedEx.RecordingLimits.encoded_record_bytes(record) > 4096
 
     for sequence <- 0..15,

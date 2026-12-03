@@ -14,6 +14,14 @@ defmodule MedEx.StateTransferFault do
           :open_bad ->
             %Transfer{handle: wrapped, result: {:ok, %{receipt | journal_digest: "bad"}}}
 
+          :open_missing ->
+            bad = receipt |> Map.delete(:journal_digest) |> Map.put(:unexpected, nil)
+            %Transfer{handle: wrapped, result: {:ok, bad}}
+
+          :open_missing_result ->
+            %Transfer{handle: wrapped, result: {:ok, receipt}}
+            |> Map.delete(:result)
+
           :open_malformed ->
             close(wrapped)
             :unrecognized_open
@@ -47,6 +55,10 @@ defmodule MedEx.StateTransferFault do
               result: {:ok, %{receipt | journal_generation: receipt.journal_generation + 1}}
             }
 
+          :commit_missing ->
+            bad = receipt |> Map.delete(:durable_sample) |> Map.put(:unexpected, nil)
+            %Transfer{handle: next, result: {:ok, bad}}
+
           :commit_malformed ->
             close(next)
             :malformed_envelope
@@ -66,6 +78,15 @@ defmodule MedEx.StateTransferFault do
 
   def usage(%{mode: :usage_bad}), do: %{raw_bytes: "bad"}
   def usage(%{mode: :usage_throw}), do: raise("controlled usage exception")
+  def usage(%{mode: :usage_shape} = s), do: malformed_usage(s)
+  def usage(%{mode: :usage_value} = s), do: %{File.usage(s.file) | raw_bytes: "bad"}
+
+  def usage(%{mode: :commit_usage_shape, count: count} = s) when count > 0,
+    do: malformed_usage(s)
+
+  def usage(%{mode: :seal_usage_shape, count: count} = s) when count > 1,
+    do: malformed_usage(s)
+
   def usage(s), do: File.usage(s.file)
   def lookup(%{mode: :lookup_bad}, _, _), do: {:ok, "not_a_digest"}
   def lookup(%{mode: :lookup_throw}, _, _), do: raise("controlled lookup exception")
@@ -75,28 +96,8 @@ defmodule MedEx.StateTransferFault do
     case File.seal(s.file, terminal, reason, admit_by) do
       %Transfer{handle: handle, result: {:ok, value}} ->
         retire_aux(s)
-        next = allocate(%{s | file: handle})
-
-        case s.mode do
-          :seal_bad ->
-            %Transfer{
-              handle: next,
-              result: {:ok, %{value | receipt: %{value.receipt | journal_digest: "bad"}}}
-            }
-
-          :seal_status ->
-            %Transfer{
-              handle: next,
-              result: {:ok, %{value | status: :interrupted}}
-            }
-
-          :seal_throw ->
-            close(next)
-            raise "controlled post-seal exception"
-
-          _ ->
-            %Transfer{handle: next, result: {:ok, value}}
-        end
+        next = allocate(%{s | file: handle, count: s.count + 1})
+        seal_result(s.mode, next, value)
 
       %Transfer{handle: handle, result: result} ->
         %Transfer{handle: %{s | file: handle}, result: result}
@@ -113,6 +114,40 @@ defmodule MedEx.StateTransferFault do
       _ -> result
     end
   end
+
+  defp seal_result(mode, next, value) do
+    case mode do
+      :seal_bad ->
+        %Transfer{
+          handle: next,
+          result: {:ok, %{value | receipt: %{value.receipt | journal_digest: "bad"}}}
+        }
+
+      :seal_missing ->
+        bad = value.receipt |> Map.delete(:fence) |> Map.put(:unexpected, nil)
+        %Transfer{handle: next, result: {:ok, %{value | receipt: bad}}}
+
+      :seal_shape ->
+        bad = value |> Map.delete(:status) |> Map.put(:unexpected, nil)
+        %Transfer{handle: next, result: {:ok, bad}}
+
+      :seal_value ->
+        %Transfer{handle: next, result: {:ok, :invalid_terminal}}
+
+      :seal_status ->
+        %Transfer{handle: next, result: {:ok, %{value | status: :interrupted}}}
+
+      :seal_throw ->
+        close(next)
+        raise "controlled post-seal exception"
+
+      _ ->
+        %Transfer{handle: next, result: {:ok, value}}
+    end
+  end
+
+  defp malformed_usage(s),
+    do: s.file |> File.usage() |> Map.delete(:raw_bytes) |> Map.put(:unexpected, 0)
 
   defp allocate(s) do
     token = make_ref()
@@ -177,7 +212,7 @@ defmodule MedEx.StorageContractTest do
 
   test "malformed open transfers ownership before validation and thrown open cleans invisible resources",
        f do
-    for mode <- [:open_bad, :open_malformed, :open_throw] do
+    for mode <- [:open_bad, :open_missing, :open_missing_result, :open_malformed, :open_throw] do
       seam(mode)
       local = %{f | dir: Path.join(f.root, Atom.to_string(mode))}
       assert {:error, _} = F.start(local)
@@ -189,7 +224,13 @@ defmodule MedEx.StorageContractTest do
 
   test "bad receipt, malformed transfer and throw after replacing A with B retire exact resources",
        f do
-    for mode <- [:commit_bad, :commit_malformed, :commit_throw] do
+    for mode <- [
+          :commit_bad,
+          :commit_missing,
+          :commit_usage_shape,
+          :commit_malformed,
+          :commit_throw
+        ] do
       seam(mode)
       local = %{f | dir: Path.join(f.root, Atom.to_string(mode))}
       {:ok, writer} = F.start(local)
@@ -222,12 +263,12 @@ defmodule MedEx.StorageContractTest do
   end
 
   test "malformed/throwing usage and lookup never acknowledge and close adopted resources", f do
-    for mode <- [:usage_bad, :usage_throw] do
+    for mode <- [:usage_bad, :usage_throw, :usage_shape, :usage_value] do
       seam(mode)
       local = %{f | dir: Path.join(f.root, Atom.to_string(mode))}
       assert {:error, {:unknown, _}} = F.start(local)
       {allocated, closed} = count_resources()
-      assert allocated == closed
+      assert length(allocated) == 1 and allocated == closed
       assert {:ok, %{receipt: %{durable_sample: 0}}} = F.recover(local)
     end
 
@@ -261,7 +302,17 @@ defmodule MedEx.StorageContractTest do
   end
 
   test "malformed or thrown seal validates installed truth only through recovery", f do
-    for mode <- [:seal_bad, :seal_status, :seal_throw, :close_error, :close_throw] do
+    for mode <- [
+          :seal_bad,
+          :seal_missing,
+          :seal_shape,
+          :seal_value,
+          :seal_usage_shape,
+          :seal_status,
+          :seal_throw,
+          :close_error,
+          :close_throw
+        ] do
       seam(mode)
       local = %{f | dir: Path.join(f.root, Atom.to_string(mode))}
       {:ok, writer} = F.start(local)
@@ -271,7 +322,7 @@ defmodule MedEx.StorageContractTest do
       assert {:error, {:unknown, _}} = StreamWriter.finish(writer, "f1", F.effect(5000))
       assert_receive {:DOWN, ^ref, :process, ^writer, :normal}
       {allocated, closed} = count_resources()
-      assert allocated == closed and length(Enum.uniq(closed)) == length(closed)
+      assert length(allocated) == 3 and allocated == closed and length(Enum.uniq(closed)) == 3
       assert {:ok, %{terminal_recorded: true, sealed: false}} = F.recover(local)
     end
   end

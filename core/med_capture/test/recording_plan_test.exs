@@ -5,7 +5,8 @@ defmodule MedEx.RecordingPlanTest do
   alias MedEx.Storage.Preflight
 
   test "pure caller preflights keep both actual fence sizes and allocate no path" do
-    path = Path.join(System.tmp_dir!(), "preflight-no-io-#{System.unique_integer([:positive])}")
+    suffix = Base.url_encode64(:crypto.strong_rand_bytes(12), padding: false)
+    path = Path.join(System.tmp_dir!(), "preflight-no-io-" <> suffix)
     spec = F.spec()
 
     plans =
@@ -125,6 +126,12 @@ defmodule MedEx.RecordingPlanTest do
     assert {:ok, opened} = StreamWriter.receipt(successor, "f2", 1_000)
     assert opened.journal_id == prepared.provenance.prepared_successor.journal_id
     refute opened.journal_id == receipt.journal_id
+    # The prepared prefix includes a whole prior index/view. Once adopted, only
+    # the live storage view may own that retained recording history.
+    state = :sys.get_state(successor)
+    refute Map.has_key?(state, :opts)
+    refute Map.has_key?(state, :hook)
+    refute Map.has_key?(state, :starter)
     assert {:ok, _} = StreamWriter.interrupt(successor, "f2", "source_finished", F.effect())
     F.retire(successor, "f2")
   end

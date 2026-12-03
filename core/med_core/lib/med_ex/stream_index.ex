@@ -11,16 +11,17 @@ defmodule MedEx.StreamIndex do
     :journal_digest,
     :fence
   ]
-  defstruct @enforce_keys ++
-              [
-                schema_version: 3,
-                journal_id: nil,
-                terminal_reason: nil,
-                next_sequence: 0,
-                next_sample: 0,
-                predecessor: nil,
-                gaps: []
-              ]
+  @defaults [
+    schema_version: 3,
+    journal_id: nil,
+    terminal_reason: nil,
+    next_sequence: 0,
+    next_sample: 0,
+    predecessor: nil,
+    gaps: []
+  ]
+  @fields @enforce_keys ++ Keyword.keys(@defaults)
+  defstruct @enforce_keys ++ @defaults
 
   @type t :: %__MODULE__{
           schema_version: 3,
@@ -39,15 +40,19 @@ defmodule MedEx.StreamIndex do
           predecessor:
             nil | %{prefix: String.t(), size: pos_integer(), receipt: MedEx.Receipt.t()}
         }
-  @field_count length(@enforce_keys) + 8
+  @field_count length(@fields) + 1
   def validate(%__MODULE__{} = i) when map_size(i) == @field_count do
-    with :ok <- StreamSpec.validate(i.stream) do
+    with true <- Enum.all?(@fields, &Map.has_key?(i, &1)),
+         :ok <- StreamSpec.validate(i.stream) do
       valid =
         valid_header?(i) and predecessor?(i) and matching_records?(i) and
           coverage?(i.segments, i.spans) and
           journal_coverage?(i)
 
       if valid, do: :ok, else: {:error, :invalid_stream_index}
+    else
+      false -> {:error, :invalid_stream_index}
+      error -> error
     end
   end
 

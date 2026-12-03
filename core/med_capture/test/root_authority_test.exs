@@ -15,7 +15,8 @@ defmodule MedEx.RootAuthorityTest do
   alias MedEx.Storage.RootAuthority
 
   setup do
-    root = Path.join(System.tmp_dir!(), "root-authority-#{System.unique_integer([:positive])}")
+    suffix = Base.url_encode64(:crypto.strong_rand_bytes(12), padding: false)
+    root = Path.join(System.tmp_dir!(), "root-authority-" <> suffix)
     File.mkdir!(root)
     File.chmod!(root, 0o700)
     proof = %{root: root, token: make_ref()}

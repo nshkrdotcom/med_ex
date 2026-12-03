@@ -70,6 +70,29 @@ defmodule MedEx.StreamWriterTest do
     assert bytes == F.frame(0).payload <> F.frame(1).payload
   end
 
+  test "staging owns only the bounded payload, including slices of larger transport batches", f do
+    {:ok, writer} = F.start(f)
+    frame = F.frame(0)
+    batch = frame.payload <> :binary.copy(<<7>>, 1_048_576)
+    payload = binary_part(batch, 0, byte_size(frame.payload))
+    assert :binary.referenced_byte_size(payload) > byte_size(payload)
+
+    assert {:ok, %Staged{pending_bytes: 1920}} =
+             StreamWriter.push(writer, "f1", %{frame | payload: payload}, 1000)
+
+    %{group: %{frames: [stored], first: first, last: last}} = :sys.get_state(writer)
+
+    for retained <- [stored, first, last] do
+      assert retained.payload == frame.payload
+      assert :binary.referenced_byte_size(retained.payload) == byte_size(retained.payload)
+    end
+
+    terminal = F.finish_and_verify(writer, f)
+    assert {:ok, index} = F.verified(terminal.recovered)
+    assert {:ok, bytes} = Store.read_verified_segment(index, 0, F.expected(terminal.recovered))
+    assert bytes == frame.payload
+  end
+
   test "sample-only gap stages alone; discard resets A and never D", f do
     {:ok, writer} = F.start(f)
 

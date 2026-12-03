@@ -5,6 +5,7 @@
 Code.require_file("../support/source_barrier.exs", __DIR__)
 
 defmodule MedEx.RTC.LifecycleFaults do
+  # SourceBarrier hot-reloads the production Provider module in this VM.
   use ExUnit.Case, async: false
   alias ExWebRTC.PeerConnection
   alias MedEx.RTC.{Provider, SourceBarrier}
@@ -254,12 +255,15 @@ defmodule MedEx.RTC.LifecycleFaults do
   end
 
   defp wedge_pc(pc) do
+    test = self()
+
     blocker =
       spawn(fn ->
         :sys.replace_state(
           pc,
           fn state ->
             Process.flag(:trap_exit, true)
+            send(test, {:pc_blocked, self()})
 
             receive do
               :unblock -> state
@@ -271,16 +275,7 @@ defmodule MedEx.RTC.LifecycleFaults do
 
     on_exit(fn -> Process.exit(blocker, :kill) end)
 
-    Enum.reduce_while(1..200, :ok, fn _, _ ->
-      case Process.info(pc, [:trap_exit, :current_function]) do
-        [{:trap_exit, true}, {:current_function, {__MODULE__, _, _}}] ->
-          {:halt, :ok}
-
-        _ ->
-          Process.sleep(5)
-          {:cont, :ok}
-      end
-    end)
+    assert_receive {:pc_blocked, ^pc}, 1_000
   end
 
   defp wait_until(deadline) do

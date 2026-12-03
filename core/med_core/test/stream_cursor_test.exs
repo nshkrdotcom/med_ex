@@ -51,6 +51,19 @@ defmodule MedEx.StreamCursorTest do
     assert {:reconcile, ^f} = StreamCursor.plan(next, {:frame, f})
   end
 
+  test "cursor shape is checked before planning any event", %{cursor: cursor, frame: frame} do
+    for key <- Map.keys(Map.from_struct(cursor)) do
+      missing = Map.delete(cursor, key)
+      substituted = Map.put(missing, :unexpected, nil)
+      assert map_size(substituted) == map_size(cursor)
+      assert {:error, :invalid_cursor} = StreamCursor.plan(missing, {:frame, frame})
+      assert {:error, :invalid_cursor} = StreamCursor.plan(substituted, {:frame, frame})
+    end
+
+    assert {:error, :invalid_cursor} =
+             StreamCursor.plan(%{cursor | next_sample: -1}, {:frame, frame})
+  end
+
   test "a future frame requests replay and only an explicit gap advances", %{cursor: c, frame: f} do
     future = %{f | sequence: 2, first_sample: 4}
     assert {:replay, {0, 0}} = StreamCursor.plan(c, {:frame, future})

@@ -37,7 +37,13 @@ defmodule MedEx.SampleFrame do
   @doc false
   def validate_bound(%__MODULE__{} = frame, %StreamSpec{} = stream)
       when map_size(frame) == @field_count do
-    with :ok <- validate_position(frame, stream), do: validate_payload(frame, stream)
+    with true <- Enum.all?(@enforce_keys, &Map.has_key?(frame, &1)),
+         :ok <- validate_position(frame, stream) do
+      validate_payload(frame, stream)
+    else
+      false -> {:error, :invalid_frame}
+      error -> error
+    end
   end
 
   def validate_bound(_, _), do: {:error, :invalid_frame}

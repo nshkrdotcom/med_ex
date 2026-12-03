@@ -6,7 +6,6 @@ defmodule MedEx.Storage.Journal do
   @max_bytes RecordingLimits.maximum().journal_bytes
   @zero String.duplicate("0", 64)
   def zero, do: @zero
-  def max_bytes, do: @max_bytes
 
   # Separately authenticate the fixed header. A corrupt length cannot turn a
   # complete record into an apparently incomplete tail.

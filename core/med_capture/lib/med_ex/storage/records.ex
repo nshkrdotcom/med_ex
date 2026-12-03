@@ -76,28 +76,6 @@ defmodule MedEx.Storage.Records do
     }
   end
 
-  def chunk_record(frames) do
-    first = hd(frames)
-    last = List.last(frames)
-    bytes = Enum.map(frames, & &1.payload) |> IO.iodata_to_binary()
-    sha = Serialization.sha256(bytes)
-
-    segment = %SegmentRef{
-      key: sha <> ".pcm",
-      sha256: sha,
-      byte_size: byte_size(bytes),
-      first_sample: first.first_sample,
-      end_sample: last.first_sample + last.sample_count,
-      first_sequence: first.sequence,
-      next_sequence: last.sequence + 1,
-      descriptor_ref: first.descriptor_ref,
-      config_epoch: first.config_epoch
-    }
-
-    metadata = Enum.map(frames, &frame_metadata/1)
-    {Serialization.to_map(%{type: "chunk", segment: segment, frames: metadata}), bytes, segment}
-  end
-
   def frame_metadata(frame) do
     payload_sha256 = Serialization.sha256(frame.payload)
     fingerprint = FrameFingerprint.from_payload_digest(frame, payload_sha256)
@@ -126,6 +104,9 @@ defmodule MedEx.Storage.Records do
     }
 
   def stage_frame(group, frame, metadata) do
+    # Pending-byte limits must also bound the retained backing binary. A frame
+    # may be a slice of a much larger transport/batch allocation.
+    frame = %{frame | payload: retain_payload(frame.payload)}
     size = byte_size(Serialization.bytes(metadata))
 
     next = %{
@@ -141,6 +122,12 @@ defmodule MedEx.Storage.Records do
     }
 
     %{next | encoded_bytes: chunk_body_size(next)}
+  end
+
+  defp retain_payload(payload) do
+    if :binary.referenced_byte_size(payload) > byte_size(payload),
+      do: :binary.copy(payload),
+      else: payload
   end
 
   def stage_gap(gap),

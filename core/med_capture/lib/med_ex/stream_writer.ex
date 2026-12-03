@@ -243,10 +243,10 @@ defmodule MedEx.StreamWriter do
 
   def handle_call(_, _, s), do: {:reply, {:error, :invalid_operation}, s}
 
-  defp adopt_open(s, %Transfer{handle: handle, result: result}) do
+  defp adopt_open(s, %Transfer{handle: handle} = transfer) do
     adopted = %{s | adapter: handle}
 
-    with {:ok, raw} <- result,
+    with {:ok, raw} <- Map.get(transfer, :result),
          {:ok, receipt} <- Receipt.parse(raw),
          :ok <-
            Receipt.validate_identity(receipt, %{
@@ -256,7 +256,8 @@ defmodule MedEx.StreamWriter do
              fence: s.fence
            }),
          :ok <- initial_prefix(receipt, s.opts[:predecessor]),
-         %Usage{} = usage <- safely(fn -> s.storage.usage(handle) end) do
+         %Usage{} = usage <- safely(fn -> s.storage.usage(handle) end),
+         true <- Usage.valid?(usage) do
       next = %{
         adopted
         | durable: receipt,
@@ -269,7 +270,10 @@ defmodule MedEx.StreamWriter do
           }
       }
 
-      {:reply, {:ok, receipt}, next}
+      # A resumed open may carry a complete recovered index and prepared view.
+      # Storage now owns the adopted view; startup inputs must not retain a
+      # second history snapshot for the rest of the writer's lifetime.
+      {:reply, {:ok, receipt}, Map.drop(next, [:opts, :hook, :starter])}
     else
       _ -> {:stop, :normal, {:error, {:unknown, :invalid_storage_open}}, adopted}
     end
@@ -535,7 +539,8 @@ defmodule MedEx.StreamWriter do
       {:ok, raw, adopted} ->
         with {:ok, receipt} <- Receipt.parse(raw),
              :ok <- Receipt.committed_successor(s.durable, receipt, s.cursor),
-             %Usage{} = usage <- safely(fn -> adopted.storage.usage(adopted.adapter) end) do
+             %Usage{} = usage <- safely(fn -> adopted.storage.usage(adopted.adapter) end),
+             true <- Usage.valid?(usage) do
           next = reset_stage(%{adopted | durable: receipt, usage: usage})
           {:reply, {:ok, receipt}, next}
         else
@@ -561,7 +566,7 @@ defmodule MedEx.StreamWriter do
 
   defp seal(s, status, reason) do
     case transfer(s, fn -> s.storage.seal(s.adapter, status, reason, s.effect_admit_by) end) do
-      {:ok, %Closed{} = closed, adopted} ->
+      {:ok, closed, adopted} ->
         accept_terminal(s, adopted, closed, status, reason)
 
       {:error, {:not_committed, _} = failure, adopted} ->
@@ -569,24 +574,22 @@ defmodule MedEx.StreamWriter do
 
       {:error, failure, adopted} ->
         {:stop, :normal, {:error, failure}, adopted}
-
-      _ ->
-        {:stop, :normal, {:error, {:unknown, :invalid_storage_terminal}}, s}
     end
   end
 
   defp accept_terminal(s, adopted, closed, status, reason) do
     expected_reason = if is_map(reason), do: "duplicate_conflict", else: reason
 
-    with true <- map_size(closed) == 4 and closed.status == status,
-         true <- closed.reason == expected_reason,
-         {:ok, receipt} <- Receipt.parse(closed.receipt),
-         true <- receipt == closed.receipt,
-         :ok <- Receipt.committed_successor(s.durable, closed.receipt, s.cursor),
+    with %Closed{status: ^status, reason: ^expected_reason, receipt: raw} <- closed,
+         true <- map_size(closed) == 4,
+         {:ok, receipt} <- Receipt.parse(raw),
+         true <- receipt == raw,
+         :ok <- Receipt.committed_successor(s.durable, receipt, s.cursor),
          %Usage{} = usage <- safely(fn -> adopted.storage.usage(adopted.adapter) end),
+         true <- Usage.valid?(usage),
          {:ok, next} <- close_adapter(adopted) do
       {:reply, {:ok, closed},
-       %{next | durable: closed.receipt, closed: closed, usage: usage, lifecycle: :closed}}
+       %{next | durable: receipt, closed: closed, usage: usage, lifecycle: :closed}}
     else
       _ -> {:stop, :normal, {:error, {:unknown, :invalid_storage_terminal}}, adopted}
     end

@@ -8,11 +8,15 @@ defmodule MedEx.StreamCursor do
     with :ok <- StreamSpec.validate(stream), do: {:ok, %__MODULE__{stream: stream}}
   end
 
-  def plan(%__MODULE__{} = cursor, event) when map_size(cursor) == 4 do
-    with :ok <- StreamSpec.validate(cursor.stream),
+  def plan(
+        %__MODULE__{stream: stream, next_sequence: sequence, next_sample: sample} = cursor,
+        event
+      )
+      when map_size(cursor) == 4 do
+    with :ok <- StreamSpec.validate(stream),
          true <-
-           ContractRules.uint?(cursor.next_sequence, 0xFFFFFFFFFFFFFFFF) and
-             ContractRules.uint?(cursor.next_sample, 0xFFFFFFFFFFFFFFFF) do
+           ContractRules.uint?(sequence, 0xFFFFFFFFFFFFFFFF) and
+             ContractRules.uint?(sample, 0xFFFFFFFFFFFFFFFF) do
       plan_bound(cursor, event)
     else
       _ -> {:error, :invalid_cursor}

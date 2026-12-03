@@ -1,5 +1,5 @@
 defmodule ExternalDeviceDriverTest do
-  use ExUnit.Case
+  use ExUnit.Case, async: true
   alias Mix.Dep.Lock
 
   setup context do

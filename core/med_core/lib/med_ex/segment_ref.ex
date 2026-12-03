@@ -28,7 +28,8 @@ defmodule MedEx.SegmentRef do
         }
   @field_count length(@enforce_keys) + 1
   def validate(%__MODULE__{} = s) when map_size(s) == @field_count do
-    valid = valid_object?(s) and valid_range?(s)
+    valid =
+      Enum.all?(@enforce_keys, &Map.has_key?(s, &1)) and valid_object?(s) and valid_range?(s)
 
     if valid, do: :ok, else: {:error, :invalid_segment}
   end

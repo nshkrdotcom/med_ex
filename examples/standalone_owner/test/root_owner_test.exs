@@ -119,7 +119,8 @@ defmodule StandaloneOwner.RootOwnerTest do
   end
 
   defp child(body) do
-    root = Path.join(System.tmp_dir!(), "standalone-root-#{System.unique_integer([:positive])}")
+    suffix = Base.url_encode64(:crypto.strong_rand_bytes(12), padding: false)
+    root = Path.join(System.tmp_dir!(), "standalone-root-" <> suffix)
     source = Path.expand("../lib/root_owner.ex", __DIR__)
     executable = System.find_executable("elixir") || flunk("elixir executable is required")
     Code.ensure_loaded!(MedEx.Storage.EffectiveUID)

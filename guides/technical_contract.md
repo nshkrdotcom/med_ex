@@ -42,6 +42,9 @@ waveform boundary or clinical meaning.
 `Serialization` supports canonical byte and map parsing for descriptors,
 segments, measurements, statuses, spans, gaps and indexes. `Receipt.parse/1`
 accepts the exact typed receipt, canonical map or exact canonical bytes.
+Public typed-value validators require every declared field as well as the exact
+map size; a struct tag with a missing or substituted key returns the normal
+invalid-value error before field access.
 `Serialization.parse_uint64/1` accepts only a canonical unsigned decimal binary
 in 0..2^64−1. No atoms are interned from input, JS numbers are not used for
 counters, and parse validates semantic round-trip equality. Byte decoding checks
@@ -168,6 +171,10 @@ journal generation remains local. Reservations are conservative arithmetic,
 not persisted records or automatic rollover.
 
 Staging computes payload hash, fingerprint and canonical frame metadata once.
+It detaches a payload sliced from a larger backing binary when retaining it, so
+pending native-byte accounting also bounds retained payload backing storage.
+After a successful open, the writer releases startup options and recovered-prefix
+inputs; the adopted storage view owns the retained recording history.
 Exact group-body size adds each metadata contribution and re-encodes only fixed
 segment fields. Commit concatenates native bytes and hashes that object once,
 then checks final actual canonical body size. Pressure is true when the next
@@ -223,7 +230,9 @@ trusted service-owned absolute root. File retains its local per-attempt lock,
 path ancestry/UID/mode/symlink checks at open, mutation, recovery and reads.
 Ownership is checked again before journal publication. Resource transfer is
 adopted before result validation; newly acquired untransferred resources are
-closed by the adapter, transferred resources by the receiver. No global UID
+closed by the adapter, transferred resources by the receiver. An invalid open
+result or terminal value cannot discard the newly transferred handle; the
+writer retires with an unknown outcome and closes that handle. No global UID
 cache, production ExUnit detection or process-dictionary selector is shipped.
 
 ## Clock, credit and projections

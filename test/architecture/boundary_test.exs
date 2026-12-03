@@ -1,6 +1,7 @@
 Code.require_file("../../build_support/boundary_check.exs", __DIR__)
 
 defmodule MedEx.ArchitectureTest do
+  # Boundary configuration and compiler tracer options are VM-global.
   use ExUnit.Case, async: false
 
   alias MedEx.Build.{Boundaries, Ownership}

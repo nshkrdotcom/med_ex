@@ -9,6 +9,12 @@
   read proof from tracked writable ownership. Migrate the standalone owner.
 - Require an explicit verified-index read cap and retain exact storage formats,
   receipts, journal recovery and bounded segment provenance checks.
+- Detach staged payload slices from larger transport allocations, release
+  startup-only recovered history after adoption, and use one chunk assembler
+  for production and physical ENOSPC coverage.
+- Reject malformed typed values before reading their fields, and retain each
+  transferred storage handle through invalid open or terminal results so
+  retirement closes the resource that actually owns the effect.
 - Add independent package qualification, exact selected v3 archive provenance,
   shared native/relay provisioning and installed export/behavior checks.
 - Preserve six package boundaries and revision-3 wire/data contracts. New locks,

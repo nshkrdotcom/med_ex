@@ -60,14 +60,17 @@ defmodule MedEx.TestRootOwner do
     :ok
   end
 
-  defp await_os_exit(_pid, 0), do: :ok
-
   defp await_os_exit(pid, attempts) do
-    if File.exists?("/proc/#{pid}") do
-      Process.sleep(2)
-      await_os_exit(pid, attempts - 1)
-    else
-      :ok
+    cond do
+      not File.exists?("/proc/#{pid}") ->
+        :ok
+
+      attempts == 0 ->
+        raise "root helper OS process did not exit"
+
+      true ->
+        Process.sleep(2)
+        await_os_exit(pid, attempts - 1)
     end
   end
 end

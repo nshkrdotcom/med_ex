@@ -66,7 +66,7 @@ if [[ "$mode" == sdk ]]; then
   run python3 build_support/stage_srtp_payload_test.py
 else
   run node --test ops/docs_hook_test.mjs
-  run node --test apps/exam/test/browser_acquisition_test.mjs apps/exam/test/browser_acquisition_recovery_test.mjs
+  run node --test apps/exam/test/browser_acquisition_test.mjs apps/exam/test/browser_acquisition_recovery_test.mjs apps/exam/test/browser_device_monitor_test.mjs
   run python3 ops/qc_native_test.py
   run python3 ops/verify_soak_report_test.py
   run python3 build_support/host_inputs_test.py

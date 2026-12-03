@@ -1,5 +1,5 @@
 defmodule MedEx.FrameBindingTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
   alias MedEx.{SampleFrame, Serialization, StreamSpec}
   alias MedEx.Wire.FrameV1
 
@@ -109,21 +109,24 @@ defmodule MedEx.FrameBindingTest do
             receive do
               :stop -> :ok
             end
+
+          :stop ->
+            :ok
         end
       end)
 
-    :erlang.trace_pattern({Serialization, :descriptor_ref, 1}, true, [:local])
-    :erlang.trace(worker, true, [:call])
+    session = :trace.session_create(__MODULE__, self(), [])
 
     try do
+      1 = :trace.function(session, {Serialization, :descriptor_ref, 1}, true, [:local])
+      1 = :trace.process(session, worker, true, [:call])
       send(worker, :run)
       assert_receive :batch_done
-      delivered = :erlang.trace_delivered(worker)
+      delivered = :trace.delivered(session, worker)
       assert_receive {:trace_delivered, ^worker, ^delivered}
-      refute_receive {:trace, ^worker, :call, {Serialization, :descriptor_ref, _}}
+      refute_received {:trace, ^worker, :call, {Serialization, :descriptor_ref, _}}
     after
-      :erlang.trace_pattern({Serialization, :descriptor_ref, 1}, false, [:local])
-      :erlang.trace(worker, false, [:call])
+      :trace.session_destroy(session)
       send(worker, :stop)
     end
   end

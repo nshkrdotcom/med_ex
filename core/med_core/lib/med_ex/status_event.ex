@@ -3,13 +3,14 @@ defmodule MedEx.StatusEvent do
   alias MedEx.ContractRules, as: R
 
   @enforce_keys ~w(event_id acquisition_id source_ref boot_id stream_id source_epoch descriptor_ref sequence code observed_interval)a
-  defstruct @enforce_keys ++
-              [
-                schema_version: 1,
-                source_alarm_id: nil,
-                state: :unknown,
-                acknowledgement: :unknown
-              ]
+  @defaults [
+    schema_version: 1,
+    source_alarm_id: nil,
+    state: :unknown,
+    acknowledgement: :unknown
+  ]
+  @fields @enforce_keys ++ Keyword.keys(@defaults)
+  defstruct @enforce_keys ++ @defaults
 
   @type t :: %__MODULE__{
           schema_version: 1,
@@ -29,9 +30,10 @@ defmodule MedEx.StatusEvent do
           acknowledgement: :unknown | boolean() | integer() | binary()
         }
 
-  @field_count length(@enforce_keys) + 5
+  @field_count length(@fields) + 1
   def validate(%__MODULE__{} = e) when map_size(e) == @field_count do
-    valid = valid_identity?(e) and valid_observation?(e)
+    valid =
+      Enum.all?(@fields, &Map.has_key?(e, &1)) and valid_identity?(e) and valid_observation?(e)
 
     if valid, do: :ok, else: {:error, :invalid_status}
   end

@@ -1,5 +1,34 @@
 # med_ex: implementation and qualification ledger
 
+## Current checkpoint — 00045, 2026-12-02
+
+The current no-runtime review starts at `d8e64ad` on `release/0.6.0`.
+The initial-authoring record below is retained as history, not current status.
+The supplied chronological worklogs `00040`–`00043` report intervening local
+qualification. In particular, Fabric now ships the manifest `/6` cap and the
+Preview ETS repairs that the historical record still describes as gated.
+
+This pass fixes malformed public typed-value rejection, storage-handle adoption
+through rejected results, adapter usage validation and retained payload/history
+allocations. It removes the duplicate chunk constructor and unused journal
+ceiling accessor. Independent tests use OTP trace sessions, private roots and
+causal teardown barriers; real global/native/physical assertions stay serial.
+The original Opus tree, all fixture/SVG bytes, versions and locks are unchanged.
+
+The complete `00045` handoff records the combined worklog, state-machine review,
+static checks, exact local commands and archive identities. This revised source
+has **NOT RUN** Elixir formatting, compilation, ExUnit, Credo, Dialyzer or native
+qualification. The earlier SDK release proof cannot qualify these changes.
+Run a fresh selected base SDK release lane before either selected Fabric lane.
+Original Opus 0.4.0 signed provenance and approved prebuilt SRTP expectations
+remain **BLOCKED / NOT RUN**; no substitute provenance was generated.
+
+## Historical initial-authoring record
+
+All dates, source dispositions and execution counts below refer to that earlier
+authoring snapshot. Consult the current checkpoint and supplied chronological
+handoff before using them as a present-day work queue or qualification result.
+
 Authoring date: 2026-12-02. Pinned parent: `b55724ea3c48fe570e4e45bfe4eae954d70703c0`.
 Authoritative input: revised docset README and `04_implementation_docset/` (revision5).
 The docset is not replaced by this implementation status record.

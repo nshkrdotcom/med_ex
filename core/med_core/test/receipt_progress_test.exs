@@ -74,6 +74,19 @@ defmodule MedEx.ReceiptProgressTest do
     assert {:ok, ^huge} = Receipt.parse(Receipt.to_map(huge))
   end
 
+  test "a forged typed receipt cannot raise or become progression evidence" do
+    vector = JSON.decode!(File.read!(@fixture))["cases"] |> hd()
+    {:ok, receipt} = Receipt.parse(vector["proposed"])
+
+    for key <- Map.keys(Map.from_struct(receipt)) do
+      malformed = receipt |> Map.delete(key) |> Map.put(:unexpected, nil)
+      assert map_size(malformed) == map_size(receipt)
+      assert {:error, :invalid_receipt} = Receipt.parse(malformed)
+      assert {:error, :invalid_receipt} = Receipt.observe(receipt, malformed)
+      refute Receipt.exact_prefix?(receipt, malformed)
+    end
+  end
+
   test "unchecked or malformed recovered identity cannot become handoff evidence" do
     vector =
       JSON.decode!(File.read!(@fixture))["cases"]

@@ -4,8 +4,7 @@ Code.require_file("workspace.exs", __DIR__)
 Code.require_file("project_qc.exs", __DIR__)
 
 defmodule MedEx.WorkspaceTest do
-  use ExUnit.Case, async: false
-  @compile {:no_warn_undefined, Blitz}
+  use ExUnit.Case, async: true
   alias MedEx.Build.{ProjectQC, Workspace}
 
   test "ordinary root suites and full quality have distinct exact scopes" do
@@ -54,6 +53,13 @@ defmodule MedEx.WorkspaceTest do
     for {expected, actual} <- [{[], []}, {["one.ex"], []}, {["one.ex"], ["two.ex"]}],
         do: assert_raise(Mix.Error, fn -> ProjectQC.coverage!(expected, actual) end)
   end
+end
+
+defmodule MedEx.WorkspaceProcessTest do
+  # Blitz setup changes the VM code path and starts its shared application.
+  use ExUnit.Case, async: false
+  @compile {:no_warn_undefined, Blitz}
+  alias MedEx.Build.Workspace
 
   test "native dispatch prepares dependencies without deployment runtime config or root aliases" do
     root = temporary_directory("native-task")
@@ -113,7 +119,7 @@ defmodule MedEx.WorkspaceTest do
 
     File.write!(Path.join(root, "test/real_test.exs"), """
     defmodule NativeFixtureTest do
-      use ExUnit.Case
+      use ExUnit.Case, async: true
       test "dependency was compiled and its application started" do
         assert NativeFixture.value() == 42
         assert NativeFixture.configured() == :compile_time_loaded

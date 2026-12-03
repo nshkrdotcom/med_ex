@@ -1,6 +1,7 @@
 Code.require_file("../../../build_support/check_consumers.exs", __DIR__)
 
 defmodule MedEx.ProjectedRegistryTest do
+  # Weld/Mix projection changes shared build output and project state.
   use ExUnit.Case, async: false
 
   test "registry refresh replaces a dirty-source projection after reverting to the same HEAD" do
