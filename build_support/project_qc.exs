@@ -99,7 +99,7 @@ defmodule MedEx.Build.ProjectQC do
 
   defp quality_phases(app) when app in @boundary_apps, do: ~w(compile test)
   defp quality_phases(@coordinator), do: ~w(tooling_test format credo docs)
-  defp quality_phases(:med_ex), do: ~w(tooling_test format compile test credo dialyzer docs)
+  defp quality_phases(:med_ex), do: ~w(format compile tooling_test test credo dialyzer docs)
   defp quality_phases(_app), do: ~w(format compile test credo dialyzer docs)
 
   defp test(args) do

@@ -1214,12 +1214,10 @@ defmodule MedEx.ConsumerCheck do
     mix!(ctx, "#{label}-resolve", work, ["deps.get"], test_env)
     assert_lock!(ctx, work, apps, specs, archives)
 
-    if ctx.evidence,
-      do:
-        File.cp!(
-          Path.join(work, "mix.lock"),
-          Path.join(ctx.evidence, "#{label}.mix.lock")
-        )
+    lock_path = Path.join(work, "mix.lock")
+
+    if ctx.evidence and File.regular?(lock_path),
+      do: File.cp!(lock_path, Path.join(ctx.evidence, "#{label}.mix.lock"))
 
     mix!(ctx, "#{label}-tree", work, ["deps.tree"], test_env)
 
