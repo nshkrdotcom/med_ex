@@ -1321,7 +1321,21 @@ defmodule MedEx.ConsumerCheck do
     File.write!(Path.join(work, "mix.exs"), """
     defmodule FreshConsumer.MixProject do
       use Mix.Project
-      def project, do: [app: :fresh_consumer, version: "0.0.0", elixir: "~> 1.20", deps: #{inspect(deps)}]
+      def project do
+        [
+          app: :fresh_consumer,
+          version: "0.0.0",
+          elixir: "~> 1.20",
+          test_ignore_filters: [
+            ~r{^test/providers/[^/]+/(support|characterization)/},
+            "test/test_helper.exs",
+            "test/public_api.exs",
+            "test/support/fixture_helper.exs",
+            ~r{^test/providers/[^/]+/test_helper\.exs$}
+          ],
+          deps: #{inspect(deps)}
+        ]
+      end
     end
     """)
   end
