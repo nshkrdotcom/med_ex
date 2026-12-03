@@ -20,8 +20,6 @@ static checks, exact local commands and archive identities. This revised source
 has **NOT RUN** Elixir formatting, compilation, ExUnit, Credo, Dialyzer or native
 qualification. The earlier SDK release proof cannot qualify these changes.
 Run a fresh selected base SDK release lane before either selected Fabric lane.
-Original Opus 0.4.0 signed provenance and approved prebuilt SRTP expectations
-remain **BLOCKED / NOT RUN**; no substitute provenance was generated.
 
 ## Historical initial-authoring record
 

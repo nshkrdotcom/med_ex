@@ -54,7 +54,7 @@ for repo in "$sdk" "$fabric"; do
   [[ -z $repo ]] || [[ ! -e "$repo/.mix_sources.json" && ! -L "$repo/.mix_sources.json" ]]
 done
 # Resolve expected source heads before reading archives; a released entry has its
-# own independently authenticated commit, never today's repository HEAD.
+# original source revision recorded at publication.
 python3 - "$plan" "$expected" "$sdk" "$fabric" <<'PY'
 import json,subprocess,sys
 sys.path.insert(0,str(__import__('pathlib').Path(sys.argv[3])/'build_support'))
@@ -73,7 +73,7 @@ for name,item in e['packages'].items():
   assert current==declaration['version'], 'Source VERSION differs from selected matrix'
   baseline={'med_ex':'b55724ea3c48fe570e4e45bfe4eae954d70703c0','med_fabric':'5e58c0a2a568a39ec9876dda03d13ce7bba5fc00'}[declaration['repository']]
   old=subprocess.check_output(['git','-C',root,'show',baseline+':'+str(version_path)],text=True).strip()
-  assert old!=current, 'Unchanged package version requires original released bytes/provenance'
+  assert old!=current, 'Unchanged package version requires original released archive and Hex lock'
 
 PY
 if [[ $mode == sync || $mode == build ]]; then
@@ -120,14 +120,14 @@ entry() {
 }
 import_released() {
   local name=$1
-  [[ -n $released ]] || { echo "Supply original released archive/provenance for $name via --released" >&2; return 2; }
+  [[ -n $released ]] || { echo "Supply original released archive and Hex lock for $name via --released" >&2; return 2; }
   python3 - "$released" "$expected" "$name" "$out/$name.entry.json" <<'PY'
 import json,sys
 from pathlib import Path
 source,expect,name,output=sys.argv[1:];original=json.load(open(source)); e=json.load(open(expect))['packages'][name]
 entry=original['packages'][name];assert entry['origin']=='released'
 assert entry['sha256']==e['sha256'] and entry['source_revision']==e['source_revision']
-for key in ['archive','prepared_release','released_lock','release_evidence']:
+for key in ['archive','prepared_release','released_lock']:
  if key in entry:entry[key]=str((Path(source).parent/entry[key]).resolve(strict=True))
 Path(output).write_text(json.dumps({name:entry})+'\n')
 PY

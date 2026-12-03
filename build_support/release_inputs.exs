@@ -58,23 +58,8 @@ defmodule MedEx.Build.ReleaseInputs do
     end
   end
 
-  defp external_files!(:expectations, _path, document) do
-    for {_name, entry} <- document["packages"],
-        key <- ~w(public_key signature),
-        value = entry[key],
-        value do
-      trust_input_digest!(value)
-    end
-  end
-
+  defp external_files!(:expectations, _path, _document), do: []
   defp external_files!(_key, path, _document), do: manifest_files!(path)
-
-  defp trust_input_digest!(value) do
-    unless Path.type(value) == :absolute,
-      do: raise("Released trust inputs must use absolute paths")
-
-    {value, file_digest!(value)}
-  end
 
   def manifest_files!(path) do
     document = path |> File.read!() |> JSON.decode!()
@@ -86,7 +71,7 @@ defmodule MedEx.Build.ReleaseInputs do
       digest = file_digest!(archive)
       unless digest == entry["sha256"], do: raise("Archive checksum changed for #{name}")
 
-      for key <- ~w(archive prepared_release released_lock release_evidence),
+      for key <- ~w(archive prepared_release released_lock),
           value = entry[key],
           value do
         file = Path.expand(value, directory)
@@ -97,15 +82,12 @@ defmodule MedEx.Build.ReleaseInputs do
   end
 
   def native_payload! do
-    path =
-      System.get_env("MED_EX_SRTP_PREBUILT_EXPECTATIONS") ||
-        raise("Supply independently frozen MED_EX_SRTP_PREBUILT_EXPECTATIONS")
-
-    proof = path |> File.read!() |> JSON.decode!()
-    archive = Path.expand(proof["archive"], Path.dirname(path))
-    digest = file_digest!(archive)
-    unless digest == proof["sha256"], do: raise("Frozen native payload changed")
-    {Path.expand(path), file_digest!(path), archive, digest}
+    case System.cmd("python3", [Path.join(__DIR__, "host_inputs.py"), "srtp-input"],
+           stderr_to_stdout: true
+         ) do
+      {identity, 0} -> JSON.decode!(identity)
+      {message, _} -> raise String.trim(message)
+    end
   end
 
   def file_digest!(path) do

@@ -1314,11 +1314,11 @@ defmodule MedEx.Build.EcosystemQC do
   defp native_inputs do
     settings = ~w(CC CXX CPPFLAGS CFLAGS CXXFLAGS LDFLAGS ERL_COMPILER_OPTIONS
       MAKEFLAGS MIX_REBAR3 CMAKE_TOOLCHAIN_FILE PKG_CONFIG_PATH MED_EX_OPUS_TARBALL
-      AR RANLIB MED_EX_OPUS_CONFIGURE_FLAGS LD_LIBRARY_PATH MED_EX_SRTP_PREBUILT_EXPECTATIONS)
+      AR RANLIB MED_EX_OPUS_CONFIGURE_FLAGS LD_LIBRARY_PATH MED_EX_SRTP_PREBUILT_TARBALL)
     archive = System.get_env("MED_EX_OPUS_TARBALL")
 
     srtp =
-      if System.get_env("MED_EX_SRTP_PREBUILT_EXPECTATIONS"),
+      if System.get_env("MED_EX_SRTP_PREBUILT_TARBALL"),
         do: ReleaseInputs.native_payload!()
 
     {Enum.map(settings, &{&1, System.get_env(&1)}),
