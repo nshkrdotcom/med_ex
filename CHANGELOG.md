@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.6.0] - Unreleased
+## [0.6.0] - 2026-12-03
 
 - Extract SignalFormat and pure observation validation; centralize recording
   planning in RecordingPlan and bind decoded frames without repeated descriptor

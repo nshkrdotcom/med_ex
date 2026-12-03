@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.3.2] - Unreleased
+## [0.3.2] - 2026-12-03
 
 - Require both exact PeerConnection DOWN proof and Provider DOWN before close
   succeeds, using one absolute 3-second caller budget and retained proof state.

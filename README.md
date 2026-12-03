@@ -9,9 +9,10 @@
   <a href="https://github.com/nshkrdotcom/med_ex/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-458f8b" alt="MIT license" /></a>
 </p>
 
-> **Release status.** The 0.6.0 source release is awaiting local qualification.
-> It changes SDK APIs while retaining revision-3 storage, receipt and wire bytes
-> and the existing durability/unknown-outcome contract.
+> **Release stability.** MedEx 0.6.0 consolidates the revision-3 storage,
+> receipt, wire, and ownership contracts into a stable architecture. Major
+> breaking changes to these core interfaces are expected to be significantly
+> less frequent going forward.
 
 MedEx 0.6.0 is an Elixir SDK for recording native waveform samples and
 representing measurements and device status without changing their source values.

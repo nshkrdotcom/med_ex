@@ -9,6 +9,10 @@
   <a href="https://github.com/nshkrdotcom/med_ex/blob/main/extensions/med_ex_rtc/LICENSE"><img src="https://img.shields.io/badge/license-MIT-458f8b" alt="MIT license" /></a>
 </p>
 
+> **Release stability.** `med_ex_rtc` 0.3.2 consolidates the owner-bound peer
+> lifecycle and close-proof contract into a stable interface; major breaking
+> changes are expected to be less frequent going forward.
+
 `med_ex_rtc` sends externally encoded Opus packets over WebRTC. It provides an
 owner-bound peer for hosts that manage their own signaling and authorization.
 It requires Elixir `~> 1.20`, ExWebRTC `~> 0.18.0` and ExRTP `~> 0.4.1`, with no
