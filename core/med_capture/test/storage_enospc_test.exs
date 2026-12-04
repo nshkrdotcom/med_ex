@@ -98,22 +98,21 @@ defmodule MedEx.StorageENOSPCTest do
 
     {:ok, writer} = F.start(f)
     {:ok, before} = StreamWriter.receipt(writer, "f1", 1000)
-    # Sixteen frame metadata records make this append larger than a filesystem
-    # block, so it cannot fit in the identity record's existing allocation.
+    # The record includes inline samples and must require a new filesystem block.
     group =
       Enum.reduce(0..15, Records.empty_group(), fn sequence, group ->
         frame = F.frame(sequence)
         Records.stage_frame(group, frame, Records.frame_metadata(frame))
       end)
 
-    {:ok, record, _, _} = Records.assemble(group)
-    assert MedEx.RecordingLimits.encoded_record_bytes(record) > 4096
+    {:ok, record, payload, _} = Records.assemble(group)
+    assert MedEx.RecordingLimits.encoded_record_bytes(record) + byte_size(payload) > 4096
 
     for sequence <- 0..15,
         do: assert({:ok, _} = StreamWriter.push(writer, "f1", F.frame(sequence), 1000))
 
     monitor = Process.monitor(writer)
-    assert {:error, {:unknown, _}} = StreamWriter.checkpoint(writer, "f1", F.effect(30_000))
+    assert {:error, {:unknown, :enospc}} = StreamWriter.checkpoint(writer, "f1", F.effect(30_000))
     assert_receive :volume_full_before_append
     assert_receive {:DOWN, ^monitor, :process, ^writer, :normal}, 2000
     release_space(f)
