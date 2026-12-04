@@ -25,9 +25,14 @@ defmodule MedEx.StorageV4Test do
 
   defp fixture(f, name) do
     dir = Path.join(f.root, name)
-    File.mkdir_p!(Path.dirname(dir))
-    File.cp_r!(Path.join(golden(), name), dir)
-    File.chmod!(dir, 0o700)
+    parent = Path.dirname(dir)
+    File.mkdir_p!(parent)
+    File.chmod!(parent, 0o700)
+
+    for path <- File.cp_r!(Path.join(golden(), name), dir), File.dir?(path) do
+      File.chmod!(path, 0o700)
+    end
+
     dir
   end
 
