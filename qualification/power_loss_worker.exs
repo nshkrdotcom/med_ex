@@ -73,8 +73,15 @@ defmodule MedEx.Qualification.PowerLossWorker do
     |> Enum.map(fn relative ->
       path = Path.join(checkout, relative)
       %{type: :regular, mode: mode} = File.lstat!(path)
-      [relative, <<0>>, Serialization.sha256(File.read!(path)), <<0>>,
-       Integer.to_string(band(mode, 0o111)), "\n"]
+
+      [
+        relative,
+        <<0>>,
+        Serialization.sha256(File.read!(path)),
+        <<0>>,
+        Integer.to_string(band(mode, 0o111)),
+        "\n"
+      ]
     end)
     |> IO.iodata_to_binary()
     |> Serialization.sha256()
@@ -98,8 +105,9 @@ defmodule MedEx.Qualification.PowerLossWorker do
 
     chunk_bytes = if String.starts_with?(case_name, "roll_"), do: 8192, else: 16_777_216
     limits = %{chunk_bytes: chunk_bytes, pending_frames: 1, pending_bytes: 1920}
-    {:ok, writer} = StreamWriter.start_link_internal(Fixture.opts(fixture, limits: limits),
-      Storage, hook)
+
+    {:ok, writer} =
+      StreamWriter.start_link_internal(Fixture.opts(fixture, limits: limits), Storage, hook)
 
     known =
       Enum.reduce(0..1, nil, fn sequence, _previous ->
@@ -129,8 +137,13 @@ defmodule MedEx.Qualification.PowerLossWorker do
     {:ok, raw} = Base.decode64(encoded)
     {:ok, known} = Receipt.parse(raw)
 
-    {:ok, prefix} = Storage.recover(fixture.dir,
-      stream: fixture.spec, fence: "f1", root_owner: fixture.root_owner, known_receipt: known)
+    {:ok, prefix} =
+      Storage.recover(fixture.dir,
+        stream: fixture.spec,
+        fence: "f1",
+        root_owner: fixture.root_owner,
+        known_receipt: known
+      )
 
     false = prefix.terminal_recorded
     false = prefix.sealed
@@ -167,15 +180,20 @@ defmodule MedEx.Qualification.PowerLossWorker do
     true = byte_size(native) == prefix.receipt.durable_sequence * 1920
 
     emit(identity, %{
-      event: "recovered", receipt: Receipt.to_map(prefix.receipt),
+      event: "recovered",
+      receipt: Receipt.to_map(prefix.receipt),
       segments: Enum.map(segments, &Serialization.to_map/1),
-      native_sha256: Serialization.sha256(native), native_bytes: byte_size(native),
-      chunk_names: chunk_names(fixture.dir), old_fence_rejected: true,
-      torn_tail: prefix.torn_tail, terminal_recorded: prefix.terminal_recorded
+      native_sha256: Serialization.sha256(native),
+      native_bytes: byte_size(native),
+      chunk_names: chunk_names(fixture.dir),
+      old_fence_rejected: true,
+      torn_tail: prefix.torn_tail,
+      terminal_recorded: prefix.terminal_recorded
     })
   end
 
   defp chunk_names(directory), do: directory |> File.ls!() |> Enum.sort()
+
   defp emit(identity, value),
     do: IO.puts(["MEDQC\t", JSON.encode_to_iodata!(Map.merge(identity, value))])
 end

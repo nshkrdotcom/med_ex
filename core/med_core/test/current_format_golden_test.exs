@@ -44,10 +44,23 @@ defmodule MedEx.CurrentFormatGoldenTest do
     assert {:ok, segment} = Serialization.segment_ref(vector["segment"])
     assert segment.payload_offset == 1888 and segment.record_offset == 1024
     assert segment.fence == "f_vec_01" and segment.chunk == 1
+
     assert Enum.sort(Map.keys(Map.from_struct(segment))) ==
-      Enum.sort([:fence, :chunk, :record_offset, :payload_offset, :byte_size, :sha256,
-        :first_sample, :end_sample, :first_sequence, :next_sequence, :descriptor_ref,
-        :config_epoch])
+             Enum.sort([
+               :fence,
+               :chunk,
+               :record_offset,
+               :payload_offset,
+               :byte_size,
+               :sha256,
+               :first_sample,
+               :end_sample,
+               :first_sequence,
+               :next_sequence,
+               :descriptor_ref,
+               :config_epoch
+             ])
+
     refute Map.has_key?(vector["metadata"], "payload_offset")
     refute Map.has_key?(vector["metadata"], "record_offset")
     assert MedEx.Contract.api_revision() == 3
@@ -66,8 +79,9 @@ defmodule MedEx.CurrentFormatGoldenTest do
     assert index.schema_version == 4
     old = Serialization.to_map(index) |> Map.put("schema_version", "3")
     assert {:error, :invalid_stream_index} = Serialization.stream_index(old)
+
     assert {:error, :invalid_predecessor} =
-      Serialization.predecessor(%{"prefix" => "obsolete", "size" => "1", "receipt" => %{}})
+             Serialization.predecessor(%{"prefix" => "obsolete", "size" => "1", "receipt" => %{}})
   end
 
   test "decode refuses 17 containers before JSON allocation" do

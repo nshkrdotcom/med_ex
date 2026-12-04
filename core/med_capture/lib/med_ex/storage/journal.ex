@@ -19,7 +19,7 @@ defmodule MedEx.Storage.Journal do
     unless generation in 1..@max_generations and ContractRules.digest?(previous) and
              byte_size(metadata) in 1..@max_meta and is_binary(payload) and
              byte_size(payload) <= @max_payload,
-      do: throw({:invalid, :journal_limit})
+           do: throw({:invalid, :journal_limit})
 
     header =
       <<"MEC4", byte_size(metadata)::32, byte_size(payload)::32, generation::64,
@@ -36,12 +36,11 @@ defmodule MedEx.Storage.Journal do
 
     unless ordinal in 1..99_999_999 and byte_size(metadata) in 1..@max_meta and
              valid_identity?(Serialization.to_map(identity)),
-      do: throw({:invalid, :corrupt_chunk_preamble})
+           do: throw({:invalid, :corrupt_chunk_preamble})
 
     header =
-      <<"MEH4", ordinal::32, previous.ordinal::32, previous.size::64,
-        previous.generation::64, byte_size(metadata)::32,
-        Base.decode16!(previous.sha256, case: :lower)::binary,
+      <<"MEH4", ordinal::32, previous.ordinal::32, previous.size::64, previous.generation::64,
+        byte_size(metadata)::32, Base.decode16!(previous.sha256, case: :lower)::binary,
         Base.decode16!(previous.digest, case: :lower)::binary>>
 
     check = :crypto.hash(:sha256, ["medex.chunk.preamble.v4", 0, header])
@@ -160,7 +159,11 @@ defmodule MedEx.Storage.Journal do
         {:ok, <<metadata::binary-size(^length), checksum::binary-size(32)>>} ->
           with true <-
                  :crypto.hash(:sha256, [
-                   "medex.chunk.preamble_body.v4", 0, header, check, metadata
+                   "medex.chunk.preamble_body.v4",
+                   0,
+                   header,
+                   check,
+                   metadata
                  ]) == checksum,
                {:ok, identity} <- CanonicalJSON.decode(metadata),
                true <-
@@ -216,7 +219,14 @@ defmodule MedEx.Storage.Journal do
              true <- :crypto.hash(:sha256, ["medex.chunk.header.v4", 0, header]) == check,
              true <- meta_len in 1..@max_meta and payload_len <= @max_payload do
           scan_record(
-            fd, gen, previous, pos, acc, apply_record, hash, context,
+            fd,
+            gen,
+            previous,
+            pos,
+            acc,
+            apply_record,
+            hash,
+            context,
             {header, check, meta_len, payload_len}
           )
         else
@@ -229,7 +239,14 @@ defmodule MedEx.Storage.Journal do
   end
 
   defp scan_record(
-         fd, gen, previous, pos, acc, fun, hash, context,
+         fd,
+         gen,
+         previous,
+         pos,
+         acc,
+         fun,
+         hash,
+         context,
          {header, check, meta_len, payload_len}
        ) do
     length = meta_len + payload_len + 32
@@ -240,7 +257,12 @@ defmodule MedEx.Storage.Journal do
          digest::binary-size(32)>>} ->
         with true <-
                :crypto.hash(:sha256, [
-                 "medex.chunk.record.v4", 0, header, check, metadata, payload
+                 "medex.chunk.record.v4",
+                 0,
+                 header,
+                 check,
+                 metadata,
+                 payload
                ]) == digest,
              {:ok, record} <- CanonicalJSON.decode(metadata),
              true <- Serialization.bytes(record) == metadata,
@@ -259,7 +281,12 @@ defmodule MedEx.Storage.Journal do
              },
              {:ok, next} <- fun.(record, gen, hex(digest), position, acc) do
           scan(
-            fd, gen + 1, hex(digest), pos + 116 + meta_len + payload_len, next, fun,
+            fd,
+            gen + 1,
+            hex(digest),
+            pos + 116 + meta_len + payload_len,
+            next,
+            fun,
             :crypto.hash_update(hash, [header, check, metadata, payload, digest]),
             %{context | empty: false}
           )

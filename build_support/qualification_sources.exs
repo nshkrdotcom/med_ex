@@ -19,7 +19,9 @@ defmodule MedEx.Build.QualificationSources do
     gates = get_in(matrix, ["qualification_gates", "gates"]) || %{}
 
     case Map.fetch(gates, id) do
-      {:ok, declaration} -> declaration
+      {:ok, declaration} ->
+        declaration
+
       :error ->
         matches =
           Enum.filter(gates, fn {pattern, _} ->

@@ -148,8 +148,8 @@ defmodule MedEx.Storage.Objects do
 
           if code == 0 and length(stamps) == length(batch) and
                Enum.all?(stamps, &(byte_size(&1) in 1..512)),
-            do: {:cont, {:ok, [stamps | acc]}},
-            else: {:halt, {:error, :change_stamp_unavailable}}
+             do: {:cont, {:ok, [stamps | acc]}},
+             else: {:halt, {:error, :change_stamp_unavailable}}
         end)
         |> case do
           {:ok, batches} -> {:ok, batches |> Enum.reverse() |> List.flatten()}

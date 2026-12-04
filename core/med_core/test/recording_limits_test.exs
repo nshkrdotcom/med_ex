@@ -97,6 +97,7 @@ defmodule MedEx.RecordingLimitsTest do
   test "terminal reserve includes the maximum durable conflict and rollover preamble" do
     id = String.duplicate(<<0>>, 256)
     digest = String.duplicate("f", 64)
+
     terminal = %{
       schema: "medex.journal.v4",
       type: "terminal",
@@ -106,33 +107,59 @@ defmodule MedEx.RecordingLimitsTest do
     }
 
     assert L.preamble_reserve_bytes() ==
-             160 + byte_size(MedEx.Serialization.bytes(%{
-               fence: id, journal_id: id, stream_id: id
-             }))
+             160 +
+               byte_size(
+                 MedEx.Serialization.bytes(%{
+                   fence: id,
+                   journal_id: id,
+                   stream_id: id
+                 })
+               )
+
     assert L.terminal_reserve_bytes() >=
              L.encoded_record_bytes(terminal) + L.preamble_reserve_bytes()
   end
 
   test "roll admission charges one exact preamble without double charging native payload" do
     limits = %{L.maximum() | chunk_bytes: 8192, journal_bytes: 1423}
+
     usage = %{
-      raw_bytes: 0, frame_count: 0, span_count: 0, journal_bytes: 1000,
-      aggregate_generations: 1, index_bytes: 0, chunk_offset: 8000,
+      raw_bytes: 0,
+      frame_count: 0,
+      span_count: 0,
+      journal_bytes: 1000,
+      aggregate_generations: 1,
+      index_bytes: 0,
+      chunk_offset: 8000,
       preamble_bytes: 223
     }
+
     pending = %{
-      bytes: 1920, frames: 1, spans: 0, commits: 1, encoded_bytes: 200,
+      bytes: 1920,
+      frames: 1,
+      spans: 0,
+      commits: 1,
+      encoded_bytes: 200,
       index_bytes: 100
     }
+
     reserve = %{bytes: 0, generations: 0, spans: 0, index_bytes: 0}
     cursor = %{stream: %{sample_rate: {250, 1}}, next_sample: 1}
     assert :ok = L.admit(limits, usage, pending, cursor, reserve)
+
     assert {:error, :journal_limit} =
              L.admit(%{limits | journal_bytes: 1422}, usage, pending, cursor, reserve)
-    assert :ok = L.admit(%{limits | journal_bytes: 1200},
-      %{usage | chunk_offset: 1000}, pending, cursor, reserve)
-    assert {:error, :artifact_limit} = L.admit(%{limits | artifact_bytes: 1919},
-      usage, pending, cursor, reserve)
-  end
 
+    assert :ok =
+             L.admit(
+               %{limits | journal_bytes: 1200},
+               %{usage | chunk_offset: 1000},
+               pending,
+               cursor,
+               reserve
+             )
+
+    assert {:error, :artifact_limit} =
+             L.admit(%{limits | artifact_bytes: 1919}, usage, pending, cursor, reserve)
+  end
 end

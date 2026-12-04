@@ -65,7 +65,9 @@ defmodule MedEx.Build.QualificationReceipt do
         after
           :file.close(file)
         end
-      {:error, reason} -> {:error, reason}
+
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 

@@ -66,16 +66,21 @@ defmodule MedEx.StorageENOSPCTest do
        f do
     {:ok, writer} = F.start(f)
     {:ok, before} = StreamWriter.receipt(writer, "f1", 1000)
+
     for sequence <- 0..15,
-      do: assert({:ok, _} = StreamWriter.push(writer, "f1", F.frame(sequence), 1000))
+        do: assert({:ok, _} = StreamWriter.push(writer, "f1", F.frame(sequence), 1000))
+
     :ok = exhaust(f)
     monitor = Process.monitor(writer)
+
     assert {:error, {:unknown, :enospc}} =
-      StreamWriter.checkpoint(writer, "f1", F.effect(30_000))
+             StreamWriter.checkpoint(writer, "f1", F.effect(30_000))
+
     assert_receive {:DOWN, ^monitor, :process, ^writer, :normal}, 2000
     release_space(f)
+
     assert {:ok, %{receipt: ^before, terminal_recorded: false}} =
-      F.recover(f, known_receipt: before)
+             F.recover(f, known_receipt: before)
   end
 
   test "real chunk ENOSPC at admission retires and leaves no fictitious receipt", f do

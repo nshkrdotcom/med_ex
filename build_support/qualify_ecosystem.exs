@@ -149,8 +149,10 @@ defmodule MedEx.Build.EcosystemQC do
         saved = Enum.map(frozen, fn {key, value} -> {String.to_existing_atom(key), value} end)
         allowed = ~w(evidence gate no_cache keep_failure jobs artifacts expectations
                       released repos volume enospc_root turnserver)a
+
         unless Enum.all?(Keyword.keys(opts), &(&1 in allowed)),
           do: raise("Resume preserves the original release selection")
+
         {frozen_mode, Keyword.merge(saved, opts)}
 
       {:error, :enoent} ->
@@ -228,6 +230,7 @@ defmodule MedEx.Build.EcosystemQC do
 
     nodes =
       if config.mode == "release", do: release_graph(config), else: Graph.fast() ++ graph(config)
+
     for {id, _, _, _} <- nodes do
       path = Path.join(config.evidence, id <> ".receipt.json")
 
@@ -337,8 +340,10 @@ defmodule MedEx.Build.EcosystemQC do
 
     consumes_archives? =
       id in ~w(release-artifacts release-verify release-installed release-report)
+
     external =
       if consumes_archives?, do: ReleaseInputs.selected_external!(config.opts, names), else: []
+
     {host, external, native}
   end
 
@@ -403,8 +408,12 @@ defmodule MedEx.Build.EcosystemQC do
         %{id: id, repository: repo, prerequisites: parents, cwd: root, command: args}
       end)
 
-    record_plan_input!(config, Path.join(config.evidence, "command-plan.json"),
-      JSON.encode!(commands))
+    record_plan_input!(
+      config,
+      Path.join(config.evidence, "command-plan.json"),
+      JSON.encode!(commands)
+    )
+
     nodes
   end
 
@@ -415,16 +424,20 @@ defmodule MedEx.Build.EcosystemQC do
 
   defp record_plan_input!(config, path, bytes) do
     case File.read(path) do
-      {:ok, ^bytes} -> :ok
+      {:ok, ^bytes} ->
+        :ok
+
       {:ok, previous} ->
         if Path.basename(path) == "runner-options.json" do
           old = JSON.decode!(previous)
           current = JSON.decode!(bytes)
           selection = ~w(all package)
+
           unless old["mode"] == current["mode"] and
-            Map.take(old["options"], selection) == Map.take(current["options"], selection),
-            do: raise("Resume cannot replace the saved lane or package selection")
+                   Map.take(old["options"], selection) == Map.take(current["options"], selection),
+                 do: raise("Resume cannot replace the saved lane or package selection")
         end
+
         history = Path.join(config.evidence, "plan-history")
         File.mkdir_p!(history)
         name = Path.basename(path) <> "." <> Receipt.sha256(previous)
@@ -432,8 +445,12 @@ defmodule MedEx.Build.EcosystemQC do
         unless File.exists?(archived), do: File.write!(archived, previous, [:exclusive, :sync])
         File.write!(path <> ".new", bytes, [:sync])
         File.rename!(path <> ".new", path)
-      {:error, :enoent} -> File.write!(path, bytes, [:exclusive, :sync])
-      {:error, reason} -> raise "Cannot retain qualification plan: #{inspect(reason)}"
+
+      {:error, :enoent} ->
+        File.write!(path, bytes, [:exclusive, :sync])
+
+      {:error, reason} ->
+        raise "Cannot retain qualification plan: #{inspect(reason)}"
     end
   end
 
@@ -470,26 +487,43 @@ defmodule MedEx.Build.EcosystemQC do
 
   defp execution_nodes(config, "dev", opts), do: dev_gates(config, opts)
   defp execution_nodes(_config, "fast", _opts), do: Graph.fast()
+
   defp execution_nodes(%{mode: "release"} = config, mode, opts)
        when mode in ["release", "resume"],
        do: release_graph(config) |> Graph.select(opts[:gate])
+
   defp execution_nodes(config, _mode, opts), do: graph(config) |> Graph.select(opts[:gate])
 
   defp refresh_preflight!(config) do
     root = config.repos["med_ex"]
     directory = Path.join(config.evidence, "preflight-" <> run_token())
+
     selection =
       if config.opts[:all], do: ["--all"], else: ["--package", config.opts[:package]]
-    fixture_options =
-      for key <- [:turnserver, :enospc_root], value = config.opts[key], value,
-          arg <- ["--" <> String.replace(to_string(key), "_", "-"), value], do: arg
 
-    args = [Path.join(root, "build_support/host_inputs.py"), "preflight", "--repo", "med_ex",
-            "--root", root, "--evidence", directory] ++ selection ++ fixture_options
+    fixture_options =
+      for key <- [:turnserver, :enospc_root],
+          value = config.opts[key],
+          value,
+          arg <- ["--" <> String.replace(to_string(key), "_", "-"), value],
+          do: arg
+
+    args =
+      [
+        Path.join(root, "build_support/host_inputs.py"),
+        "preflight",
+        "--repo",
+        "med_ex",
+        "--root",
+        root,
+        "--evidence",
+        directory
+      ] ++ selection ++ fixture_options
 
     case System.cmd("python3", args, stderr_to_stdout: true) do
       {output, 0} ->
         IO.write(output)
+
         for name <- ~w(host-preflight.json release-plan.json) do
           temporary = Path.join(config.evidence, name <> ".new")
           File.cp!(Path.join(directory, name), temporary)
@@ -658,13 +692,24 @@ defmodule MedEx.Build.EcosystemQC do
   end
 
   defp storage_command(config) do
-    command = ["env", "MIX_ENV=test", "elixir",
+    command = [
+      "env",
+      "MIX_ENV=test",
+      "elixir",
       Path.join(config.repos["med_ex"], "build_support/run_project_qc.exs"),
-      "native_test", "core/med_capture/test/storage_enospc_test.exs", "--include", "enospc"]
-    if config.opts[:enospc_root], do:
-      ["env", "MED_EX_ENOSPC_ROOT=" <> config.opts[:enospc_root] | command], else:
-      ["bash", Path.join(config.repos["med_ex"], "qualification/with_enospc_fixture.sh"),
-        config.evidence | command]
+      "native_test",
+      "core/med_capture/test/storage_enospc_test.exs",
+      "--include",
+      "enospc"
+    ]
+
+    if config.opts[:enospc_root],
+      do: ["env", "MED_EX_ENOSPC_ROOT=" <> config.opts[:enospc_root] | command],
+      else: [
+        "bash",
+        Path.join(config.repos["med_ex"], "qualification/with_enospc_fixture.sh"),
+        config.evidence | command
+      ]
   end
 
   defp graph(config) do
@@ -697,65 +742,108 @@ defmodule MedEx.Build.EcosystemQC do
          config.repos["med_ex"],
          Path.join(evidence, "fabric-remote-lanes"),
          "remote"
-       ]},
+       ]}
     ]
+
     declared = declared_leaves(config)
     {early, rest} = Enum.split(declared, 7)
     source_ids = for {id, _, _, _} <- declared, String.starts_with?(id, "fabric-source-"), do: id
-    source_report = {"fabric-sources", "med_fabric", source_ids,
-      ["elixir", Path.join(config.repos["med_ex"], "build_support/source_matrix_report.exs"),
-       evidence]}
+
+    source_report =
+      {"fabric-sources", "med_fabric", source_ids,
+       [
+         "elixir",
+         Path.join(config.repos["med_ex"], "build_support/source_matrix_report.exs"),
+         evidence
+       ]}
+
     nodes = early ++ base ++ rest ++ [source_report]
     required = nodes |> Graph.select(nil) |> Enum.map(&elem(&1, 0))
-    nodes ++ [{"ecosystem-report", "med_ex", required,
-      ["elixir", Path.join(config.repos["med_ex"], "build_support/ecosystem_report.exs"),
-       evidence]}]
+
+    nodes ++
+      [
+        {"ecosystem-report", "med_ex", required,
+         [
+           "elixir",
+           Path.join(config.repos["med_ex"], "build_support/ecosystem_report.exs"),
+           evidence
+         ]}
+      ]
   end
 
   defp declared_leaves(config) do
     matrix = release_matrix(config)
+
     for id <- get_in(matrix, ["qualification_gates", "integration_order"]) do
       declaration = Sources.gate(matrix, id)
+
       replacements = %{
-        "$sdk" => config.repos["med_ex"], "$fabric" => config.repos["med_fabric"],
-        "$evidence" => config.evidence, "$attempt" => run_token(),
+        "$sdk" => config.repos["med_ex"],
+        "$fabric" => config.repos["med_fabric"],
+        "$evidence" => config.evidence,
+        "$attempt" => run_token(),
         "$artifacts" => config.opts[:artifacts] || "",
         "$expectations" => config.opts[:expectations] || "",
         "$volume" => config.opts[:volume] || "",
         "$enospc_root" => config.opts[:enospc_root] || "",
         "$turnserver" => config.opts[:turnserver] || ""
       }
-      args = Enum.map(declaration["argv"], fn arg ->
-        Enum.reduce(replacements, arg, fn {key, value}, text ->
-          String.replace(text, key, value)
+
+      args =
+        Enum.map(declaration["argv"], fn arg ->
+          Enum.reduce(replacements, arg, fn {key, value}, text ->
+            String.replace(text, key, value)
+          end)
         end)
-      end)
+
       {id, declaration["repository"], declaration["prerequisites"], args}
     end
   end
 
   defp persist_integrated_plan!(config, nodes) do
-    options = config.opts |> Keyword.drop([:gate, :no_cache, :keep_failure, :jobs])
-      |> Keyword.put(:evidence, config.evidence) |> Map.new()
+    options =
+      config.opts
+      |> Keyword.drop([:gate, :no_cache, :keep_failure, :jobs])
+      |> Keyword.put(:evidence, config.evidence)
+      |> Map.new()
+
     path = Path.join(config.evidence, "runner-options.json")
+
     if File.exists?(path) do
       %{"mode" => "full"} = path |> File.read!() |> JSON.decode!()
     end
+
     atomic_json!(path, %{mode: "full", options: options})
-    commands = Enum.map(nodes, fn {id, repo, parents, argv} ->
-      %{id: id, repository: repo, prerequisites: parents,
-        cwd: config.repos[repo], command: stable_args(config, id, argv),
-        scope: Sources.gate(release_matrix(config), id)}
-    end)
+
+    commands =
+      Enum.map(nodes, fn {id, repo, parents, argv} ->
+        %{
+          id: id,
+          repository: repo,
+          prerequisites: parents,
+          cwd: config.repos[repo],
+          command: stable_args(config, id, argv),
+          scope: Sources.gate(release_matrix(config), id)
+        }
+      end)
+
     atomic_json!(Path.join(config.evidence, "active-command-plan.json"), commands)
     # A selected diagnostic cannot replace the required final closure.
     complete = graph(config) |> Graph.select(nil)
-    atomic_json!(Path.join(config.evidence, "command-plan.json"),
+
+    atomic_json!(
+      Path.join(config.evidence, "command-plan.json"),
       Enum.map(complete, fn {id, repo, parents, argv} ->
-        %{id: id, repository: repo, prerequisites: parents,
-          cwd: config.repos[repo], command: stable_args(config, id, argv),
-          scope: Sources.gate(release_matrix(config), id)}
-      end))
+        %{
+          id: id,
+          repository: repo,
+          prerequisites: parents,
+          cwd: config.repos[repo],
+          command: stable_args(config, id, argv),
+          scope: Sources.gate(release_matrix(config), id)
+        }
+      end)
+    )
   end
 
   defp atomic_json!(path, value) do
@@ -798,9 +886,11 @@ defmodule MedEx.Build.EcosystemQC do
   defp validate_native_inputs!(config, nodes) do
     ids = Enum.map(nodes, &elem(&1, 0))
 
-    registry? = Enum.any?(ids, fn id ->
-      "signed-registry" in Sources.gate(release_matrix(config), id)["fixtures"]
-    end)
+    registry? =
+      Enum.any?(ids, fn id ->
+        "signed-registry" in Sources.gate(release_matrix(config), id)["fixtures"]
+      end)
+
     if registry? do
       path = config.opts[:artifacts]
 
@@ -810,7 +900,8 @@ defmodule MedEx.Build.EcosystemQC do
       artifact_identity(config)
     end
 
-    for gate <- ids, "owned-ext4" in Sources.gate(release_matrix(config), gate)["fixtures"],
+    for gate <- ids,
+        "owned-ext4" in Sources.gate(release_matrix(config), gate)["fixtures"],
         option <- [:volume] do
       path = config.opts[option]
 
@@ -870,7 +961,6 @@ defmodule MedEx.Build.EcosystemQC do
            do: raise("Candidate archive differs from clean frozen #{repository} HEAD")
   end
 
-
   defp run_token, do: Base.encode16(:crypto.strong_rand_bytes(6), case: :lower)
 
   defp dev_gates(config, opts) do
@@ -907,6 +997,7 @@ defmodule MedEx.Build.EcosystemQC do
   rescue
     error ->
       root = Map.fetch!(config.repos, repo)
+
       failure = %{
         gate: id,
         cwd: root,
@@ -916,8 +1007,13 @@ defmodule MedEx.Build.EcosystemQC do
         cleanup: "not_proven",
         at: DateTime.utc_now() |> DateTime.to_iso8601()
       }
-      File.write!(Path.join(config.evidence, id <> ".failure.json"),
-        [JSON.encode_to_iodata!(failure), "\n"], [:sync])
+
+      File.write!(
+        Path.join(config.evidence, id <> ".failure.json"),
+        [JSON.encode_to_iodata!(failure), "\n"],
+        [:sync]
+      )
+
       reraise error, __STACKTRACE__
   end
 
@@ -926,18 +1022,24 @@ defmodule MedEx.Build.EcosystemQC do
     closure = Graph.select(graph, final_id)
     validate_native_inputs!(config, closure)
     verify = %{config | opts: Keyword.put(config.opts, :no_cache, false)}
-    closure |> Enum.reject(&(elem(&1, 0) == final_id))
+
+    closure
+    |> Enum.reject(&(elem(&1, 0) == final_id))
     |> Enum.reduce(%{}, fn {id, repository, parents, args}, previous ->
       checkout = Map.fetch!(config.repos, repository)
       input = gate_input(verify, checkout, id, args, Map.take(previous, parents))
       path = Path.join(config.evidence, id <> ".receipt.json")
       outputs = gate_outputs(verify, checkout, id, log_path(config, id))
+
       case reusable_gate(verify, id, path, input, outputs) do
         {:ok, %{"cleanup" => "complete"}} ->
           Map.put(previous, id, ReleaseInputs.file_digest!(path))
-        _ -> raise "Final dependency is stale, partial or changed: #{id}"
+
+        _ ->
+          raise "Final dependency is stale, partial or changed: #{id}"
       end
     end)
+
     :ok
   end
 
@@ -945,8 +1047,12 @@ defmodule MedEx.Build.EcosystemQC do
     args
     |> Enum.map_reduce(false, fn arg, hide? ->
       next? = Regex.match?(~r/\A--?(password|secret|token|credential|key)\z/i, arg)
-      value = if hide?, do: "[REDACTED]", else: String.replace(arg,
-        ~r{(https?://)[^/@[:space:]]+@}, "\\1[REDACTED]@")
+
+      value =
+        if hide?,
+          do: "[REDACTED]",
+          else: String.replace(arg, ~r{(https?://)[^/@[:space:]]+@}, "\\1[REDACTED]@")
+
       {value, next?}
     end)
     |> elem(0)
@@ -974,9 +1080,13 @@ defmodule MedEx.Build.EcosystemQC do
     if id in ~w(release-report ecosystem-report) do
       revalidate_final_closure!(config, id)
       name = if id == "release-report", do: "release-verdict", else: "ecosystem-verdict"
-      File.rename!(Path.join(config.evidence, name <> ".pending.json"),
-        Path.join(config.evidence, name <> ".json"))
+
+      File.rename!(
+        Path.join(config.evidence, name <> ".pending.json"),
+        Path.join(config.evidence, name <> ".json")
+      )
     end
+
     tests = log |> File.read!() |> test_count()
     generated = generated_inputs(config, id)
 
@@ -1002,9 +1112,10 @@ defmodule MedEx.Build.EcosystemQC do
     do: directory
 
   defp output_directory(
-         "medex-benchmark-" <> _, [_, _, "--checkout", _, "--evidence", directory | _]
+         "medex-benchmark-" <> _,
+         [_, _, "--checkout", _, "--evidence", directory | _]
        ),
-    do: directory
+       do: directory
 
   defp output_directory("medex-remote", [_, _, directory]), do: directory
 
@@ -1043,9 +1154,11 @@ defmodule MedEx.Build.EcosystemQC do
       scoped_native_inputs(config, id),
       stable_args,
       parents,
-      Receipt.source(config.repos["med_ex"],
+      Receipt.source(
+        config.repos["med_ex"],
         ~w(build_support/qualification_receipt.exs build_support/qualification_sources.exs
-           build_support/qualification_command.sh build_support/qualification_process.py))
+           build_support/qualification_command.sh build_support/qualification_process.py)
+      )
     })
   end
 
@@ -1058,9 +1171,13 @@ defmodule MedEx.Build.EcosystemQC do
         Enum.take(args, 1)
 
       "sdk-power-loss" ->
-        [id, config.repos["med_ex"], System.get_env("MED_EX_POWER_LOSS_IMAGE"),
-         System.get_env("MED_EX_POWER_LOSS_GUEST_MANIFEST"),
-         System.get_env("MED_EX_POWER_LOSS_SSH_KEY")]
+        [
+          id,
+          config.repos["med_ex"],
+          System.get_env("MED_EX_POWER_LOSS_IMAGE"),
+          System.get_env("MED_EX_POWER_LOSS_GUEST_MANIFEST"),
+          System.get_env("MED_EX_POWER_LOSS_SSH_KEY")
+        ]
 
       "medex-benchmark-" <> _ ->
         [id, config.repos["med_ex"], "isolated-build-and-dependencies"]
@@ -1087,8 +1204,9 @@ defmodule MedEx.Build.EcosystemQC do
 
   defp native_identity(config, id) do
     declaration = Sources.gate(release_matrix(config), id)
-    if "signed-registry" in declaration["fixtures"], do:
-      ReleaseInputs.selected_external!(config.opts, declaration["packages"])
+
+    if "signed-registry" in declaration["fixtures"],
+      do: ReleaseInputs.selected_external!(config.opts, declaration["packages"])
   end
 
   defp fabric_selection(config, id)
@@ -1124,8 +1242,10 @@ defmodule MedEx.Build.EcosystemQC do
 
   defp scoped_native_inputs(config, id) do
     packages = Sources.gate_packages(release_matrix(config), id)
+
     if Enum.any?(packages, &(&1 in ~w(med_ex_opus med_ex_rtc mf_preview $selection))),
-      do: native_inputs(), else: nil
+      do: native_inputs(),
+      else: nil
   end
 
   defp official_registry(hex) do
@@ -1239,20 +1359,31 @@ defmodule MedEx.Build.EcosystemQC do
 
   defp extra_gate_outputs(config, _root, id) do
     declaration = Sources.gate(release_matrix(config), id)
+
     if declaration["leaf_entrypoint"] == "ops/qualification_leaf.sh" do
       result = Path.join([config.evidence, "leaves", id, "result.json"])
+
       outputs =
         try do
           report = result |> File.read!() |> JSON.decode!()
+
           unless report["schema"] == "medfabric.qualification_leaf.v1" and
-            report["gate"] == id and report["status"] == "passed" and
-            report["cleanup"] == "complete" and is_map(report["outputs"]) and
-            map_size(report["outputs"]) > 0, do: raise("Invalid leaf proof")
+                   report["gate"] == id and report["status"] == "passed" and
+                   report["cleanup"] == "complete" and is_map(report["outputs"]) and
+                   map_size(report["outputs"]) > 0,
+                 do: raise("Invalid leaf proof")
+
           attempt = report["attempt"]
           paths = Map.keys(report["outputs"])
+
           unless is_binary(attempt) and Path.type(attempt) == :absolute and
-            Enum.all?(paths, &(Path.type(&1) == :absolute and
-              String.starts_with?(&1, attempt <> "/"))), do: raise("Invalid proof path")
+                   Enum.all?(
+                     paths,
+                     &(Path.type(&1) == :absolute and
+                         String.starts_with?(&1, attempt <> "/"))
+                   ),
+                 do: raise("Invalid proof path")
+
           required = Enum.map(declaration["required_leaf_outputs"], &Path.join(attempt, &1))
           unless Enum.all?(required, &(&1 in paths)), do: raise("Missing mandatory leaf proof")
           {:ok, actual} = Receipt.digests(Map.new(paths, &{&1, &1}))
@@ -1261,6 +1392,7 @@ defmodule MedEx.Build.EcosystemQC do
         rescue
           _ -> [result <> ".invalid-proof"]
         end
+
       [result | outputs]
     else
       []
@@ -1385,6 +1517,7 @@ defmodule MedEx.Build.EcosystemQC do
 
   defp power_loss_outputs(config) do
     pointer = Path.join(config.evidence, "sdk-power-loss.output")
+
     case File.read(pointer) do
       {:ok, directory} ->
         paths =
@@ -1393,8 +1526,11 @@ defmodule MedEx.Build.EcosystemQC do
           rescue
             _ -> [Path.join(directory, "power-loss.json.invalid-proof")]
           end
+
         [pointer | paths]
-      _ -> [pointer]
+
+      _ ->
+        [pointer]
     end
   end
 
@@ -1402,42 +1538,66 @@ defmodule MedEx.Build.EcosystemQC do
     path = Path.join(directory, "power-loss.json")
     report = path |> File.read!() |> JSON.decode!()
     cases = ~w(after_append after_sync roll_preamble_sync roll_directory_sync)
+
     unless report["schema"] == "medex.power_loss.v1" and report["status"] == "passed" and
-      report["verdict"] == "PASS" and report["executed"] == true and
-      Enum.map(report["cases"], & &1["case"]) == cases, do: raise("Power-loss proof incomplete")
-    required = for item <- report["cases"], reduce: [path] do
-      required ->
-        case_path = Path.join([directory, item["case"], "case.json"])
-        {:ok, digest} = Receipt.file_sha256(case_path)
-        unless item["report"] == item["case"] <> "/case.json" and digest == item["sha256"],
-          do: raise("Power-loss case identity changed")
-        detail = case_path |> File.read!() |> JSON.decode!()
-        unless detail["status"] == "passed" and detail["verdict"] == "PASS",
-          do: raise("Power-loss case failed")
-        root = Path.dirname(case_path)
-        sealed = Path.join(root, "unclean-data.qcow2")
-        {:ok, digest} = Receipt.file_sha256(sealed)
-        unless detail["unclean_data_snapshot"]["path"] == "unclean-data.qcow2" and
-          detail["unclean_data_snapshot"]["sha256"] == digest,
-          do: raise("Unclean disk proof changed")
-        snapshots = for {name, hash} <- detail["snapshot_sha256"] do
-          unless Regex.match?(~r/\A[0-9]{8}\.mec4\z/, name),
-            do: raise("Invalid snapshot chunk name")
-          chunk = Path.join([root, "snapshot", "f1", name])
-          {:ok, ^hash} = Receipt.file_sha256(chunk)
-          chunk
-        end
-        logs = for command <- detail["commands"], key <- ~w(stdout stderr stdin_file),
-          name = command[key], name do
-          unless Path.basename(name) == name, do: raise("Invalid case log path")
-          Path.join(root, name)
-        end
-        [case_path, sealed, Path.join(root, "known-receipt.mej1"),
-         Path.join(root, "descriptor.mej1") | required ++ snapshots ++ logs]
-    end
-    retained = Path.wildcard(Path.join(directory, "**/*"), match_dot: true)
+             report["verdict"] == "PASS" and report["executed"] == true and
+             Enum.map(report["cases"], & &1["case"]) == cases,
+           do: raise("Power-loss proof incomplete")
+
+    required =
+      for item <- report["cases"], reduce: [path] do
+        required ->
+          case_path = Path.join([directory, item["case"], "case.json"])
+          {:ok, digest} = Receipt.file_sha256(case_path)
+
+          unless item["report"] == item["case"] <> "/case.json" and digest == item["sha256"],
+            do: raise("Power-loss case identity changed")
+
+          detail = case_path |> File.read!() |> JSON.decode!()
+
+          unless detail["status"] == "passed" and detail["verdict"] == "PASS",
+            do: raise("Power-loss case failed")
+
+          root = Path.dirname(case_path)
+          sealed = Path.join(root, "unclean-data.qcow2")
+          {:ok, digest} = Receipt.file_sha256(sealed)
+
+          unless detail["unclean_data_snapshot"]["path"] == "unclean-data.qcow2" and
+                   detail["unclean_data_snapshot"]["sha256"] == digest,
+                 do: raise("Unclean disk proof changed")
+
+          snapshots =
+            for {name, hash} <- detail["snapshot_sha256"] do
+              unless Regex.match?(~r/\A[0-9]{8}\.mec4\z/, name),
+                do: raise("Invalid snapshot chunk name")
+
+              chunk = Path.join([root, "snapshot", "f1", name])
+              {:ok, ^hash} = Receipt.file_sha256(chunk)
+              chunk
+            end
+
+          logs =
+            for command <- detail["commands"],
+                key <- ~w(stdout stderr stdin_file),
+                name = command[key],
+                name do
+              unless Path.basename(name) == name, do: raise("Invalid case log path")
+              Path.join(root, name)
+            end
+
+          [
+            case_path,
+            sealed,
+            Path.join(root, "known-receipt.mej1"),
+            Path.join(root, "descriptor.mej1") | required ++ snapshots ++ logs
+          ]
+      end
+
+    retained =
+      Path.wildcard(Path.join(directory, "**/*"), match_dot: true)
       |> Enum.filter(&File.regular?/1)
       |> Enum.reject(&(Path.basename(&1) in ~w(os-overlay.qcow2 owned-data.qcow2)))
+
     Enum.uniq(required ++ retained)
   end
 
@@ -1476,10 +1636,17 @@ defmodule MedEx.Build.EcosystemQC do
       | removed
     ]
 
-    File.write!(Path.join(config.evidence, id <> ".command.json"),
-      JSON.encode_to_iodata!(%{gate: id, cwd: root, argv: safe_argv(args),
+    File.write!(
+      Path.join(config.evidence, id <> ".command.json"),
+      JSON.encode_to_iodata!(%{
+        gate: id,
+        cwd: root,
+        argv: safe_argv(args),
         started_at: DateTime.utc_now() |> DateTime.to_iso8601(),
-        wall_time_limit_seconds: wall_time_limit(id)}), [:sync])
+        wall_time_limit_seconds: wall_time_limit(id)
+      }),
+      [:sync]
+    )
 
     File.open!(log, [:write], fn file ->
       port =
@@ -1493,8 +1660,9 @@ defmodule MedEx.Build.EcosystemQC do
               {String.to_charlist(key),
                if(value == false, do: false, else: String.to_charlist(value))}
             end),
-          args: lock_options(config, id) ++
-            [Integer.to_string(wall_time_limit(id)), program | argv]
+          args:
+            lock_options(config, id) ++
+              [Integer.to_string(wall_time_limit(id)), program | argv]
         ])
 
       exit = read_command(port, file, started, started + 60_000)
@@ -1505,6 +1673,7 @@ defmodule MedEx.Build.EcosystemQC do
 
   defp lock_options(config, id) do
     declaration = Sources.gate(release_matrix(config), id)
+
     if "host-lock" in declaration["fixtures"] do
       {uid, 0} = System.cmd("id", ["-u"])
       ["--lock", "/tmp/med-release-host-" <> String.trim(uid) <> ".lock"]
@@ -1533,21 +1702,32 @@ defmodule MedEx.Build.EcosystemQC do
   defp archive_attempt(config, id) do
     owned_outputs =
       case id do
-        "release-installed" -> ["installed"]
-        "sdk-package-prepare" -> ["sdk-prepared"]
-        "release-expectations" -> ["expectations.json"]
-        "release-verify" -> ["verified-inputs.json"]
+        "release-installed" ->
+          ["installed"]
+
+        "sdk-package-prepare" ->
+          ["sdk-prepared"]
+
+        "release-expectations" ->
+          ["expectations.json"]
+
+        "release-verify" ->
+          ["verified-inputs.json"]
+
         "sdk-package-" <> transport when transport in ~w(direct live full prepared tracked) ->
           [id]
-        _ -> []
+
+        _ ->
+          []
       end
+
     existing =
       (Enum.map(owned_outputs, &Path.join(config.evidence, &1)) ++
-      [Path.join([config.evidence, "leaves", id, "result.json"])] ++
-      Enum.map(
-        [".log", ".receipt.json", ".output", ".command.json", ".failure.json"],
-        &Path.join(config.evidence, id <> &1)
-      ))
+         [Path.join([config.evidence, "leaves", id, "result.json"])] ++
+         Enum.map(
+           [".log", ".receipt.json", ".output", ".command.json", ".failure.json"],
+           &Path.join(config.evidence, id <> &1)
+         ))
       |> Enum.filter(&File.exists?/1)
 
     if existing != [] do
@@ -1614,26 +1794,31 @@ defmodule MedEx.Build.EcosystemQC do
   end
 
   defp fixture_identity(_config, "sdk-power-loss") do
-    files = for name <- ~w(MED_EX_POWER_LOSS_IMAGE MED_EX_POWER_LOSS_GUEST_MANIFEST
+    files =
+      for name <- ~w(MED_EX_POWER_LOSS_IMAGE MED_EX_POWER_LOSS_GUEST_MANIFEST
                            MED_EX_POWER_LOSS_SSH_KEY) do
-      path = System.get_env(name)
-      value = if path, do: {Path.expand(path), stable_stat(path), Receipt.file_sha256(path)}
-      {name, value}
-    end
+        path = System.get_env(name)
+        value = if path, do: {Path.expand(path), stable_stat(path), Receipt.file_sha256(path)}
+        {name, value}
+      end
+
     {files, :os.version(), stable_stat("/dev/kvm")}
   end
 
   defp fixture_identity(config, id) do
     if id in ~w(sdk-source-launcher sdk-source-host-inputs sdk-source-native-payload
                 sdk-source-ordering release-report release-expectations),
-      do: nil, else: receipt_fixture_identity(config)
+      do: nil,
+      else: receipt_fixture_identity(config)
   end
 
   defp stable_stat(path) do
     case File.stat(path) do
-      {:ok, stat} -> Map.take(stat, [:type, :size, :mode, :uid, :gid, :inode,
-                                    :major_device, :minor_device])
-      other -> other
+      {:ok, stat} ->
+        Map.take(stat, [:type, :size, :mode, :uid, :gid, :inode, :major_device, :minor_device])
+
+      other ->
+        other
     end
   end
 
@@ -1670,8 +1855,11 @@ defmodule MedEx.Build.EcosystemQC do
 
   defp executable_identity(_config, id) do
     tools = ~w(git bash python3 node cc pkg-config mix elixir)
-    tools = if id == "sdk-power-loss",
-      do: tools ++ ~w(qemu-system-x86_64 qemu-img ssh ssh-keygen), else: tools
+
+    tools =
+      if id == "sdk-power-loss",
+        do: tools ++ ~w(qemu-system-x86_64 qemu-img ssh ssh-keygen),
+        else: tools
 
     tools =
       if String.starts_with?(id, "fabric-"),

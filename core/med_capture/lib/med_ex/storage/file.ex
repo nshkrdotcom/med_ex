@@ -114,10 +114,19 @@ defmodule MedEx.Storage.File do
          {:ok, fd} <-
            :file.open(Path.join(dir, @first_chunk), [:raw, :binary, :write, :exclusive]) do
       state = %{
-        dir: dir, fd: fd, hook: hook, view: view,
-        offset: 0, chunk: 1, chunk_hash: hash, chunk_stamp: nil,
-        preamble_bytes: byte_size(preamble), identity: identity,
-        ownership: opts[:ownership], retired: retired, limits: opts[:limits]
+        dir: dir,
+        fd: fd,
+        hook: hook,
+        view: view,
+        offset: 0,
+        chunk: 1,
+        chunk_hash: hash,
+        chunk_stamp: nil,
+        preamble_bytes: byte_size(preamble),
+        identity: identity,
+        ownership: opts[:ownership],
+        retired: retired,
+        limits: opts[:limits]
       }
 
       open_identity(state, header, preamble, encoded_identity)
@@ -132,8 +141,7 @@ defmodule MedEx.Storage.File do
     result =
       try do
         with {:ok, state} <- write_preamble(state, preamble),
-             do: append(state, header, <<>>, fn view, _ -> {:ok, view} end, nil,
-               encoded_identity)
+             do: append(state, header, <<>>, fn view, _ -> {:ok, view} end, nil, encoded_identity)
       rescue
         error ->
           MedEx.Storage.report_failure(:error, error, __STACKTRACE__)
@@ -145,9 +153,16 @@ defmodule MedEx.Storage.File do
       end
 
     case result do
-      {:ok, _, _} -> result
-      %Transfer{handle: current, result: error} -> close(current); error
-      error -> close(state); error
+      {:ok, _, _} ->
+        result
+
+      %Transfer{handle: current, result: error} ->
+        close(current)
+        error
+
+      error ->
+        close(state)
+        error
     end
   end
 
@@ -161,10 +176,19 @@ defmodule MedEx.Storage.File do
          :ok <- Objects.sync_directory(state.dir),
          :ok <- state.hook.(:after_chunk_directory_sync),
          {:ok, stamp} <- physical_chunk_stamp(state, byte_size(bytes)) do
-      view = %{state.view |
-        aggregate_journal_bytes: state.view.aggregate_journal_bytes + byte_size(bytes)}
-      {:ok, %{state | offset: byte_size(bytes), view: view, chunk_stamp: stamp,
-        chunk_hash: :crypto.hash_update(:crypto.hash_init(:sha256), bytes)}}
+      view = %{
+        state.view
+        | aggregate_journal_bytes: state.view.aggregate_journal_bytes + byte_size(bytes)
+      }
+
+      {:ok,
+       %{
+         state
+         | offset: byte_size(bytes),
+           view: view,
+           chunk_stamp: stamp,
+           chunk_hash: :crypto.hash_update(:crypto.hash_init(:sha256), bytes)
+       }}
     else
       {:error, reason} -> {:error, {:unknown, reason}}
       _ -> {:error, {:unknown, :short_write}}
@@ -187,11 +211,17 @@ defmodule MedEx.Storage.File do
 
   defp ensure_dir(dir) do
     case File.mkdir(dir) do
-      :ok -> File.chmod(dir, 0o700)
-      {:error, :eexist} -> :ok
+      :ok ->
+        File.chmod(dir, 0o700)
+
+      {:error, :eexist} ->
+        :ok
+
       {:error, :enoent} ->
         with :ok <- create_dir(Path.dirname(dir)), do: ensure_dir(dir)
-      error -> error
+
+      error ->
+        error
     end
   end
 
@@ -271,8 +301,12 @@ defmodule MedEx.Storage.File do
          :ok <- Objects.sync_directory(dir),
          {:ok, ^ownership} <- root_ownership(dir, opts[:root_owner]),
          {:ok, stamp} <- directory_stamp(dir),
-         {:ok, source_stamps} <- directory_stamps(opts[:predecessor].artifact_dir,
-           opts[:predecessor].fence, view.chunks) do
+         {:ok, source_stamps} <-
+           directory_stamps(
+             opts[:predecessor].artifact_dir,
+             opts[:predecessor].fence,
+             view.chunks
+           ) do
       prepared = %{
         dir: Path.expand(dir),
         fence: opts[:fence],
@@ -344,8 +378,13 @@ defmodule MedEx.Storage.File do
          true <- root == prepared.root,
          {:ok, stamp} <- directory_stamp(dir),
          true <- stamp == prepared.stamp,
-         true <- same_chunks?(prepared.source_dir, receipt.fence, prepared.view.chunks,
-           prepared.source_stamps) do
+         true <-
+           same_chunks?(
+             prepared.source_dir,
+             receipt.fence,
+             prepared.view.chunks,
+             prepared.source_stamps
+           ) do
       {:ok, prepared.view, prepared.imported}
     else
       _ -> {:error, :stale_prepared_successor}
@@ -367,25 +406,35 @@ defmodule MedEx.Storage.File do
              Path.basename(old) == expected.fence and Path.expand(dir) != Path.expand(old) and
              fence != expected.fence and provenance[:scope] == :full_journal,
          true <- Receipt.exact_prefix?(expected, provenance[:receipt]),
-         true <- is_map(provenance[:attempts]) and
-                   map_size(provenance.attempts) < limits.predecessor_depth,
+         true <-
+           is_map(provenance[:attempts]) and
+             map_size(provenance.attempts) < limits.predecessor_depth,
          {:ok, ownership} <- root_ownership(dir, provenance[:root_owner]),
          true <- ownership.token == provenance[:root_token] do
       with_quiescence(old, fn ->
-        opts = [stream: spec, fence: expected.fence, root_owner: ownership.owner,
-          known_receipt: expected, verified_prefix: prefix]
+        opts = [
+          stream: spec,
+          fence: expected.fence,
+          root_owner: ownership.owner,
+          known_receipt: expected,
+          verified_prefix: prefix
+        ]
 
         with {:ok, verified} <- confirm_locked(old, opts),
              true <- Receipt.exact_prefix?(expected, verified.receipt),
              true <- not verified.terminal_recorded or verified.index.terminal == :interrupted do
           view = verified.provenance.view
+
           imported = %{
-            fence: expected.fence, journal_id: expected.journal_id,
-            chunk: verified.provenance.chunk, end_offset: verified.provenance.end_offset,
+            fence: expected.fence,
+            journal_id: expected.journal_id,
+            chunk: verified.provenance.chunk,
+            end_offset: verified.provenance.end_offset,
             receipt: expected
           }
+
           {:ok, %{view | attempts: Map.put(view.attempts, expected.fence, imported)},
-            Serialization.to_map(imported)}
+           Serialization.to_map(imported)}
         else
           false -> {:error, :predecessor_mismatch}
           error -> error
@@ -406,9 +455,15 @@ defmodule MedEx.Storage.File do
 
   defp commit(s, {:group, group}, admit_by) do
     with {:ok, record, payload, _} <- Records.assemble(group) do
-      append(s, record, payload, fn view, position ->
-        Records.commit_group(view, group, Records.segment(record, position))
-      end, admit_by)
+      append(
+        s,
+        record,
+        payload,
+        fn view, position ->
+          Records.commit_group(view, group, Records.segment(record, position))
+        end,
+        admit_by
+      )
     end
   end
 
@@ -448,32 +503,44 @@ defmodule MedEx.Storage.File do
 
   defp append(s, record, payload, apply_record, admit_by, encoded_record \\ nil) do
     generation = s.view.generation + 1
-    {envelope, digest} = encoded_record ||
-      Journal.envelope(generation, s.view.digest, record, payload)
+
+    {envelope, digest} =
+      encoded_record ||
+        Journal.envelope(generation, s.view.digest, record, payload)
+
     encoded = IO.iodata_length(envelope)
     roll? = s.offset + encoded > s.limits.chunk_bytes
     offset = if roll?, do: s.preamble_bytes, else: s.offset
     chunk = s.chunk + if(roll?, do: 1, else: 0)
     metadata_bytes = encoded - byte_size(payload)
     roll_bytes = if roll?, do: s.preamble_bytes, else: 0
-    position = %{fence: s.view.fence, chunk: chunk, record_offset: offset,
-      payload_offset: offset + 84 + byte_size(Serialization.bytes(record)), payload: payload}
+
+    position = %{
+      fence: s.view.fence,
+      chunk: chunk,
+      record_offset: offset,
+      payload_offset: offset + 84 + byte_size(Serialization.bytes(record)),
+      payload: payload
+    }
 
     with true <- encoded + s.preamble_bytes <= s.limits.chunk_bytes and chunk <= 99_999_999,
          {:ok, view} <- apply_record.(s.view, position),
          segment = if(record["type"] == "group", do: hd(view.segments), else: nil),
          growth = Records.index_growth(record, s.view.cursor.stream, segment),
-         true <- s.view.aggregate_journal_bytes + metadata_bytes + roll_bytes <=
-                   s.limits.journal_bytes and
-                   s.view.aggregate_generations + 1 <= s.limits.generations and
-                   s.view.index_bytes + growth <= s.limits.index_bytes,
+         true <-
+           s.view.aggregate_journal_bytes + metadata_bytes + roll_bytes <=
+             s.limits.journal_bytes and
+             s.view.aggregate_generations + 1 <= s.limits.generations and
+             s.view.index_bytes + growth <= s.limits.index_bytes,
          :ok <- checkpoint_hook(s, record),
          :ok <- ensure_current(s),
          :ok <- admit_if_unstarted(admit_by) do
       case maybe_roll(s, roll?) do
         {:ok, current} ->
           append_admitted(current, envelope, view, generation, digest, metadata_bytes, growth)
-        %Transfer{} = failed -> failed
+
+        %Transfer{} = failed ->
+          failed
       end
     else
       false -> {:error, {:not_committed, :journal_limit}}
@@ -485,6 +552,7 @@ defmodule MedEx.Storage.File do
 
   defp checkpoint_hook(s, %{"type" => type}) when type in ["group", "gap"],
     do: s.hook.(:before_checkpoint_admission)
+
   defp checkpoint_hook(_, _), do: :ok
 
   defp maybe_roll(s, false), do: {:ok, s}
@@ -496,16 +564,25 @@ defmodule MedEx.Storage.File do
 
     with :ok <- s.hook.(:before_chunk_create),
          {:ok, fd} <- :file.open(path, [:raw, :binary, :write, :exclusive]) do
-      next = %{s | fd: fd, chunk: s.chunk + 1, offset: 0, chunk_stamp: nil,
-        view: %{s.view | chunks: Map.put(s.view.chunks, {s.view.fence, s.chunk}, sealed)}}
+      next = %{
+        s
+        | fd: fd,
+          chunk: s.chunk + 1,
+          offset: 0,
+          chunk_stamp: nil,
+          view: %{s.view | chunks: Map.put(s.view.chunks, {s.view.fence, s.chunk}, sealed)}
+      }
 
       case write_preamble(next, preamble) do
         {:ok, written} ->
           case :file.close(s.fd) do
-            :ok -> {:ok, written}
+            :ok ->
+              {:ok, written}
+
             {:error, reason} ->
               %Transfer{handle: written, result: {:error, {:unknown, reason}}}
           end
+
         {:error, reason} ->
           :file.close(fd)
           %Transfer{handle: s, result: {:error, reason}}
@@ -526,14 +603,28 @@ defmodule MedEx.Storage.File do
          :ok <- :file.sync(s.fd),
          :ok <- s.hook.(:after_journal_sync),
          {:ok, stamp} <- physical_chunk_stamp(s, end_offset) do
-      view = %{view |
-        generation: generation, digest: digest, chunk: s.chunk, end_offset: end_offset,
-        aggregate_generations: s.view.aggregate_generations + 1,
-        aggregate_journal_bytes: s.view.aggregate_journal_bytes + metadata_bytes,
-        index_bytes: s.view.index_bytes + growth, chunks: s.view.chunks}
+      view = %{
+        view
+        | generation: generation,
+          digest: digest,
+          chunk: s.chunk,
+          end_offset: end_offset,
+          aggregate_generations: s.view.aggregate_generations + 1,
+          aggregate_journal_bytes: s.view.aggregate_journal_bytes + metadata_bytes,
+          index_bytes: s.view.index_bytes + growth,
+          chunks: s.view.chunks
+      }
+
       view = remember_boundary(view)
-      {:ok, %{s | view: view, offset: end_offset, chunk_stamp: stamp,
-        chunk_hash: :crypto.hash_update(s.chunk_hash, envelope)}, Records.receipt(view)}
+
+      {:ok,
+       %{
+         s
+         | view: view,
+           offset: end_offset,
+           chunk_stamp: stamp,
+           chunk_hash: :crypto.hash_update(s.chunk_hash, envelope)
+       }, Records.receipt(view)}
     else
       {:error, reason} -> %Transfer{handle: s, result: {:error, {:unknown, reason}}}
       _ -> %Transfer{handle: s, result: {:error, {:unknown, :short_write}}}
@@ -549,8 +640,10 @@ defmodule MedEx.Storage.File do
   end
 
   defp remember_boundary(view) do
-    boundary = {view.digest, view.cursor.next_sequence, view.cursor.next_sample,
-      view.chunk, view.end_offset}
+    boundary =
+      {view.digest, view.cursor.next_sequence, view.cursor.next_sample, view.chunk,
+       view.end_offset}
+
     %{view | boundaries: Map.put(view.boundaries, view.generation, boundary)}
   end
 
@@ -637,8 +730,13 @@ defmodule MedEx.Storage.File do
     record =
       case {terminal, reason} do
         {:failed, %{conflict: facts}} ->
-          %{schema: "medex.journal.v4", type: "terminal", status: :failed,
-            reason: "duplicate_conflict", conflict: facts}
+          %{
+            schema: "medex.journal.v4",
+            type: "terminal",
+            status: :failed,
+            reason: "duplicate_conflict",
+            conflict: facts
+          }
 
         _ ->
           %{schema: "medex.journal.v4", type: "terminal", status: terminal, reason: reason}
@@ -688,8 +786,14 @@ defmodule MedEx.Storage.File do
 
   defp verify_installed_index(dir, opts, recovered) do
     with {:ok, ownership} <- root_ownership(dir, opts[:root_owner]),
-         {:ok, verified} <- recovered_value(dir, recovered.provenance.view, ownership,
-           recovered.torn_tail, :confirmed),
+         {:ok, verified} <-
+           recovered_value(
+             dir,
+             recovered.provenance.view,
+             ownership,
+             recovered.torn_tail,
+             :confirmed
+           ),
          true <- verified.sealed do
       {:ok, verified}
     else
@@ -739,8 +843,11 @@ defmodule MedEx.Storage.File do
   defp sync_chunks(dir, own_fence, chunks) do
     Enum.reduce_while(chunks, :ok, fn {{fence, ordinal}, _}, :ok ->
       attempt = attempt_path(dir, own_fence, fence)
-      result = with :ok <- sync_recovered(Path.join(attempt, Journal.chunk_name(ordinal))),
-        do: Objects.sync_directory(attempt)
+
+      result =
+        with :ok <- sync_recovered(Path.join(attempt, Journal.chunk_name(ordinal))),
+             do: Objects.sync_directory(attempt)
+
       case result do
         :ok -> {:cont, :ok}
         error -> {:halt, error}
@@ -841,13 +948,16 @@ defmodule MedEx.Storage.File do
 
   defp reusable_prefix(dir, opts) do
     with %RecoveredPrefix{provenance: p} = prefix <- opts[:verified_prefix],
-         true <- p[:scope] == :full_journal and p[:durability] == :confirmed and
-                   is_reference(p[:reuse_token]) and not prefix.torn_tail,
-         true <- {Path.expand(dir), opts[:stream], opts[:fence]} ==
-                   {prefix.artifact_dir, prefix.stream, prefix.fence},
+         true <-
+           p[:scope] == :full_journal and p[:durability] == :confirmed and
+             is_reference(p[:reuse_token]) and not prefix.torn_tail,
+         true <-
+           {Path.expand(dir), opts[:stream], opts[:fence]} ==
+             {prefix.artifact_dir, prefix.stream, prefix.fence},
          {:ok, ownership} <- root_ownership(dir, opts[:root_owner]),
-         true <- {ownership.root, ownership.owner, ownership.token} ==
-                   {p[:root], p[:root_owner], p[:root_token]},
+         true <-
+           {ownership.root, ownership.owner, ownership.token} ==
+             {p[:root], p[:root_owner], p[:root_token]},
          true <- Receipt.exact_prefix?(prefix.receipt, Records.receipt(p.view)),
          :ok <- verify_known(p.view, opts[:known_receipt]),
          true <- same_chunks?(dir, prefix.fence, p.chunks, p.directory_stamps) do
@@ -858,12 +968,14 @@ defmodule MedEx.Storage.File do
   end
 
   defp same_chunks?(dir, own_fence, chunks, directories) do
-    paths = Enum.map(directories, fn {fence, {native, change}} ->
-      {attempt_path(dir, own_fence, fence), native, change}
-    end) ++ Enum.map(chunks, fn {{fence, ordinal}, info} ->
-      path = Path.join(attempt_path(dir, own_fence, fence), Journal.chunk_name(ordinal))
-      {path, info.stamp, info.change_stamp}
-    end)
+    paths =
+      Enum.map(directories, fn {fence, {native, change}} ->
+        {attempt_path(dir, own_fence, fence), native, change}
+      end) ++
+        Enum.map(chunks, fn {{fence, ordinal}, info} ->
+          path = Path.join(attempt_path(dir, own_fence, fence), Journal.chunk_name(ordinal))
+          {path, info.stamp, info.change_stamp}
+        end)
 
     with {:ok, actual} <- Objects.change_stamps(Enum.map(paths, &elem(&1, 0))),
          true <- actual == Enum.map(paths, &elem(&1, 2)) do
@@ -902,24 +1014,45 @@ defmodule MedEx.Storage.File do
          {:ok, digest} <- installed_index(dir, view, index),
          {:ok, stamps} <- directory_stamps(dir, view.fence, view.chunks) do
       receipt = Records.receipt(view)
-      {:ok, %RecoveredPrefix{
-        artifact_dir: Path.expand(dir), stream: view.cursor.stream, fence: view.fence,
-        cursor: view.cursor, index: index, receipt: receipt, index_digest: digest,
-        torn_tail: torn, sealed: not is_nil(digest),
-        terminal_recorded: not is_nil(view.terminal),
-        index_status: if(is_nil(digest), do: :absent, else: :installed),
-        provenance: %{
-          scope: :full_journal, receipt: receipt, root: ownership.root,
-          root_owner: ownership.owner, root_token: ownership.token,
-          predecessor: view.predecessor, ancestor_receipts: view.ancestor_receipts,
-          attempts: view.attempts, chunks: view.chunks, chunk: view.chunk,
-          end_offset: view.end_offset, journal_bytes: view.aggregate_journal_bytes,
-          aggregate_generations: view.aggregate_generations, raw_bytes: view.byte_total,
-          frame_count: map_size(view.frames), span_count: view.span_count,
-          index_bytes: view.index_bytes, segments: view.segments, view: view,
-          directory_stamps: stamps, durability: durability, reuse_token: ownership.token
-        }
-      }}
+
+      {:ok,
+       %RecoveredPrefix{
+         artifact_dir: Path.expand(dir),
+         stream: view.cursor.stream,
+         fence: view.fence,
+         cursor: view.cursor,
+         index: index,
+         receipt: receipt,
+         index_digest: digest,
+         torn_tail: torn,
+         sealed: not is_nil(digest),
+         terminal_recorded: not is_nil(view.terminal),
+         index_status: if(is_nil(digest), do: :absent, else: :installed),
+         provenance: %{
+           scope: :full_journal,
+           receipt: receipt,
+           root: ownership.root,
+           root_owner: ownership.owner,
+           root_token: ownership.token,
+           predecessor: view.predecessor,
+           ancestor_receipts: view.ancestor_receipts,
+           attempts: view.attempts,
+           chunks: view.chunks,
+           chunk: view.chunk,
+           end_offset: view.end_offset,
+           journal_bytes: view.aggregate_journal_bytes,
+           aggregate_generations: view.aggregate_generations,
+           raw_bytes: view.byte_total,
+           frame_count: map_size(view.frames),
+           span_count: view.span_count,
+           index_bytes: view.index_bytes,
+           segments: view.segments,
+           view: view,
+           directory_stamps: stamps,
+           durability: durability,
+           reuse_token: ownership.token
+         }
+       }}
     end
   end
 
@@ -993,8 +1126,20 @@ defmodule MedEx.Storage.File do
          {:ok, names} <- chunk_names(dir),
          true <- is_nil(bound) or bound.chunk <= length(names),
          selected = if(bound, do: Enum.take(names, bound.chunk), else: names),
-         {:ok, view, torn} <- scan_chunks(selected, dir, spec, fence, depth,
-           [fence | visited], bound, nil, nil, false, owner),
+         {:ok, view, torn} <-
+           scan_chunks(
+             selected,
+             dir,
+             spec,
+             fence,
+             depth,
+             [fence | visited],
+             bound,
+             nil,
+             nil,
+             false,
+             owner
+           ),
          :ok <- verify_known(view, known) do
       {:ok, view, torn}
     else
@@ -1002,8 +1147,14 @@ defmodule MedEx.Storage.File do
       error -> error
     end
   rescue
-    error in [ArgumentError, FunctionClauseError, KeyError, Protocol.UndefinedError,
-              BadMapError, ArithmeticError] ->
+    error in [
+      ArgumentError,
+      FunctionClauseError,
+      KeyError,
+      Protocol.UndefinedError,
+      BadMapError,
+      ArithmeticError
+    ] ->
       MedEx.Storage.report_failure(:error, error, __STACKTRACE__)
       {:error, :invalid_journal_record}
   end
@@ -1013,11 +1164,16 @@ defmodule MedEx.Storage.File do
          true <- length(names) <= RecordingLimits.maximum().generations + 3,
          true <- Enum.all?(names, &current_name?/1) do
       chunks = Enum.filter(names, &Regex.match?(~r/\A[0-9]{8}\.mec4\z/, &1)) |> Enum.sort()
+
       cond do
-        chunks == [] -> {:error, :enoent}
+        chunks == [] ->
+          {:error, :enoent}
+
         chunks != Enum.map(1..length(chunks), &Journal.chunk_name/1) ->
           {:error, :missing_chunk}
-        true -> {:ok, chunks}
+
+        true ->
+          {:ok, chunks}
       end
     else
       false -> {:error, :unsupported_storage_layout}
@@ -1026,55 +1182,103 @@ defmodule MedEx.Storage.File do
   end
 
   defp current_name?(name),
-    do: Regex.match?(~r/\A[0-9]{8}\.mec4\z/, name) or
-      Regex.match?(~r/\A[0-9a-f]{64}\.index\.mej1\z/, name) or
-      Regex.match?(~r/\A\.[A-Za-z0-9_-]+\.part\z/, name)
+    do:
+      Regex.match?(~r/\A[0-9]{8}\.mec4\z/, name) or
+        Regex.match?(~r/\A[0-9a-f]{64}\.index\.mej1\z/, name) or
+        Regex.match?(~r/\A\.[A-Za-z0-9_-]+\.part\z/, name)
 
   defp scan_chunks([], _, _, _, _, _, _, nil, _, _, _), do: {:error, :missing_identity}
   defp scan_chunks([], _, _, _, _, _, _, view, _, torn, _), do: {:ok, view, torn}
 
   defp scan_chunks(
-         [name | rest], dir, spec, fence, depth, visited, bound, view, previous, _, owner
+         [name | rest],
+         dir,
+         spec,
+         fence,
+         depth,
+         visited,
+         bound,
+         view,
+         previous,
+         _,
+         owner
        ) do
     ordinal = if previous, do: previous.ordinal + 1, else: 1
-    identity = %{fence: fence, stream_id: spec.stream_id,
-      journal_id: if(view, do: view.journal_id, else: nil)}
-    expected = %{ordinal: ordinal, previous: previous, identity: identity,
+
+    identity = %{
+      fence: fence,
+      stream_id: spec.stream_id,
+      journal_id: if(view, do: view.journal_id, else: nil)
+    }
+
+    expected = %{
+      ordinal: ordinal,
+      previous: previous,
+      identity: identity,
       allow_torn: rest == [] and is_nil(bound),
-      end_offset: if(bound && ordinal == bound.chunk, do: bound.end_offset, else: nil)}
+      end_offset: if(bound && ordinal == bound.chunk, do: bound.end_offset, else: nil)
+    }
+
     source = {dir, spec, fence, depth, visited, owner}
+
     step = fn record, generation, digest, position, state ->
       replay_record(source, record, generation, digest, position, state)
     end
 
     case Journal.fold(Path.join(dir, name), expected, view, step) do
-      {:ok, nil, _} -> {:error, :missing_identity}
+      {:ok, nil, _} ->
+        {:error, :missing_identity}
+
       {:ok, %{terminal: terminal}, %{torn_preamble: true}} when not is_nil(terminal) ->
         {:error, :record_after_terminal}
+
       {:ok, prior, %{torn_preamble: true}} ->
         if rest == [], do: {:ok, prior, true}, else: {:error, :corrupt_chunk_preamble}
+
       {:ok, next, info} ->
         bytes = next.aggregate_journal_bytes + info.preamble_bytes
+
         if bytes > RecordingLimits.maximum().journal_bytes do
           {:error, :aggregate_limit}
         else
           chunks = Map.put(next.chunks, {fence, ordinal}, info)
           next = %{next | chunks: chunks, aggregate_journal_bytes: bytes}
+
           cond do
             not is_nil(next.terminal) and (info.torn_tail or info.empty) ->
               {:error, :record_after_terminal}
-            info.empty and rest != [] -> {:error, :empty_interior_chunk}
-            info.torn_tail and rest != [] -> {:error, :journal_header}
-            true -> scan_chunks(rest, dir, spec, fence, depth, visited, bound,
-                      next, info, info.torn_tail or info.empty, owner)
+
+            info.empty and rest != [] ->
+              {:error, :empty_interior_chunk}
+
+            info.torn_tail and rest != [] ->
+              {:error, :journal_header}
+
+            true ->
+              scan_chunks(
+                rest,
+                dir,
+                spec,
+                fence,
+                depth,
+                visited,
+                bound,
+                next,
+                info,
+                info.torn_tail or info.empty,
+                owner
+              )
           end
         end
-      error -> error
+
+      error ->
+        error
     end
   end
 
   defp replay_record(source, record, generation, digest, position, view) do
     {_dir, spec, _fence, _depth, _visited, _owner} = source
+
     with {:ok, next} <- interpret(source, record, generation, view, position),
          bytes = 116 + position.metadata_bytes,
          segment = if(record["type"] == "group", do: hd(next.segments), else: nil),
@@ -1084,11 +1288,17 @@ defmodule MedEx.Storage.File do
            next.aggregate_generations + 1 <= maximum.generations and
              next.aggregate_journal_bytes + bytes <= maximum.journal_bytes and
              next.index_bytes + growth <= maximum.index_bytes do
-      next = %{next | generation: generation, digest: digest,
-        chunk: position.chunk, end_offset: position.record_offset + position.encoded_bytes,
-        aggregate_generations: next.aggregate_generations + 1,
-        aggregate_journal_bytes: next.aggregate_journal_bytes + bytes,
-        index_bytes: next.index_bytes + growth}
+      next = %{
+        next
+        | generation: generation,
+          digest: digest,
+          chunk: position.chunk,
+          end_offset: position.record_offset + position.encoded_bytes,
+          aggregate_generations: next.aggregate_generations + 1,
+          aggregate_journal_bytes: next.aggregate_journal_bytes + bytes,
+          index_bytes: next.index_bytes + growth
+      }
+
       {:ok, remember_boundary(next)}
     else
       false -> {:error, :aggregate_limit}
@@ -1098,15 +1308,26 @@ defmodule MedEx.Storage.File do
 
   defp interpret(
          {dir, spec, fence, depth, visited, owner},
-         %{"type" => "identity", "schema" => "medex.journal.v4", "stream" => stored,
-           "fence" => fence, "journal_id" => id, "predecessor" => prior} = header,
-         1, nil, position
-       ) when map_size(header) == 6 do
-    with true <- ContractRules.id?(id) and stored == Serialization.to_map(spec) and
-                   position.preamble["journal_id"] == id,
+         %{
+           "type" => "identity",
+           "schema" => "medex.journal.v4",
+           "stream" => stored,
+           "fence" => fence,
+           "journal_id" => id,
+           "predecessor" => prior
+         } = header,
+         1,
+         nil,
+         position
+       )
+       when map_size(header) == 6 do
+    with true <-
+           ContractRules.id?(id) and stored == Serialization.to_map(spec) and
+             position.preamble["journal_id"] == id,
          {:ok, old} <- load_import(dir, spec, fence, prior, depth, visited, owner),
-         true <- Enum.all?(old.ancestor_receipts, &(&1.journal_id != id)) and
-                   (is_nil(prior) or prior["journal_id"] != id) do
+         true <-
+           Enum.all?(old.ancestor_receipts, &(&1.journal_id != id)) and
+             (is_nil(prior) or prior["journal_id"] != id) do
       {:ok, reset(old, fence, header)}
     else
       false -> {:error, :identity_mismatch}
@@ -1116,6 +1337,7 @@ defmodule MedEx.Storage.File do
 
   defp interpret(_, record, generation, view, position) when generation > 1 and not is_nil(view),
     do: Records.apply_record(view, record, position)
+
   defp interpret(_, _, _, _, _), do: {:error, :identity_mismatch}
 
   defp load_import(_, spec, fence, nil, _, _, _), do: {:ok, Records.initial(spec, fence)}
@@ -1124,31 +1346,43 @@ defmodule MedEx.Storage.File do
     with {:ok, prior} when not is_nil(prior) <- Serialization.predecessor(raw),
          true <- prior.fence != fence and prior.fence not in visited,
          old_dir = Path.join(Path.dirname(dir), prior.fence),
-         {:ok, view, false} <- read_journal(old_dir, spec, prior.fence, prior.receipt,
-           depth + 1, visited, owner, prior),
-         true <- Receipt.exact_prefix?(prior.receipt, Records.receipt(view)) and
-                   view.journal_id == prior.journal_id and
-                   {view.chunk, view.end_offset} == {prior.chunk, prior.end_offset} and
-                   view.terminal not in [:finished, :failed] do
+         {:ok, view, false} <-
+           read_journal(
+             old_dir,
+             spec,
+             prior.fence,
+             prior.receipt,
+             depth + 1,
+             visited,
+             owner,
+             prior
+           ),
+         true <-
+           Receipt.exact_prefix?(prior.receipt, Records.receipt(view)) and
+             view.journal_id == prior.journal_id and
+             {view.chunk, view.end_offset} == {prior.chunk, prior.end_offset} and
+             view.terminal not in [:finished, :failed] do
       {:ok, %{view | attempts: Map.put(view.attempts, prior.fence, prior)}}
     else
       {:error, _} = error -> error
       _ -> {:error, :invalid_predecessor}
     end
   end
+
   defp load_import(_, _, _, _, _, _, _), do: {:error, :invalid_predecessor}
 
   defp verify_known(_view, nil), do: :ok
 
   defp verify_known(view, known) do
     with {:ok, receipt} <- Receipt.parse(known),
-         :ok <- Receipt.validate_identity(receipt, %{
-           stream_id: view.cursor.stream.stream_id,
-           source_epoch: view.cursor.stream.source_epoch,
-           descriptor_ref: view.cursor.stream.descriptor_ref,
-           fence: view.fence,
-           journal_id: view.journal_id
-         }) do
+         :ok <-
+           Receipt.validate_identity(receipt, %{
+             stream_id: view.cursor.stream.stream_id,
+             source_epoch: view.cursor.stream.source_epoch,
+             descriptor_ref: view.cursor.stream.descriptor_ref,
+             fence: view.fence,
+             journal_id: view.journal_id
+           }) do
       verify_boundary(view, receipt)
     else
       _ -> {:error, :unverified_receipt}
@@ -1178,10 +1412,14 @@ defmodule MedEx.Storage.File do
   @doc false
   def segment_path(dir, %SegmentRef{} = segment) do
     with :ok <- SegmentRef.validate(segment) do
-      {:ok, Path.join(attempt_path(dir, Path.basename(dir), segment.fence),
-        Journal.chunk_name(segment.chunk))}
+      {:ok,
+       Path.join(
+         attempt_path(dir, Path.basename(dir), segment.fence),
+         Journal.chunk_name(segment.chunk)
+       )}
     end
   end
+
   def segment_path(_, _), do: {:error, :invalid_segment}
 
   defp read_segment(dir, own_fence, %SegmentRef{} = segment, root_owner) do
@@ -1189,8 +1427,13 @@ defmodule MedEx.Storage.File do
          attempt = attempt_path(dir, own_fence, segment.fence),
          {:ok, _} <- read_root_ownership(attempt, root_owner),
          path = Path.join(attempt, Journal.chunk_name(segment.chunk)),
-         {:ok, bytes} <- Objects.read_range(path, segment.payload_offset, segment.byte_size,
-           RecordingLimits.maximum().chunk_bytes),
+         {:ok, bytes} <-
+           Objects.read_range(
+             path,
+             segment.payload_offset,
+             segment.byte_size,
+             RecordingLimits.maximum().chunk_bytes
+           ),
          true <- Serialization.sha256(bytes) == segment.sha256 do
       {:ok, bytes}
     else
@@ -1270,7 +1513,10 @@ defmodule MedEx.Storage.File do
          {:ok, segment} <- Map.fetch(verified.segments, first_sample),
          {:ok, bytes} <-
            read_segment(
-             verified.artifact_dir, verified.index.fence, segment, expected[:root_owner]
+             verified.artifact_dir,
+             verified.index.fence,
+             segment,
+             expected[:root_owner]
            ) do
       {:ok, bytes}
     else

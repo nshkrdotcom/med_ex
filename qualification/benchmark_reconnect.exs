@@ -38,9 +38,11 @@ defmodule MedEx.Qualification.ReconnectDriver do
     supervisor = Path.expand("../build_support/qualification_process.py", __DIR__)
 
     identities =
-      for path <- [__ENV__.file, worker, supervisor] ++
-            Enum.map(~w(mix.lock .tool-versions), &Path.join(checkout, &1)),
-          into: %{}, do: {path, sha(path)}
+      for path <-
+            [__ENV__.file, worker, supervisor] ++
+              Enum.map(~w(mix.lock .tool-versions), &Path.join(checkout, &1)),
+          into: %{},
+          do: {path, sha(path)}
 
     write!(Path.join(evidence, "inputs.json"), %{
       target: checkout,
@@ -54,12 +56,18 @@ defmodule MedEx.Qualification.ReconnectDriver do
 
     command!(checkout, evidence, "dependencies", ["deps.get", "--check-locked"], env)
     command!(checkout, evidence, "compile", ["compile", "--warnings-as-errors"], env)
-    command!(checkout, evidence, "benchmark",
-      ["run", "--no-start", worker, "--", checkout, evidence, groups], env)
+
+    command!(
+      checkout,
+      evidence,
+      "benchmark",
+      ["run", "--no-start", worker, "--", checkout, evidence, groups],
+      env
+    )
 
     unless clean_revision!(checkout) == revision and
              Enum.all?(identities, fn {path, digest} -> sha(path) == digest end),
-      do: raise("Benchmark source, helper or lock changed during the run")
+           do: raise("Benchmark source, helper or lock changed during the run")
 
     IO.puts("Reconnect evidence: " <> Path.join(evidence, "reconnect.json"))
   end
@@ -68,29 +76,45 @@ defmodule MedEx.Qualification.ReconnectDriver do
     log = Path.join(evidence, name <> ".log")
     metadata = Path.join(evidence, name <> ".command.json")
     started = System.monotonic_time(:millisecond)
-    command = %{cwd: checkout, argv: ["mix" | args], status: "incomplete",
-      cleanup: "unknown", started_monotonic_ms: started, wall_time_limit_seconds: 5400}
+
+    command = %{
+      cwd: checkout,
+      argv: ["mix" | args],
+      status: "incomplete",
+      cleanup: "unknown",
+      started_monotonic_ms: started,
+      wall_time_limit_seconds: 5400
+    }
+
     write!(metadata, command)
     mix = System.find_executable("mix") || raise("Missing Mix; see #{metadata}")
     python = System.find_executable("python3") || raise("Missing Python; see #{metadata}")
     supervisor = Path.expand("../build_support/qualification_process.py", __DIR__)
 
-    port = Port.open({:spawn_executable, python}, [
-      :binary, :exit_status, :stderr_to_stdout,
-      cd: checkout,
-      args: [supervisor, "--log", log, "5400", mix | args],
-      env: Enum.map(env, fn {key, value} ->
-        {String.to_charlist(key), if(is_nil(value), do: false, else: String.to_charlist(value))}
-      end)
-    ])
+    port =
+      Port.open({:spawn_executable, python}, [
+        :binary,
+        :exit_status,
+        :stderr_to_stdout,
+        cd: checkout,
+        args: [supervisor, "--log", log, "5400", mix | args],
+        env:
+          Enum.map(env, fn {key, value} ->
+            {String.to_charlist(key),
+             if(is_nil(value), do: false, else: String.to_charlist(value))}
+          end)
+      ])
 
     code = File.open!(log <> ".supervisor", [:write], &wait(port, &1, name))
-    result = Map.merge(command, %{
-      status: if(code == 0, do: "passed", else: "failed"),
-      exit_status: code,
-      cleanup: if(code == 125, do: "unknown", else: "complete"),
-      duration_ms: System.monotonic_time(:millisecond) - started
-    })
+
+    result =
+      Map.merge(command, %{
+        status: if(code == 0, do: "passed", else: "failed"),
+        exit_status: code,
+        cleanup: if(code == 125, do: "unknown", else: "complete"),
+        duration_ms: System.monotonic_time(:millisecond) - started
+      })
+
     write!(Path.join(evidence, name <> ".result.json"), result)
     if code != 0, do: raise("#{name} exited #{code}; original output: #{log}")
   end
@@ -100,7 +124,9 @@ defmodule MedEx.Qualification.ReconnectDriver do
       {^port, {:data, bytes}} ->
         IO.binwrite(output, bytes)
         wait(port, output, name)
-      {^port, {:exit_status, code}} -> code
+
+      {^port, {:exit_status, code}} ->
+        code
     after
       60_000 ->
         IO.puts("Benchmark #{name} is still running; private output is being retained")

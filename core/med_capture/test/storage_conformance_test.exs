@@ -60,8 +60,10 @@ defmodule MedEx.StorageConformanceTest do
     }
 
     {envelope, _} = Journal.envelope(1, Journal.zero(), wrong)
-    preamble = Journal.preamble(1, %{fence: "fence-1", journal_id: "journal",
-      stream_id: spec.stream_id})
+
+    preamble =
+      Journal.preamble(1, %{fence: "fence-1", journal_id: "journal", stream_id: spec.stream_id})
+
     File.write!(Path.join(f.dir, "00000001.mec4"), [preamble, envelope])
     before = dir_inventory(f.dir)
 
@@ -103,19 +105,38 @@ defmodule MedEx.StorageConformanceTest do
   test "a chunk fold authenticates the preamble, every record and the exact sealed bytes", f do
     identity = %{fence: "f1", journal_id: "journal", stream_id: "audio"}
     preamble = Journal.preamble(1, identity)
-    {first, hash} = Journal.envelope(1, Journal.zero(), %{schema: "medex.journal.v4",
-      type: "identity", stream: f.spec, fence: "f1", journal_id: "journal", predecessor: nil})
-    {second, _} = Journal.envelope(2, hash, %{schema: "medex.journal.v4",
-      type: "terminal", status: "interrupted", reason: "source_finished"})
+
+    {first, hash} =
+      Journal.envelope(1, Journal.zero(), %{
+        schema: "medex.journal.v4",
+        type: "identity",
+        stream: f.spec,
+        fence: "f1",
+        journal_id: "journal",
+        predecessor: nil
+      })
+
+    {second, _} =
+      Journal.envelope(2, hash, %{
+        schema: "medex.journal.v4",
+        type: "terminal",
+        status: "interrupted",
+        reason: "source_finished"
+      })
+
     bytes = IO.iodata_to_binary([preamble, first, second])
     path = Path.join(f.root, "00000001.mec4")
     File.write!(path, bytes)
+
     apply_record = fn record, generation, _, _, acc ->
       {:ok, [{generation, record["type"]} | acc]}
     end
+
     expected = %{ordinal: 1, previous: nil, identity: identity, allow_torn: false}
+
     assert {:ok, [{2, "terminal"}, {1, "identity"}], info} =
-      Journal.fold(path, expected, [], apply_record)
+             Journal.fold(path, expected, [], apply_record)
+
     assert info.sha256 == Serialization.sha256(bytes) and info.end_offset == byte_size(bytes)
     assert info.generation == 2 and not info.torn_tail
     <<before::binary-size(100), byte, after_bytes::binary>> = bytes

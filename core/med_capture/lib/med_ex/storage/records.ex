@@ -175,14 +175,18 @@ defmodule MedEx.Storage.Records do
       first_sequence: n(record["first_sequence"]),
       next_sequence: n(record["next_sequence"]),
       descriptor_ref: record["descriptor_ref"],
-      config_epoch: if(record["config_epoch"] == "unknown", do: :unknown,
-        else: n(record["config_epoch"]))
+      config_epoch:
+        if(record["config_epoch"] == "unknown",
+          do: :unknown,
+          else: n(record["config_epoch"])
+        )
     }
   end
 
   defp chunk_body_size(group),
-    do: byte_size(Serialization.bytes(logical(group, String.duplicate("0", 64)))) +
-      group.metadata_bytes
+    do:
+      byte_size(Serialization.bytes(logical(group, String.duplicate("0", 64)))) +
+        group.metadata_bytes
 
   def next_body_upper_bound(%{kind: :frames} = group) do
     maximum = 0xFFFFFFFFFFFFFFFF
@@ -277,6 +281,7 @@ defmodule MedEx.Storage.Records do
 
   def index_growth(%{"type" => "group"} = record, stream, segment) do
     seg = segment || segment(record, maximum_position())
+
     byte_size(Serialization.bytes(seg)) + 1 +
       unknown_span_bytes(seg, stream.stream_id, stream.source_epoch)
   end
@@ -432,8 +437,16 @@ defmodule MedEx.Storage.Records do
     end
   end
 
-  def apply_record(s, %{"schema" => "medex.journal.v4", "type" => "terminal",
-      "status" => raw, "reason" => reason} = record, _)
+  def apply_record(
+        s,
+        %{
+          "schema" => "medex.journal.v4",
+          "type" => "terminal",
+          "status" => raw,
+          "reason" => reason
+        } = record,
+        _
+      )
       when map_size(record) == 4 do
     status = Serialization.enum!(raw, [:finished, :interrupted, :failed])
 

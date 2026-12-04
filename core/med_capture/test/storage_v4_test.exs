@@ -16,8 +16,12 @@ defmodule MedEx.StorageV4Test do
     if File.dir?(path), do: path, else: Path.join(__DIR__, "fixtures/current_format/golden")
   end
 
-  defp descriptor, do: golden() |> Path.join("descriptor.mej1") |> File.read!()
-    |> Serialization.stream_spec()
+  defp descriptor,
+    do:
+      golden()
+      |> Path.join("descriptor.mej1")
+      |> File.read!()
+      |> Serialization.stream_spec()
 
   defp fixture(f, name) do
     dir = Path.join(f.root, name)
@@ -31,16 +35,22 @@ defmodule MedEx.StorageV4Test do
     raw = File.read!(Path.join(golden(), "worked-group-v4.mec4"))
     vector = File.read!(Path.join(golden(), "worked-group-v4.json")) |> JSON.decode!()
     payload = <<1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0, 7, 0, 8, 0>>
+
     {encoded, digest} =
       Journal.envelope(2, vector["previous_digest"], vector["metadata"], payload)
+
     assert IO.iodata_to_binary(encoded) == raw
     assert byte_size(raw) == 912
     assert byte_size(Serialization.bytes(vector["metadata"])) == 780
     assert digest == "795594ff41d778ff5c7809a622ad1e90691489ea623f908ddccd22852aed83e1"
     assert {:ok, expected} = Serialization.segment_ref(vector["segment"])
+
     assert Records.segment(vector["metadata"], %{
-      fence: "f_vec_01", chunk: 1, record_offset: 1024, payload_offset: 1888
-    }) == expected
+             fence: "f_vec_01",
+             chunk: 1,
+             record_offset: 1024,
+             payload_offset: 1888
+           }) == expected
   end
 
   test "real-descriptor chunks, rollover and durable conflict recover independently", f do
@@ -48,16 +58,20 @@ defmodule MedEx.StorageV4Test do
 
     for name <- ["terminal-v4", "rollover-v4", "conflict-v4"] do
       dir = fixture(f, name)
-      assert {:ok, prefix} = Store.recover(dir,
-        stream: spec, fence: "fence-1", root_owner: f.root_owner)
+
+      assert {:ok, prefix} =
+               Store.recover(dir, stream: spec, fence: "fence-1", root_owner: f.root_owner)
+
       assert prefix.sealed and prefix.index.schema_version == 4
       assert {:ok, index} = F.verified(prefix)
       assert {:ok, <<0, 1, 128>>} = Store.read_verified_segment(index, 0, F.expected(prefix))
+
       if name == "conflict-v4" do
         assert prefix.index.terminal == :failed
         assert prefix.index.terminal_reason == "duplicate_conflict"
         assert [%{code: :duplicate_conflict, event_ids: ["0"]}] = prefix.index.spans
       end
+
       assert {:ok, receipt} = Receipt.terminal_receipt(prefix.index, prefix, prefix.receipt)
       assert receipt == prefix.receipt
     end
@@ -67,70 +81,90 @@ defmodule MedEx.StorageV4Test do
     {:ok, spec} = descriptor()
     parent = fixture(f, "successor-v4")
     dir = Path.join(parent, "f_next")
-    assert {:ok, prefix} = Store.recover(dir,
-      stream: spec, fence: "f_next", root_owner: f.root_owner)
+
+    assert {:ok, prefix} =
+             Store.recover(dir, stream: spec, fence: "f_next", root_owner: f.root_owner)
+
     assert prefix.index.predecessor.fence == "f_prior"
     assert prefix.index.predecessor.chunk == 1
     assert length(prefix.provenance.ancestor_receipts) == 1
     assert {:ok, index} = F.verified(prefix)
+
     for sample <- [0, 1] do
       assert {:ok, <<0, 1, 128>>} =
-        Store.read_verified_segment(index, sample, F.expected(prefix))
+               Store.read_verified_segment(index, sample, F.expected(prefix))
     end
+
     File.rm!(Path.join([parent, "f_prior", "00000001.mec4"]))
-    assert {:error, _} = Store.recover(dir,
-      stream: spec, fence: "f_next", root_owner: f.root_owner)
+
+    assert {:error, _} =
+             Store.recover(dir, stream: spec, fence: "f_next", root_owner: f.root_owner)
   end
 
   test "failed arbitrary reason is rejected by the same shared negative vector", f do
     {:ok, spec} = descriptor()
     dir = fixture(f, "negative-v4/failed-arbitrary")
-    assert {:error, :invalid_terminal} = Store.recover(dir,
-      stream: spec, fence: "fence-1", root_owner: f.root_owner)
+
+    assert {:error, :invalid_terminal} =
+             Store.recover(dir, stream: spec, fence: "fence-1", root_owner: f.root_owner)
   end
 
   test "rolls consume no receipt generation or source coordinate", f do
     limits = %{chunk_bytes: 8192, pending_bytes: 1920, pending_frames: 1}
     {:ok, writer} = F.start(f, limits: limits)
+
     for sequence <- 0..7 do
       assert {:ok, _} = StreamWriter.push(writer, "f1", F.frame(sequence), 1000)
       assert {:ok, receipt} = StreamWriter.checkpoint(writer, "f1", F.effect())
       assert receipt.journal_generation == sequence + 2
       assert receipt.durable_sequence == sequence + 1
     end
+
     terminal = F.finish_and_verify(writer, f)
     assert terminal.receipt.journal_generation == 10
     assert length(File.ls!(f.dir)) < 8
     assert Enum.max(Enum.map(terminal.index.segments, & &1.chunk)) > 1
+
     for path <- Path.wildcard(Path.join(f.dir, "*.mec4")),
-      do: assert(File.stat!(path).size <= 8192)
+        do: assert(File.stat!(path).size <= 8192)
+
     assert {:ok, index} = F.verified(terminal.recovered)
+
     for sequence <- 0..7 do
-      assert {:ok, bytes} = Store.read_verified_segment(index, sequence * 960,
-        F.expected(terminal.recovered))
+      assert {:ok, bytes} =
+               Store.read_verified_segment(index, sequence * 960, F.expected(terminal.recovered))
+
       assert bytes == F.frame(sequence).payload
     end
   end
 
   test "synced empty roll, failed recovery retry and fresh fence retain one prefix", f do
     armed = :atomics.new(1, [])
+
     hook = fn
       :after_chunk_preamble_sync ->
         if :atomics.get(armed, 1) == 1, do: {:error, :crash_after_roll}, else: :ok
-      _ -> :ok
+
+      _ ->
+        :ok
     end
+
     opts = F.opts(f, limits: %{chunk_bytes: 8192, pending_bytes: 1920, pending_frames: 1})
     {:ok, writer} = StreamWriter.start_link_internal(opts, Store, hook)
+
     for sequence <- 0..1 do
       {:ok, _} = StreamWriter.push(writer, "f1", F.frame(sequence), 1000)
       {:ok, _} = StreamWriter.checkpoint(writer, "f1", F.effect())
     end
+
     {:ok, before} = StreamWriter.receipt(writer, "f1", 1000)
     :atomics.put(armed, 1, 1)
     {:ok, _} = StreamWriter.push(writer, "f1", F.frame(2), 1000)
     monitor = Process.monitor(writer)
+
     assert {:error, {:unknown, :crash_after_roll}} =
-      StreamWriter.checkpoint(writer, "f1", F.effect())
+             StreamWriter.checkpoint(writer, "f1", F.effect())
+
     assert_receive {:DOWN, ^monitor, :process, ^writer, :normal}, 2000
     assert {:ok, prefix} = F.recover(f, known_receipt: before)
     assert prefix.receipt == before and prefix.provenance.chunk == 1
@@ -139,22 +173,34 @@ defmodule MedEx.StorageV4Test do
     empty_bytes = File.read!(empty_path)
     assert <<"MEH4", _::binary>> = empty_bytes
     expected = [stream: f.spec, fence: "f1", root_owner: f.root_owner, known_receipt: before]
-    assert {:error, {:unknown, _}} = Store.recover_internal(f.dir, expected,
-      fn :quiescence_acquired -> exit(:second_crash) end)
+
+    assert {:error, {:unknown, _}} =
+             Store.recover_internal(f.dir, expected, fn :quiescence_acquired ->
+               exit(:second_crash)
+             end)
+
     assert File.read!(empty_path) == empty_bytes
     assert {:ok, again} = F.recover(f, known_receipt: before)
     assert again.receipt == before
 
-    missing = %{before | journal_generation: before.journal_generation + 1,
-      journal_digest: String.duplicate("f", 64)}
+    missing = %{
+      before
+      | journal_generation: before.journal_generation + 1,
+        journal_digest: String.duplicate("f", 64)
+    }
+
     assert {:error, :missing_committed_record} = F.recover(f, known_receipt: missing)
+
     assert {:error, :missing_committed_record} =
-      F.recover(f, known_receipt: Serialization.bytes(missing))
+             F.recover(f, known_receipt: Serialization.bytes(missing))
+
     assert {:error, {:not_committed, :attempt_exists}} = F.start(f)
     next = %{f | dir: Path.join(f.root, "f2")}
     assert {:ok, successor} = F.start(next, fence: "f2", predecessor: again)
+
     assert {:error, {:not_committed, :writer_active}} =
-      F.start(next, fence: "f2", predecessor: again)
+             F.start(next, fence: "f2", predecessor: again)
+
     assert {:ok, _} = StreamWriter.push(successor, "f2", F.frame(2), 1000)
     assert {:ok, advanced} = StreamWriter.checkpoint(successor, "f2", F.effect())
     assert advanced.journal_generation == 2 and advanced.durable_sequence == 3
@@ -194,8 +240,15 @@ defmodule MedEx.StorageV4Test do
     <<head::binary-size(^offset), byte, tail::binary>> = original
     File.write!(path, <<head::binary, Bitwise.bxor(byte, 1), tail::binary>>)
     assert File.stat!(path).size == byte_size(original)
-    opts = [stream: f.spec, fence: "f1", root_owner: f.root_owner,
-      known_receipt: receipt, verified_prefix: prefix]
+
+    opts = [
+      stream: f.spec,
+      fence: "f1",
+      root_owner: f.root_owner,
+      known_receipt: receipt,
+      verified_prefix: prefix
+    ]
+
     assert {:error, :journal_digest} = Store.confirm_prefix(f.dir, opts)
     assert {:error, :journal_digest} = F.recover(f, known_receipt: receipt)
   end
@@ -206,34 +259,54 @@ defmodule MedEx.StorageV4Test do
     {:ok, _} = StreamWriter.checkpoint(writer, "f1", F.effect())
     {:ok, prefix} = StreamWriter.retire_with_prefix(writer, "f1", 2000)
     :sys.replace_state(f.root_owner, &%{&1 | token: make_ref()})
-    assert {:ok, recovered} = Store.confirm_prefix(f.dir,
-      stream: f.spec, fence: "f1", root_owner: f.root_owner,
-      known_receipt: prefix.receipt, verified_prefix: prefix)
+
+    assert {:ok, recovered} =
+             Store.confirm_prefix(f.dir,
+               stream: f.spec,
+               fence: "f1",
+               root_owner: f.root_owner,
+               known_receipt: prefix.receipt,
+               verified_prefix: prefix
+             )
+
     assert recovered.receipt == prefix.receipt
     refute recovered.provenance.root_token == prefix.provenance.root_token
   end
 
   test "a completed append with failed sync is unknown until explicit confirmation", f do
     armed = :atomics.new(1, [])
+
     hook = fn
       :before_journal_sync ->
         if :atomics.get(armed, 1) == 1, do: {:error, :file_sync_failed}, else: :ok
-      _ -> :ok
+
+      _ ->
+        :ok
     end
+
     {:ok, writer} = StreamWriter.start_link_internal(F.opts(f), Store, hook)
     {:ok, before} = StreamWriter.receipt(writer, "f1", 1000)
     {:ok, _} = StreamWriter.push(writer, "f1", F.frame(0), 1000)
     :atomics.put(armed, 1, 1)
     monitor = Process.monitor(writer)
+
     assert {:error, {:unknown, :file_sync_failed}} =
-      StreamWriter.checkpoint(writer, "f1", F.effect())
+             StreamWriter.checkpoint(writer, "f1", F.effect())
+
     assert_receive {:DOWN, ^monitor, :process, ^writer, :normal}, 2000
     assert {:ok, surviving} = F.recover(f, known_receipt: before)
     assert surviving.receipt.journal_generation == 2
     assert surviving.provenance.durability == :unconfirmed
-    assert {:ok, confirmed} = Store.confirm_prefix(f.dir,
-      stream: f.spec, fence: "f1", root_owner: f.root_owner,
-      known_receipt: before, verified_prefix: surviving)
+
+    assert {:ok, confirmed} =
+             Store.confirm_prefix(f.dir,
+               stream: f.spec,
+               fence: "f1",
+               root_owner: f.root_owner,
+               known_receipt: before,
+               verified_prefix: surviving
+             )
+
     assert confirmed.provenance.durability == :confirmed
     assert confirmed.receipt == surviving.receipt
   end
@@ -242,8 +315,10 @@ defmodule MedEx.StorageV4Test do
     for boundary <- [:before_chunk_file_sync, :before_chunk_directory_sync] do
       local = %{f | dir: Path.join(f.root, Atom.to_string(boundary))}
       hook = fn stage -> if stage == boundary, do: {:error, :barrier_failed}, else: :ok end
+
       assert {:error, {:unknown, {:open, writer, :barrier_failed}}} =
-        StreamWriter.start_link_internal(F.opts(local), Store, hook)
+               StreamWriter.start_link_internal(F.opts(local), Store, hook)
+
       monitor = Process.monitor(writer)
       assert_receive {:DOWN, ^monitor, :process, ^writer, _}, 2000
       path = Path.join(local.dir, "00000001.mec4")
@@ -262,9 +337,10 @@ defmodule MedEx.StorageV4Test do
     # Exercise the post-write short-extent guard with a displaced raw descriptor.
     # A complete API write alone does not prove the expected record boundary.
     {:ok, _} = :file.position(handle.fd, handle.offset + 1)
-    assert %MedEx.Storage.Transfer{handle: current,
-      result: {:error, {:unknown, :short_write}}} =
-        Store.commit_batch(handle, {:group, group}, F.effect().admit_by)
+
+    assert %MedEx.Storage.Transfer{handle: current, result: {:error, {:unknown, :short_write}}} =
+             Store.commit_batch(handle, {:group, group}, F.effect().admit_by)
+
     assert Store.usage(current).journal_generation == before.journal_generation
     assert :ok = Store.close(current)
     actual = File.read!(Path.join(f.dir, "00000001.mec4"))
@@ -299,16 +375,25 @@ defmodule MedEx.StorageV4Test do
     assert File.read!(path) == original <> "ME"
 
     File.write!(path, original)
-    preamble = Journal.preamble(2,
-      %{fence: prefix.fence, journal_id: prefix.receipt.journal_id, stream_id: spec.stream_id},
-      %{ordinal: 1, size: byte_size(original), sha256: Serialization.sha256(original),
-        generation: prefix.receipt.journal_generation, digest: prefix.receipt.journal_digest})
+
+    preamble =
+      Journal.preamble(
+        2,
+        %{fence: prefix.fence, journal_id: prefix.receipt.journal_id, stream_id: spec.stream_id},
+        %{
+          ordinal: 1,
+          size: byte_size(original),
+          sha256: Serialization.sha256(original),
+          generation: prefix.receipt.journal_generation,
+          digest: prefix.receipt.journal_digest
+        }
+      )
+
     tail = Path.join(dir, "00000002.mec4")
     File.write!(tail, preamble)
     assert {:error, :record_after_terminal} = Store.recover(dir, opts)
     assert File.read!(path) == original and File.read!(tail) == preamble
   end
-
 
   test "a predecessor cannot cross the trusted stream root", f do
     {:ok, writer} = F.start(f)
@@ -318,11 +403,12 @@ defmodule MedEx.StorageV4Test do
     other = F.root()
     on_exit(fn -> F.cleanup(other) end)
     target = %{other | dir: Path.join(other.root, "f2")}
+
     assert {:error, {:not_committed, :predecessor_mismatch}} =
-      F.start(target, fence: "f2", predecessor: prefix)
+             F.start(target, fence: "f2", predecessor: prefix)
+
     refute File.exists?(target.dir)
     assert {:ok, recovered} = F.recover(f, known_receipt: prefix.receipt)
     assert recovered.receipt == prefix.receipt
   end
-
 end

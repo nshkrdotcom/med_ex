@@ -127,17 +127,34 @@ defmodule StandaloneOwnerTest do
     assert prefix.receipt == ready.receipt
     assert prefix.provenance.durability == :confirmed
 
-    {:ok, confirmed} = Store.confirm_prefix(directory,
-      stream: ready.stream, fence: ready.fence, root_owner: f.guard,
-      known_receipt: ready.receipt, verified_prefix: prefix)
+    {:ok, confirmed} =
+      Store.confirm_prefix(directory,
+        stream: ready.stream,
+        fence: ready.fence,
+        root_owner: f.guard,
+        known_receipt: ready.receipt,
+        verified_prefix: prefix
+      )
+
     target = Path.join(f.root, "local-2")
-    {:ok, prepared} = Store.prepare_successor(target,
-      stream: ready.stream, fence: "local-2", root_owner: f.guard, predecessor: confirmed)
+
+    {:ok, prepared} =
+      Store.prepare_successor(target,
+        stream: ready.stream,
+        fence: "local-2",
+        root_owner: f.guard,
+        predecessor: confirmed
+      )
+
     assert File.ls!(target) == []
-    {:ok, next} = StandaloneOwner.open(target, f.guard,
-      fence: "local-2", predecessor: prepared)
-    {:ok, staged} = StandaloneOwner.stage(next,
-      StandaloneOwner.frame(next.stream, 1, :binary.copy(<<2>>, 32)))
+    {:ok, next} = StandaloneOwner.open(target, f.guard, fence: "local-2", predecessor: prepared)
+
+    {:ok, staged} =
+      StandaloneOwner.stage(
+        next,
+        StandaloneOwner.frame(next.stream, 1, :binary.copy(<<2>>, 32))
+      )
+
     {:ok, verified} = StandaloneOwner.close(staged)
     assert verified.index.schema_version == 4
     assert Enum.map(verified.index.segments, & &1.fence) == ["local-1", "local-2"]

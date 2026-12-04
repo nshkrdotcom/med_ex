@@ -40,8 +40,14 @@ defmodule MedEx.StreamIndex do
           next_sequence: non_neg_integer(),
           next_sample: non_neg_integer(),
           predecessor:
-            nil | %{fence: String.t(), journal_id: String.t(), chunk: pos_integer(),
-                    end_offset: non_neg_integer(), receipt: MedEx.Receipt.t()}
+            nil
+            | %{
+                fence: String.t(),
+                journal_id: String.t(),
+                chunk: pos_integer(),
+                end_offset: non_neg_integer(),
+                receipt: MedEx.Receipt.t()
+              }
         }
   @field_count length(@fields) + 1
   def validate(%__MODULE__{} = i) when map_size(i) == @field_count do

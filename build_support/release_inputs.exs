@@ -67,7 +67,8 @@ defmodule MedEx.Build.ReleaseInputs do
         for {name, entry} <- Enum.sort(packages) do
           files =
             for field <- ~w(archive prepared_release released_lock),
-                value = entry[field], value do
+                value = entry[field],
+                value do
               file = Path.expand(value, directory)
               digest = file_digest!(file)
 

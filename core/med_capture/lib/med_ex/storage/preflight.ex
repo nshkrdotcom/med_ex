@@ -88,8 +88,11 @@ defmodule MedEx.Storage.Preflight do
              &(is_integer(p[&1]) and p[&1] >= 0)
            ) do
       typed = %{
-        fence: receipt.fence, journal_id: receipt.journal_id,
-        chunk: p.chunk, end_offset: p.end_offset, receipt: receipt
+        fence: receipt.fence,
+        journal_id: receipt.journal_id,
+        chunk: p.chunk,
+        end_offset: p.end_offset,
+        receipt: receipt
       }
 
       {:ok,
@@ -130,7 +133,11 @@ defmodule MedEx.Storage.Preflight do
          :ok <- check_chunk_capacity(limits, preamble, identity_bytes, one),
          :ok <-
            check_capacity(
-             limits, prior, reserve, {identity_bytes, one, own_index}, terminal_only
+             limits,
+             prior,
+             reserve,
+             {identity_bytes, one, own_index},
+             terminal_only
            ) do
       {:ok,
        %{
@@ -246,12 +253,18 @@ defmodule MedEx.Storage.Preflight do
   end
 
   defp check_chunk_capacity(limits, preamble, identity, one) do
-    maximum_group = preamble + RecordingLimits.envelope_bytes() + limits.pending_bytes +
-      min(RecordingLimits.max_record_bytes(), one * limits.pending_frames)
+    maximum_group =
+      preamble + RecordingLimits.envelope_bytes() + limits.pending_bytes +
+        min(RecordingLimits.max_record_bytes(), one * limits.pending_frames)
 
-    if limits.chunk_bytes >= max(identity, max(maximum_group,
-         RecordingLimits.terminal_reserve_bytes())),
-      do: :ok, else: {:error, :chunk_limit}
+    if limits.chunk_bytes >=
+         max(
+           identity,
+           max(
+             maximum_group,
+             RecordingLimits.terminal_reserve_bytes()
+           )
+         ), do: :ok, else: {:error, :chunk_limit}
   end
 
   defp one_frame(stream, bytes, count) do

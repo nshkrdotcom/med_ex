@@ -62,7 +62,10 @@ defmodule MedEx.RecordingLimits do
 
     max(
       encoded_record_bytes(%{
-        schema: "medex.journal.v4", type: "terminal", status: "interrupted", reason: id
+        schema: "medex.journal.v4",
+        type: "terminal",
+        status: "interrupted",
+        reason: id
       }),
       encoded_record_bytes(%{
         schema: "medex.journal.v4",
@@ -75,9 +78,15 @@ defmodule MedEx.RecordingLimits do
   end
 
   def preamble_bytes(fence, journal_id, stream_id),
-    do: 160 + byte_size(MedEx.Serialization.bytes(%{
-      fence: fence, journal_id: journal_id, stream_id: stream_id
-    }))
+    do:
+      160 +
+        byte_size(
+          MedEx.Serialization.bytes(%{
+            fence: fence,
+            journal_id: journal_id,
+            stream_id: stream_id
+          })
+        )
 
   def preamble_reserve_bytes do
     escaped = String.duplicate(<<0>>, 256)
@@ -90,8 +99,8 @@ defmodule MedEx.RecordingLimits do
       if pending.commits > 0 and
            Map.get(usage, :chunk_offset, 0) + pending.encoded_bytes + pending.bytes >
              limits.chunk_bytes,
-        do: Map.get(usage, :preamble_bytes, preamble_reserve_bytes()),
-        else: 0
+         do: Map.get(usage, :preamble_bytes, preamble_reserve_bytes()),
+         else: 0
 
     cond do
       duration_exceeded?(limits.duration_seconds, cursor) ->

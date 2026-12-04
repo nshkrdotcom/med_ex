@@ -408,7 +408,11 @@ defmodule MedEx.Serialization do
          true <- receipt.fence == fence and receipt.journal_id == journal_id do
       {:ok,
        %{
-         fence: fence, journal_id: journal_id, chunk: chunk, end_offset: offset, receipt: receipt
+         fence: fence,
+         journal_id: journal_id,
+         chunk: chunk,
+         end_offset: offset,
+         receipt: receipt
        }}
     else
       _ -> {:error, :invalid_predecessor}
