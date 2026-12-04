@@ -120,10 +120,14 @@ class GateLifetimeTest(unittest.TestCase):
 
     def test_exited_adopted_grandchild_is_reaped_on_success(self):
         command = ("import os; pid=os.fork(); "
-                   "os._exit(0) if pid==0 else None")
-        child = self.process(5, "python3", "-c", command)
-        self.assertEqual(child.wait(timeout=5), 0)
-        child.stdin.close()
+                   "os._exit(0) if pid==0 else None; "
+                   "os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT); "
+                   "print(pid, flush=True)")
+        with self.process(5, "python3", "-c", command) as child:
+            zombie = int(child.stdout.readline())
+            self.assertEqual(child.wait(timeout=5), 0)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(zombie, 0)
 
     def test_detached_descendant_cannot_turn_partial_cleanup_into_pass(self):
         command = ("import os,time; pid=os.fork(); "
