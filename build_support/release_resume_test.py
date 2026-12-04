@@ -87,6 +87,9 @@ from pathlib import Path
 from host_inputs_real import load_matrix,selection
 p=argparse.ArgumentParser();p.add_argument('mode');p.add_argument('--repo');p.add_argument('--root');p.add_argument('--evidence');p.add_argument('--package');p.add_argument('--all',action='store_true')
 a,extra=p.parse_known_args();root=Path(a.root);m=load_matrix(root);plan=selection(m,a.repo,a.package,a.all)
+if a.mode == 'plan':
+ print(json.dumps(plan))
+ raise SystemExit(0)
 out=Path(a.evidence);out.mkdir(mode=0o700)
 head=subprocess.check_output(['git','-C',str(root),'rev-parse','HEAD'],text=True).strip()
 report={'schema_revision':1,'repository':a.repo,'commit':head,'selection':plan['selection'],'expected_keys':plan['expected_keys'],'stages':plan['stages'],'matrix_sha256':hashlib.sha256((root/'build_support/release_matrix.json').read_bytes()).hexdigest(),'status':'ready','qualification_receipt':False,'checks':[{'id':name,'status':'ready','measured':{'fixture':'dispatch only; no host qualification claim'}} for name in plan['inputs']]}
