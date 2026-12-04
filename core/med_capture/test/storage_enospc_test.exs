@@ -123,13 +123,30 @@ defmodule MedEx.StorageENOSPCTest do
     assert File.exists?(Path.join(f.dir, "00000001.mec4"))
   end
 
-  test "real index ENOSPC retains terminal truth and reconciliation installs once",
-       f do
+  test "real index byte ENOSPC retains terminal truth and reconciliation installs once", f do
+    assert_index_enospc(f, fn ->
+      :ok = exhaust(f)
+      fn -> release_space(f) end
+    end)
+  end
+
+  test "real index inode ENOSPC retains terminal truth despite free blocks", f do
+    assert_index_enospc(f, fn ->
+      File.mkdir!(f.filler)
+      assert :ok = exhaust_inodes(f.filler, 0)
+      {output, 0} = System.cmd("stat", ["--file-system", "--format=%a %d", f.root])
+      [free_blocks, free_inodes] = output |> String.split() |> Enum.map(&String.to_integer/1)
+      assert free_blocks > 0 and free_inodes == 0
+      fn -> File.rm_rf!(f.filler) end
+    end)
+  end
+
+  defp assert_index_enospc(f, exhaust) do
     {:ok, writer} = F.start(f)
     {:ok, _} = StreamWriter.push(writer, "f1", F.frame(0), 1000)
     {:ok, before} = StreamWriter.checkpoint(writer, "f1", F.effect(5000))
     {:ok, _closed} = StreamWriter.finish(writer, "f1", F.effect(5000))
-    :ok = exhaust(f)
+    release = exhaust.()
 
     assert {:error, _} =
              Store.reconcile_terminal(f.dir,
@@ -138,7 +155,7 @@ defmodule MedEx.StorageENOSPCTest do
                root_owner: f.root_owner
              )
 
-    release_space(f)
+    release.()
     assert {:ok, prefix} = F.recover(f, known_receipt: before)
     assert prefix.terminal_recorded and prefix.index_status == :absent and not prefix.sealed
     assert :ok = Receipt.committed_successor(before, prefix.receipt, prefix.cursor)
@@ -146,6 +163,16 @@ defmodule MedEx.StorageENOSPCTest do
     assert {:ok, sealed} = Store.reconcile_terminal(f.dir, opts)
     assert {:ok, ^sealed} = Store.reconcile_terminal(f.dir, opts)
     assert sealed.receipt == prefix.receipt and sealed.index_status == :installed
+  end
+
+  defp exhaust_inodes(_, 65_536), do: flunk("owned fixture did not exhaust its inode budget")
+
+  defp exhaust_inodes(dir, n) do
+    case File.write(Path.join(dir, Integer.to_string(n)), "", [:exclusive]) do
+      :ok -> exhaust_inodes(dir, n + 1)
+      {:error, :enospc} -> :ok
+      error -> flunk("fixture inode allocation failed: #{inspect(error)}")
+    end
   end
 
   defp exhaust(f) do
