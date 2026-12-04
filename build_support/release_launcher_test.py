@@ -118,6 +118,13 @@ class GateLifetimeTest(unittest.TestCase):
         self.assertEqual(child.wait(timeout=5), 124)
         child.stdin.close()
 
+    def test_exited_adopted_grandchild_is_reaped_on_success(self):
+        command = ("import os; pid=os.fork(); "
+                   "os._exit(0) if pid==0 else None")
+        child = self.process(5, "python3", "-c", command)
+        self.assertEqual(child.wait(timeout=5), 0)
+        child.stdin.close()
+
     def test_detached_descendant_cannot_turn_partial_cleanup_into_pass(self):
         command = ("import os,time; pid=os.fork(); "
                    "os.setsid() if pid==0 else None; "
