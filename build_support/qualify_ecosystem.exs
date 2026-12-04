@@ -82,7 +82,6 @@ defmodule MedEx.Build.EcosystemQC do
       [mode | switches] when mode in ~w(plan dev fast full resume status release) ->
         {opts, [], []} = OptionParser.parse(switches, strict: @switches)
         config = configuration(mode, opts)
-        opts = config.opts
 
         case mode do
           "plan" -> print_plan(config, opts)
@@ -250,7 +249,7 @@ defmodule MedEx.Build.EcosystemQC do
     IO.puts("Evidence #{config.evidence}")
 
     if System.get_env("MEDEX_ECOSYSTEM_LOCKED") == config.evidence do
-      run_locked_execution(config, mode, opts)
+      run_locked_execution(config, mode, config.opts)
     else
       root = Map.fetch!(config.repos, "med_ex")
 
