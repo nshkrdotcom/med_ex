@@ -38,18 +38,25 @@ defmodule MedEx.SegmentRef do
   def validate(%__MODULE__{} = s) when map_size(s) == @field_count do
     valid =
       Enum.all?(@enforce_keys, &Map.has_key?(s, &1)) and valid_range?(s) and
-        R.path_id?(s.fence) and R.uint?(s.chunk, 99_999_999) and s.chunk > 0 and
-        R.uint?(s.record_offset, @chunk_max) and R.uint?(s.payload_offset, @chunk_max) and
-        s.payload_offset > s.record_offset + 84 and
-        s.payload_offset <= s.record_offset + 84 + MedEx.RecordingLimits.max_record_bytes() and
+        valid_chunk?(s.fence, s.chunk) and
         R.digest?(s.sha256) and R.digest?(s.descriptor_ref) and
-        R.uint?(s.byte_size, 262_144) and s.byte_size > 0 and
-        s.payload_offset + s.byte_size + 32 <= @chunk_max and R.config?(s.config_epoch)
+        R.config?(s.config_epoch) and valid_offsets?(s)
 
     if valid, do: :ok, else: {:error, :invalid_segment}
   end
 
   def validate(_), do: {:error, :invalid_segment}
+
+  defp valid_chunk?(fence, chunk),
+    do: R.path_id?(fence) and R.uint?(chunk, 99_999_999) and chunk > 0
+
+  defp valid_offsets?(s) do
+    R.uint?(s.record_offset, @chunk_max) and R.uint?(s.payload_offset, @chunk_max) and
+      s.payload_offset > s.record_offset + 84 and
+      s.payload_offset <= s.record_offset + 84 + MedEx.RecordingLimits.max_record_bytes() and
+      R.uint?(s.byte_size, 262_144) and s.byte_size > 0 and
+      s.payload_offset + s.byte_size + 32 <= @chunk_max
+  end
 
   defp valid_range?(s) do
     Enum.all?(

@@ -2,8 +2,8 @@ defmodule MedEx.StorageV4Test do
   use ExUnit.Case, async: true
   alias MedEx.CaptureFixture, as: F
   alias MedEx.{Receipt, Serialization, StreamWriter}
-  alias MedEx.Storage.{Journal, Records}
   alias MedEx.Storage.File, as: Store
+  alias MedEx.Storage.{Journal, Records}
 
   setup do
     fixture = F.root()

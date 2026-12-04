@@ -268,13 +268,17 @@ defmodule MedEx.Storage.File do
          is_struct(opts[:predecessor], RecoveredPrefix) do
       deadline = admit_by || System.monotonic_time(:millisecond) + timeout
 
-      with :ok <- before_preparation_deadline(deadline) do
-        bounded([timeout: timeout, _mode: :effect], fn ->
-          prepare_successor_quiescent(dir, opts, deadline)
-        end)
-      end
+      prepare_before_deadline(dir, opts, timeout, deadline)
     else
       {:error, :invalid_preparation_options}
+    end
+  end
+
+  defp prepare_before_deadline(dir, opts, timeout, deadline) do
+    with :ok <- before_preparation_deadline(deadline) do
+      bounded([timeout: timeout, _mode: :effect], fn ->
+        prepare_successor_quiescent(dir, opts, deadline)
+      end)
     end
   end
 
@@ -424,35 +428,15 @@ defmodule MedEx.Storage.File do
              map_size(provenance.attempts) < limits.predecessor_depth,
          {:ok, ownership} <- root_ownership(dir, provenance[:root_owner]),
          true <- ownership.token == provenance[:root_token] do
-      with_quiescence(old, fn ->
-        opts = [
-          stream: spec,
-          fence: expected.fence,
-          root_owner: ownership.owner,
-          known_receipt: expected,
-          verified_prefix: prefix
-        ]
+      opts = [
+        stream: spec,
+        fence: expected.fence,
+        root_owner: ownership.owner,
+        known_receipt: expected,
+        verified_prefix: prefix
+      ]
 
-        with {:ok, verified} <- confirm_locked(old, opts),
-             true <- Receipt.exact_prefix?(expected, verified.receipt),
-             true <- not verified.terminal_recorded or verified.index.terminal == :interrupted do
-          view = verified.provenance.view
-
-          imported = %{
-            fence: expected.fence,
-            journal_id: expected.journal_id,
-            chunk: verified.provenance.chunk,
-            end_offset: verified.provenance.end_offset,
-            receipt: expected
-          }
-
-          {:ok, %{view | attempts: Map.put(view.attempts, expected.fence, imported)},
-           Serialization.to_map(imported)}
-        else
-          false -> {:error, :predecessor_mismatch}
-          error -> error
-        end
-      end)
+      with_quiescence(old, fn -> import_confirmed(old, opts, expected) end)
     else
       false -> {:error, :predecessor_mismatch}
       error -> error
@@ -460,6 +444,28 @@ defmodule MedEx.Storage.File do
   end
 
   defp prepare_import(_, _, _, _, _), do: {:error, :invalid_predecessor}
+
+  defp import_confirmed(old, opts, expected) do
+    with {:ok, verified} <- confirm_locked(old, opts),
+         true <- Receipt.exact_prefix?(expected, verified.receipt),
+         true <- not verified.terminal_recorded or verified.index.terminal == :interrupted do
+      view = verified.provenance.view
+
+      imported = %{
+        fence: expected.fence,
+        journal_id: expected.journal_id,
+        chunk: verified.provenance.chunk,
+        end_offset: verified.provenance.end_offset,
+        receipt: expected
+      }
+
+      {:ok, %{view | attempts: Map.put(view.attempts, expected.fence, imported)},
+       Serialization.to_map(imported)}
+    else
+      false -> {:error, :predecessor_mismatch}
+      error -> error
+    end
+  end
 
   @impl true
   def commit_batch(s, event, admit_by) do
@@ -500,9 +506,6 @@ defmodule MedEx.Storage.File do
 
       {:error, reason} ->
         %Transfer{handle: s, result: {:error, {:not_committed, reason}}}
-
-      _ ->
-        %Transfer{handle: s, result: {:error, {:unknown, :invalid_storage_result}}}
     end
   rescue
     error ->
@@ -538,13 +541,9 @@ defmodule MedEx.Storage.File do
 
     with true <- encoded + s.preamble_bytes <= s.limits.chunk_bytes and chunk <= 99_999_999,
          {:ok, view} <- apply_record.(s.view, position),
-         segment = if(record["type"] == "group", do: hd(view.segments), else: nil),
+         segment = record_segment(record, view),
          growth = Records.index_growth(record, s.view.cursor.stream, segment),
-         true <-
-           s.view.aggregate_journal_bytes + metadata_bytes + roll_bytes <=
-             s.limits.journal_bytes and
-             s.view.aggregate_generations + 1 <= s.limits.generations and
-             s.view.index_bytes + growth <= s.limits.index_bytes,
+         true <- append_fits?(s, metadata_bytes + roll_bytes, growth),
          :ok <- checkpoint_hook(s, record),
          :ok <- ensure_current(s),
          :ok <- admit_if_unstarted(admit_by) do
@@ -561,6 +560,15 @@ defmodule MedEx.Storage.File do
     end
   catch
     {:invalid, reason} -> {:error, {:not_committed, reason}}
+  end
+
+  defp record_segment(%{"type" => "group"}, view), do: hd(view.segments)
+  defp record_segment(_, _), do: nil
+
+  defp append_fits?(s, metadata_bytes, growth) do
+    s.view.aggregate_journal_bytes + metadata_bytes <= s.limits.journal_bytes and
+      s.view.aggregate_generations + 1 <= s.limits.generations and
+      s.view.index_bytes + growth <= s.limits.index_bytes
   end
 
   defp checkpoint_hook(s, %{"type" => type}) when type in ["group", "gap"],
@@ -586,22 +594,23 @@ defmodule MedEx.Storage.File do
           view: %{s.view | chunks: Map.put(s.view.chunks, {s.view.fence, s.chunk}, sealed)}
       }
 
-      case write_preamble(next, preamble) do
-        {:ok, written} ->
-          case :file.close(s.fd) do
-            :ok ->
-              {:ok, written}
-
-            {:error, reason} ->
-              %Transfer{handle: written, result: {:error, {:unknown, reason}}}
-          end
-
-        {:error, reason} ->
-          :file.close(fd)
-          %Transfer{handle: s, result: {:error, reason}}
-      end
+      install_roll(s, next, preamble)
     else
       {:error, reason} -> %Transfer{handle: s, result: {:error, {:unknown, reason}}}
+    end
+  end
+
+  defp install_roll(previous, next, preamble) do
+    case write_preamble(next, preamble) do
+      {:ok, written} ->
+        case :file.close(previous.fd) do
+          :ok -> {:ok, written}
+          {:error, reason} -> %Transfer{handle: written, result: {:error, {:unknown, reason}}}
+        end
+
+      {:error, reason} ->
+        :file.close(next.fd)
+        %Transfer{handle: previous, result: {:error, reason}}
     end
   end
 
@@ -992,13 +1001,15 @@ defmodule MedEx.Storage.File do
 
     with {:ok, actual} <- Objects.change_stamps(Enum.map(paths, &elem(&1, 0))),
          true <- actual == Enum.map(paths, &elem(&1, 2)) do
-      Enum.all?(paths, fn {path, stamp, _} ->
-        case File.lstat(path, time: :posix) do
-          {:ok, stat} -> Objects.file_stamp(stat) == stamp
-          _ -> false
-        end
-      end)
+      Enum.all?(paths, &same_native_stamp?/1)
     else
+      _ -> false
+    end
+  end
+
+  defp same_native_stamp?({path, stamp, _}) do
+    case File.lstat(path, time: :posix) do
+      {:ok, stat} -> Objects.file_stamp(stat) == stamp
       _ -> false
     end
   end
@@ -1139,20 +1150,8 @@ defmodule MedEx.Storage.File do
          {:ok, names} <- chunk_names(dir),
          true <- is_nil(bound) or bound.chunk <= length(names),
          selected = if(bound, do: Enum.take(names, bound.chunk), else: names),
-         {:ok, view, torn} <-
-           scan_chunks(
-             selected,
-             dir,
-             spec,
-             fence,
-             depth,
-             [fence | visited],
-             bound,
-             nil,
-             nil,
-             false,
-             owner
-           ),
+         source = {dir, spec, fence, depth, [fence | visited], owner},
+         {:ok, view, torn} <- scan_chunks(selected, source, bound, nil, nil, false),
          :ok <- verify_known(view, known) do
       {:ok, view, torn}
     else
@@ -1200,39 +1199,19 @@ defmodule MedEx.Storage.File do
         Regex.match?(~r/\A[0-9a-f]{64}\.index\.mej1\z/, name) or
         Regex.match?(~r/\A\.[A-Za-z0-9_-]+\.part\z/, name)
 
-  defp scan_chunks([], _, _, _, _, _, _, nil, _, _, _), do: {:error, :missing_identity}
-  defp scan_chunks([], _, _, _, _, _, _, view, _, torn, _), do: {:ok, view, torn}
+  defp scan_chunks([], _, _, nil, _, _), do: {:error, :missing_identity}
+  defp scan_chunks([], _, _, view, _, torn), do: {:ok, view, torn}
 
-  defp scan_chunks(
-         [name | rest],
-         dir,
-         spec,
-         fence,
-         depth,
-         visited,
-         bound,
-         view,
-         previous,
-         _,
-         owner
-       ) do
+  defp scan_chunks([name | rest], {dir, spec, fence, _, _, _} = source, bound, view, previous, _) do
     ordinal = if previous, do: previous.ordinal + 1, else: 1
-
-    identity = %{
-      fence: fence,
-      stream_id: spec.stream_id,
-      journal_id: if(view, do: view.journal_id, else: nil)
-    }
 
     expected = %{
       ordinal: ordinal,
       previous: previous,
-      identity: identity,
-      allow_torn: rest == [] and is_nil(bound),
-      end_offset: if(bound && ordinal == bound.chunk, do: bound.end_offset, else: nil)
+      identity: %{fence: fence, stream_id: spec.stream_id, journal_id: view && view.journal_id},
+      allow_torn: final_unbounded_chunk?(rest, bound),
+      end_offset: last_offset(bound, ordinal)
     }
-
-    source = {dir, spec, fence, depth, visited, owner}
 
     step = fn record, generation, digest, position, state ->
       replay_record(source, record, generation, digest, position, state)
@@ -1249,45 +1228,45 @@ defmodule MedEx.Storage.File do
         if rest == [], do: {:ok, prior, true}, else: {:error, :corrupt_chunk_preamble}
 
       {:ok, next, info} ->
-        bytes = next.aggregate_journal_bytes + info.preamble_bytes
-
-        if bytes > RecordingLimits.maximum().journal_bytes do
-          {:error, :aggregate_limit}
-        else
-          chunks = Map.put(next.chunks, {fence, ordinal}, info)
-          next = %{next | chunks: chunks, aggregate_journal_bytes: bytes}
-
-          cond do
-            not is_nil(next.terminal) and (info.torn_tail or info.empty) ->
-              {:error, :record_after_terminal}
-
-            info.empty and rest != [] ->
-              {:error, :empty_interior_chunk}
-
-            info.torn_tail and rest != [] ->
-              {:error, :journal_header}
-
-            true ->
-              scan_chunks(
-                rest,
-                dir,
-                spec,
-                fence,
-                depth,
-                visited,
-                bound,
-                next,
-                info,
-                info.torn_tail or info.empty,
-                owner
-              )
-          end
-        end
+        scan_after_chunk(rest, source, bound, next, info)
 
       error ->
         error
     end
   end
+
+  defp final_unbounded_chunk?([], nil), do: true
+  defp final_unbounded_chunk?(_, _), do: false
+
+  defp last_offset(%{chunk: ordinal, end_offset: offset}, ordinal), do: offset
+  defp last_offset(_, _), do: nil
+
+  defp scan_after_chunk(rest, {_, _, fence, _, _, _} = source, bound, view, info) do
+    bytes = view.aggregate_journal_bytes + info.preamble_bytes
+    torn = info.torn_tail or info.empty
+
+    cond do
+      bytes > RecordingLimits.maximum().journal_bytes ->
+        {:error, :aggregate_limit}
+
+      terminal_tail?(view, torn) ->
+        {:error, :record_after_terminal}
+
+      info.empty and rest != [] ->
+        {:error, :empty_interior_chunk}
+
+      info.torn_tail and rest != [] ->
+        {:error, :journal_header}
+
+      true ->
+        chunks = Map.put(view.chunks, {fence, info.ordinal}, info)
+        next = %{view | chunks: chunks, aggregate_journal_bytes: bytes}
+        scan_chunks(rest, source, bound, next, info, torn)
+    end
+  end
+
+  defp terminal_tail?(%{terminal: nil}, _), do: false
+  defp terminal_tail?(_, torn), do: torn
 
   defp replay_record(source, record, generation, digest, position, view) do
     {_dir, spec, _fence, _depth, _visited, _owner} = source

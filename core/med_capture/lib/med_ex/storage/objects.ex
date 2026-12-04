@@ -26,17 +26,19 @@ defmodule MedEx.Storage.Objects do
   def verify(path, size, digest) do
     case File.lstat(path) do
       {:ok, %{type: :regular, size: ^size}} ->
-        with {:ok, bytes, _stamp} <- read_bounded_regular_file(path, size) do
-          if MedEx.Serialization.sha256(bytes) == digest,
-            do: :ok,
-            else: {:error, :object_digest}
-        end
+        verify_hash(path, size, digest)
 
       {:error, reason} ->
         {:error, reason}
 
       _ ->
         {:error, :invalid_object}
+    end
+  end
+
+  defp verify_hash(path, size, digest) do
+    with {:ok, bytes, _stamp} <- read_bounded_regular_file(path, size) do
+      if MedEx.Serialization.sha256(bytes) == digest, do: :ok, else: {:error, :object_digest}
     end
   end
 
@@ -137,20 +139,7 @@ defmodule MedEx.Storage.Objects do
       executable when is_binary(executable) ->
         paths
         |> Enum.chunk_every(128)
-        |> Enum.reduce_while({:ok, []}, fn batch, {:ok, acc} ->
-          {output, code} =
-            System.cmd(executable, ["--printf=%d:%i:%s:%f:%u:%y:%z\\0", "--" | batch],
-              stderr_to_stdout: true,
-              env: [{"LC_ALL", "C"}]
-            )
-
-          stamps = String.split(output, <<0>>, trim: true)
-
-          if code == 0 and length(stamps) == length(batch) and
-               Enum.all?(stamps, &(byte_size(&1) in 1..512)),
-             do: {:cont, {:ok, [stamps | acc]}},
-             else: {:halt, {:error, :change_stamp_unavailable}}
-        end)
+        |> Enum.reduce_while({:ok, []}, &collect_stamps(executable, &1, &2))
         |> case do
           {:ok, batches} -> {:ok, batches |> Enum.reverse() |> List.flatten()}
           error -> error
@@ -161,6 +150,21 @@ defmodule MedEx.Storage.Objects do
     end
   rescue
     _ -> {:error, :change_stamp_unavailable}
+  end
+
+  defp collect_stamps(executable, batch, {:ok, acc}) do
+    {output, code} =
+      System.cmd(executable, ["--printf=%d:%i:%s:%f:%u:%y:%z\\0", "--" | batch],
+        stderr_to_stdout: true,
+        env: [{"LC_ALL", "C"}]
+      )
+
+    stamps = String.split(output, <<0>>, trim: true)
+
+    if code == 0 and length(stamps) == length(batch) and
+         Enum.all?(stamps, &(byte_size(&1) in 1..512)),
+       do: {:cont, {:ok, [stamps | acc]}},
+       else: {:halt, {:error, :change_stamp_unavailable}}
   end
 
   def file_stamp(stat),

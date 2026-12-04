@@ -143,9 +143,9 @@ defmodule MedEx.Build.PublicAPI do
     MedEx.SampleFrame => [validate_bound: 2],
     MedEx.StreamCursor => [plan_bound: 2],
     MedEx.FrameFingerprint => [from_payload_digest: 2],
-    MedEx.ContractRules => [gap?: 1],
+    MedEx.ContractRules => [gap?: 1, path_id?: 1],
     MedEx.Serialization => [integer!: 1, enum!: 2, unscalar!: 1, predecessor: 1],
-    MedEx.RecordingLimits => [admit: 5]
+    MedEx.RecordingLimits => [admit: 5, preamble_bytes: 3, preamble_reserve_bytes: 0]
   }
   @generated [__struct__: 0, __struct__: 1, __info__: 1, module_info: 0, module_info: 1]
   def supported, do: @supported
