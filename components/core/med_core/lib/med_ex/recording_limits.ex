@@ -95,12 +95,7 @@ defmodule MedEx.RecordingLimits do
 
   @doc false
   def admit(%__MODULE__{} = limits, usage, pending, cursor, reserve) do
-    roll =
-      if pending.commits > 0 and
-           Map.get(usage, :chunk_offset, 0) + pending.encoded_bytes + pending.bytes >
-             limits.chunk_bytes,
-         do: Map.get(usage, :preamble_bytes, preamble_reserve_bytes()),
-         else: 0
+    roll = rollover_bytes(limits, usage, pending)
 
     cond do
       duration_exceeded?(limits.duration_seconds, cursor) ->
@@ -127,6 +122,14 @@ defmodule MedEx.RecordingLimits do
       true ->
         :ok
     end
+  end
+
+  defp rollover_bytes(limits, usage, pending) do
+    offset = Map.get(usage, :chunk_offset, 0)
+
+    if pending.commits > 0 and offset + pending.encoded_bytes + pending.bytes > limits.chunk_bytes,
+      do: Map.get(usage, :preamble_bytes, preamble_reserve_bytes()),
+      else: 0
   end
 
   defp duration_exceeded?(nil, _cursor), do: false

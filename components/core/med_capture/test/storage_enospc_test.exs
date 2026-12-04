@@ -132,13 +132,88 @@ defmodule MedEx.StorageENOSPCTest do
 
   test "real index inode ENOSPC retains terminal truth despite free blocks", f do
     assert_index_enospc(f, fn ->
-      File.mkdir!(f.filler)
-      assert :ok = exhaust_inodes(f.filler, 0)
-      {output, 0} = System.cmd("stat", ["--file-system", "--format=%a %d", f.root])
-      [free_blocks, free_inodes] = output |> String.split() |> Enum.map(&String.to_integer/1)
-      assert free_blocks > 0 and free_inodes == 0
+      exhaust_fixture_inodes!(f)
       fn -> File.rm_rf!(f.filler) end
     end)
+  end
+
+  test "rollover inode exhaustion preserves the known prefix across a fresh BEAM", f do
+    {:ok, writer} =
+      F.start(f, limits: %{chunk_bytes: 8192, pending_bytes: 1920, pending_frames: 1})
+
+    for sequence <- 0..1 do
+      assert {:ok, _} = StreamWriter.push(writer, "f1", F.frame(sequence), 1_000)
+      assert {:ok, _} = StreamWriter.checkpoint(writer, "f1", F.effect())
+    end
+
+    assert {:ok, before} = StreamWriter.receipt(writer, "f1", 1_000)
+    existing = Path.join(f.dir, "00000001.mec4")
+    bytes = File.read!(existing)
+    exhaust_fixture_inodes!(f)
+
+    monitor = Process.monitor(writer)
+    assert {:ok, _} = StreamWriter.push(writer, "f1", F.frame(2), 1_000)
+    assert {:error, {:unknown, :enospc}} = StreamWriter.checkpoint(writer, "f1", F.effect())
+    assert_receive {:DOWN, ^monitor, :process, ^writer, :normal}, 2_000
+    assert File.read!(existing) == bytes
+    refute File.exists?(Path.join(f.dir, "00000002.mec4"))
+
+    evidence =
+      Path.join(
+        System.tmp_dir!(),
+        "medex-rollover-" <> Base.url_encode64(:crypto.strong_rand_bytes(12), padding: false)
+      )
+
+    File.mkdir!(evidence)
+    File.chmod!(evidence, 0o700)
+    copy = Path.join(evidence, "f1")
+    File.cp_r!(f.dir, copy)
+    File.chmod!(copy, 0o500)
+    chunk = Path.join(copy, "00000001.mec4")
+    File.chmod!(chunk, 0o400)
+    File.rm_rf!(f.filler)
+    receipt = MedEx.Serialization.bytes(before)
+    File.write!(Path.join(evidence, "known-receipt.mej1"), receipt)
+    IO.puts("Retained rollover recovery fixture: #{evidence}")
+
+    assert {^receipt, 0} = recover_in_fresh_vm(evidence, receipt)
+    assert File.read!(chunk) == bytes
+  end
+
+  defp recover_in_fresh_vm(root, receipt) do
+    elixir = System.find_executable("elixir") || flunk("Elixir executable required")
+
+    paths = Enum.map([MedEx.Receipt, StreamWriter], &Path.dirname(to_string(:code.which(&1))))
+
+    fixture = Path.expand("support/fixture_helper.exs", __DIR__)
+
+    script = """
+    [fixture, root, receipt] = System.argv()
+    Code.require_file(fixture)
+    {:ok, _} = Application.ensure_all_started(:crypto)
+    {:ok, owner} = MedEx.TestRootOwner.start(root)
+    {:ok, prefix} = MedEx.Storage.File.recover(Path.join(root, "f1"),
+      stream: MedEx.CaptureFixture.spec(), fence: "f1", root_owner: owner, known_receipt: receipt)
+    true = prefix.provenance.chunk == 1 and not prefix.torn_tail
+    :ok = GenServer.stop(owner)
+    IO.write(MedEx.Serialization.bytes(prefix.receipt))
+    """
+
+    System.cmd(
+      elixir,
+      ["--erl", "+S 2:2"] ++
+        Enum.flat_map(paths, &["-pa", &1]) ++
+        ["-e", script, "--", fixture, root, receipt],
+      stderr_to_stdout: true
+    )
+  end
+
+  defp exhaust_fixture_inodes!(f) do
+    File.mkdir!(f.filler)
+    assert :ok = exhaust_inodes(f.filler, 0)
+    {output, 0} = System.cmd("stat", ["--file-system", "--format=%a %d", f.root])
+    [free_blocks, free_inodes] = output |> String.split() |> Enum.map(&String.to_integer/1)
+    assert free_blocks > 0 and free_inodes == 0
   end
 
   defp assert_index_enospc(f, exhaust) do

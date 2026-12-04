@@ -155,40 +155,41 @@ defmodule MedEx.Storage.Journal do
            {previous_ordinal, previous_size, generation, hex(sha), hex(digest)} ==
              {previous.ordinal, previous.size, previous.generation, previous.sha256,
               previous.digest} do
-      case read(fd, length + 32, limit - 128) do
-        {:ok, <<metadata::binary-size(^length), checksum::binary-size(32)>>} ->
-          with true <-
-                 :crypto.hash(:sha256, [
-                   "medex.chunk.preamble_body.v4",
-                   0,
-                   header,
-                   check,
-                   metadata
-                 ]) == checksum,
-               {:ok, identity} <- CanonicalJSON.decode(metadata),
-               true <-
-                 valid_identity?(identity) and identity_matches?(identity, expected.identity),
-               true <- Serialization.bytes(identity) == metadata do
-            {:ok, identity, <<header::binary, check::binary, metadata::binary, checksum::binary>>}
-          else
-            _ -> {:error, :corrupt_chunk_preamble}
-          end
-
-        :eof ->
-          {:torn, <<header::binary, check::binary>>}
-
-        {:ok, short} ->
-          {:torn, <<header::binary, check::binary, short::binary>>}
-
-        error ->
-          error
-      end
+      read_preamble_body(fd, header, check, expected.identity, length, limit)
     else
       _ -> {:error, :corrupt_chunk_preamble}
     end
   end
 
   defp decode_preamble(_, _, _, _, _), do: {:error, :corrupt_chunk_preamble}
+
+  defp read_preamble_body(fd, header, check, expected, length, limit) do
+    case read(fd, length + 32, limit - 128) do
+      {:ok, <<metadata::binary-size(^length), checksum::binary-size(32)>>} ->
+        decode_preamble_body(header, check, metadata, checksum, expected)
+
+      :eof ->
+        {:torn, <<header::binary, check::binary>>}
+
+      {:ok, short} ->
+        {:torn, <<header::binary, check::binary, short::binary>>}
+
+      error ->
+        error
+    end
+  end
+
+  defp decode_preamble_body(header, check, metadata, checksum, expected) do
+    with true <-
+           :crypto.hash(:sha256, ["medex.chunk.preamble_body.v4", 0, header, check, metadata]) ==
+             checksum,
+         {:ok, identity} <- CanonicalJSON.decode(metadata),
+         true <- valid_identity?(identity) and identity_matches?(identity, expected) do
+      {:ok, identity, <<header::binary, check::binary, metadata::binary, checksum::binary>>}
+    else
+      _ -> {:error, :corrupt_chunk_preamble}
+    end
+  end
 
   defp valid_identity?(%{"fence" => fence, "journal_id" => id, "stream_id" => stream} = value)
        when map_size(value) == 3,
@@ -220,9 +221,7 @@ defmodule MedEx.Storage.Journal do
              true <- meta_len in 1..@max_meta and payload_len <= @max_payload do
           scan_record(
             fd,
-            gen,
-            previous,
-            pos,
+            {gen, previous, pos},
             acc,
             apply_record,
             hash,
@@ -240,9 +239,7 @@ defmodule MedEx.Storage.Journal do
 
   defp scan_record(
          fd,
-         gen,
-         previous,
-         pos,
+         {gen, previous, pos},
          acc,
          fun,
          hash,
@@ -255,44 +252,34 @@ defmodule MedEx.Storage.Journal do
       {:ok,
        <<metadata::binary-size(^meta_len), payload::binary-size(^payload_len),
          digest::binary-size(32)>>} ->
-        with true <-
-               :crypto.hash(:sha256, [
-                 "medex.chunk.record.v4",
-                 0,
-                 header,
-                 check,
-                 metadata,
-                 payload
-               ]) == digest,
-             {:ok, record} <- CanonicalJSON.decode(metadata),
-             true <- Serialization.bytes(record) == metadata,
-             true <-
-               (record["type"] == "group" and payload_len > 0) or
-                 (record["type"] != "group" and payload_len == 0),
-             position = %{
-               fence: context.identity["fence"],
-               chunk: context.ordinal,
-               record_offset: pos,
-               payload_offset: pos + 84 + meta_len,
-               payload: payload,
-               preamble: context.identity,
-               metadata_bytes: meta_len,
-               encoded_bytes: 116 + meta_len + payload_len
-             },
-             {:ok, next} <- fun.(record, gen, hex(digest), position, acc) do
+        encoded_bytes = 116 + meta_len + payload_len
+
+        position = %{
+          fence: context.identity["fence"],
+          chunk: context.ordinal,
+          record_offset: pos,
+          payload_offset: pos + 84 + meta_len,
+          payload: payload,
+          preamble: context.identity,
+          metadata_bytes: meta_len,
+          encoded_bytes: encoded_bytes
+        }
+
+        parts = [header, check, metadata, payload]
+
+        with {:ok, record} <- authenticate_record(parts, digest),
+             digest_text = hex(digest),
+             {:ok, next} <- fun.(record, gen, digest_text, position, acc) do
           scan(
             fd,
             gen + 1,
-            hex(digest),
-            pos + 116 + meta_len + payload_len,
+            digest_text,
+            pos + encoded_bytes,
             next,
             fun,
-            :crypto.hash_update(hash, [header, check, metadata, payload, digest]),
+            :crypto.hash_update(hash, [parts, digest]),
             %{context | empty: false}
           )
-        else
-          false -> {:error, :journal_digest}
-          error -> error
         end
 
       :eof ->
@@ -303,6 +290,17 @@ defmodule MedEx.Storage.Journal do
 
       error ->
         error
+    end
+  end
+
+  defp authenticate_record([_, _, metadata, payload] = parts, digest) do
+    with true <- :crypto.hash(:sha256, ["medex.chunk.record.v4", 0, parts]) == digest,
+         {:ok, record} <- CanonicalJSON.decode(metadata),
+         true <- record["type"] == "group" == (payload != <<>>) do
+      {:ok, record}
+    else
+      false -> {:error, :journal_digest}
+      error -> error
     end
   end
 
