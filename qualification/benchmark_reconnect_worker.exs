@@ -108,17 +108,7 @@ defmodule MedEx.Qualification.FileCalls do
     historical = is_binary(state.root) and String.starts_with?(path, state.root <> "/")
     name = Atom.to_string(operation)
 
-    bytes =
-      case {operation, result} do
-        {read, {:ok, value}} when read in [:read, :pread, :read_file] and is_binary(value) ->
-          byte_size(value)
-
-        {write, :ok} when write in [:write, :pwrite] ->
-          IO.iodata_length(List.last(args))
-
-        _ ->
-          0
-      end
+    bytes = operation_bytes(operation, args, result)
 
     counter =
       Map.get(state.counts, name, %{
@@ -182,6 +172,19 @@ defmodule MedEx.Qualification.ReconnectWorker do
     if warm_api and not objective, do: raise("Warm reconnect touched confirmed historical data")
   end
 
+  defp operation_bytes(operation, args, result) do
+    case {operation, result} do
+      {read, {:ok, value}} when read in [:read, :pread, :read_file] and is_binary(value) ->
+        byte_size(value)
+
+      {write, :ok} when write in [:write, :pwrite] ->
+        IO.iodata_length(List.last(args))
+
+      _ ->
+        0
+    end
+  end
+
   defp history(evidence, count, warm_api) do
     root = Path.join(evidence, "capture-#{count}")
     File.mkdir!(root)
@@ -221,7 +224,9 @@ defmodule MedEx.Qualification.ReconnectWorker do
     {retire_us, prefix} =
       :timer.tc(fn ->
         if warm_api do
-          {:ok, prefix} = apply(StreamWriter, :retire_with_prefix, [writer, "f1", 300_000])
+          {:ok, prefix} =
+            Function.capture(StreamWriter, :retire_with_prefix, 3).(writer, "f1", 300_000)
+
           prefix
         else
           :ok = StreamWriter.retire(writer, "f1", 300_000)
@@ -240,7 +245,7 @@ defmodule MedEx.Qualification.ReconnectWorker do
       end)
 
     retire_operations = FileCalls.counts(trace)
-    warm = reconnect(trace, directory, root, spec, owner, prefix, known, count, warm_api)
+    warm = reconnect(trace, directory, {root, spec, owner}, prefix, known, count, warm_api)
 
     warm = %{
       warm
@@ -284,7 +289,7 @@ defmodule MedEx.Qualification.ReconnectWorker do
     }
   end
 
-  defp reconnect(trace, directory, root, spec, owner, prefix, known, count, warm_api) do
+  defp reconnect(trace, directory, {root, spec, owner}, prefix, known, count, warm_api) do
     FileCalls.phase(trace, directory)
     opts = [stream: spec, fence: "f1", root_owner: owner, known_receipt: known, timeout: 300_000]
     opts = if warm_api, do: Keyword.put(opts, :verified_prefix, prefix), else: opts

@@ -63,26 +63,25 @@ defmodule MedEx.Build.ReleaseInputs do
       packages = Map.take(document["packages"] || %{}, names)
       directory = Path.dirname(Path.expand(path))
 
-      identities =
-        for {name, entry} <- Enum.sort(packages) do
-          files =
-            for field <- ~w(archive prepared_release released_lock),
-                value = entry[field],
-                value do
-              file = Path.expand(value, directory)
-              digest = file_digest!(file)
-
-              if field == "archive" and digest != entry["sha256"],
-                do: raise("Archive checksum changed for #{name}")
-
-              {field, file, digest}
-            end
-
-          {name, entry, files}
-        end
+      identities = Enum.map(Enum.sort(packages), &external_identity!(&1, directory))
 
       {key, identities}
     end
+  end
+
+  defp external_identity!({name, entry}, directory) do
+    files =
+      for field <- ~w(archive prepared_release released_lock), value = entry[field], value do
+        file = Path.expand(value, directory)
+        digest = file_digest!(file)
+
+        if field == "archive" and digest != entry["sha256"],
+          do: raise("Archive checksum changed for #{name}")
+
+        {field, file, digest}
+      end
+
+    {name, entry, files}
   end
 
   defp preflight_matches?(report, head, matrix, scope, selection) do

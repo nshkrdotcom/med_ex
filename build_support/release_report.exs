@@ -31,10 +31,7 @@ defmodule MedEx.Build.ReleaseReport do
         unless payload["details"]["cleanup"] == "complete",
           do: raise("Unknown dependency cleanup: #{id}")
 
-        for {file, digest} <- payload["files"] do
-          unless ReleaseInputs.file_digest!(file) == digest,
-            do: raise("Required dependency output changed: #{file}")
-        end
+        Enum.each(payload["files"], &verify_output!/1)
 
         {id, ReleaseInputs.file_digest!(path)}
       end
@@ -65,9 +62,17 @@ defmodule MedEx.Build.ReleaseReport do
     File.rename!(temporary, path)
     IO.puts("Prepared exact-source release verdict: " <> path)
   end
+
+  defp verify_output!({file, digest}) do
+    unless ReleaseInputs.file_digest!(file) == digest,
+      do: raise("Required dependency output changed: #{file}")
+  end
 end
 
 case System.argv() do
-  [evidence] -> MedEx.Build.ReleaseReport.write!(evidence)
-  _ -> raise ArgumentError, "Usage: elixir build_support/release_report.exs EVIDENCE"
+  [evidence] ->
+    MedEx.Build.ReleaseReport.write!(evidence)
+
+  _ ->
+    raise ArgumentError, "Usage: elixir build_support/release_report.exs EVIDENCE"
 end

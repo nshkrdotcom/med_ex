@@ -27,67 +27,7 @@ defmodule MedEx.Build.EcosystemReport do
         {id, ReleaseInputs.file_digest!(path)}
       end
 
-    sources =
-      for repository <- ~w(med_ex med_fabric), into: %{} do
-        checkout = Path.join(root, repository)
-        matrix_path = Path.join(checkout, "build_support/release_matrix.json")
-        matrix = matrix_path |> File.read!() |> JSON.decode!()
-
-        unless String.trim(QualificationReceipt.git!(checkout, ["status", "--porcelain"])) == "",
-          do: raise("Final source changed: #{repository}")
-
-        head = checkout |> QualificationReceipt.git!(["rev-parse", "HEAD"]) |> String.trim()
-        token = Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)
-        preflight = Path.join(evidence, "final-preflight-#{repository}-#{token}")
-
-        flags =
-          for key <- ~w(volume enospc_root turnserver),
-              value = options[key],
-              value,
-              arg <- ["--" <> String.replace(key, "_", "-"), value],
-              do: arg
-
-        {log, code} =
-          System.cmd(
-            "python3",
-            [
-              Path.join(checkout, "build_support/host_inputs.py"),
-              "preflight",
-              "--repo",
-              repository,
-              "--root",
-              checkout,
-              "--all",
-              "--evidence",
-              preflight
-            ] ++ flags,
-            stderr_to_stdout: true
-          )
-
-        File.write!(preflight <> ".log", log, [:sync])
-        unless code == 0, do: raise("Exact-head final preflight failed: #{preflight}.log")
-        report = Path.join(preflight, "host-preflight.json") |> File.read!() |> JSON.decode!()
-        scope = QualificationScope.release(matrix, repository, nil, true)
-
-        unless report["status"] == "ready" and report["commit"] == head and
-                 report["repository"] == repository and
-                 report["expected_keys"] == scope.expected_keys and
-                 report["matrix_sha256"] == ReleaseInputs.file_digest!(matrix_path),
-               do: raise("Final preflight/source mismatch: #{repository}")
-
-        ReleaseInputs.recheck!(report["checks"])
-
-        unless String.trim(QualificationReceipt.git!(checkout, ["rev-parse", "HEAD"])) == head and
-                 String.trim(QualificationReceipt.git!(checkout, ["status", "--porcelain"])) == "",
-               do: raise("Source drifted during final preflight: #{repository}")
-
-        {repository,
-         %{
-           revision: head,
-           preflight_sha256:
-             ReleaseInputs.file_digest!(Path.join(preflight, "host-preflight.json"))
-         }}
-      end
+    sources = Map.new(~w(med_ex med_fabric), &final_source!(&1, root, evidence, options))
 
     archive_inputs =
       ReleaseInputs.external!(
@@ -119,9 +59,76 @@ defmodule MedEx.Build.EcosystemReport do
     File.rename!(path <> ".new", path)
     IO.puts("Prepared exact-source six-package integration verdict: " <> path)
   end
+
+  defp final_source!(repository, root, evidence, options) do
+    checkout = Path.join(root, repository)
+    matrix_path = Path.join(checkout, "build_support/release_matrix.json")
+    matrix = matrix_path |> File.read!() |> JSON.decode!()
+
+    unless String.trim(QualificationReceipt.git!(checkout, ["status", "--porcelain"])) == "",
+      do: raise("Final source changed: #{repository}")
+
+    head = checkout |> QualificationReceipt.git!(["rev-parse", "HEAD"]) |> String.trim()
+    token = Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)
+    preflight = Path.join(evidence, "final-preflight-#{repository}-#{token}")
+
+    flags =
+      for key <- ~w(volume enospc_root turnserver),
+          value = options[key],
+          value,
+          arg <- ["--" <> String.replace(key, "_", "-"), value],
+          do: arg
+
+    {log, code} =
+      System.cmd(
+        "python3",
+        [
+          Path.join(checkout, "build_support/host_inputs.py"),
+          "preflight",
+          "--repo",
+          repository,
+          "--root",
+          checkout,
+          "--all",
+          "--evidence",
+          preflight
+        ] ++ flags,
+        stderr_to_stdout: true
+      )
+
+    File.write!(preflight <> ".log", log, [:sync])
+    unless code == 0, do: raise("Exact-head final preflight failed: #{preflight}.log")
+    report = Path.join(preflight, "host-preflight.json") |> File.read!() |> JSON.decode!()
+    scope = QualificationScope.release(matrix, repository, nil, true)
+
+    verify_preflight!(report, repository, head, matrix_path, scope.expected_keys)
+
+    ReleaseInputs.recheck!(report["checks"])
+
+    unless String.trim(QualificationReceipt.git!(checkout, ["rev-parse", "HEAD"])) == head and
+             String.trim(QualificationReceipt.git!(checkout, ["status", "--porcelain"])) == "",
+           do: raise("Source drifted during final preflight: #{repository}")
+
+    {repository,
+     %{
+       revision: head,
+       preflight_sha256: ReleaseInputs.file_digest!(Path.join(preflight, "host-preflight.json"))
+     }}
+  end
+
+  defp verify_preflight!(report, repository, head, matrix_path, expected_keys) do
+    unless report["status"] == "ready" and report["commit"] == head and
+             report["repository"] == repository and
+             report["expected_keys"] == expected_keys and
+             report["matrix_sha256"] == ReleaseInputs.file_digest!(matrix_path),
+           do: raise("Final preflight/source mismatch: #{repository}")
+  end
 end
 
 case System.argv() do
-  [evidence] -> MedEx.Build.EcosystemReport.write!(evidence)
-  _ -> raise "Usage: elixir build_support/ecosystem_report.exs PRIVATE_EVIDENCE"
+  [evidence] ->
+    MedEx.Build.EcosystemReport.write!(evidence)
+
+  _ ->
+    raise "Usage: elixir build_support/ecosystem_report.exs PRIVATE_EVIDENCE"
 end

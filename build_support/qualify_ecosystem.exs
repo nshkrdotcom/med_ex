@@ -427,15 +427,7 @@ defmodule MedEx.Build.EcosystemQC do
         :ok
 
       {:ok, previous} ->
-        if Path.basename(path) == "runner-options.json" do
-          old = JSON.decode!(previous)
-          current = JSON.decode!(bytes)
-          selection = ~w(all package)
-
-          unless old["mode"] == current["mode"] and
-                   Map.take(old["options"], selection) == Map.take(current["options"], selection),
-                 do: raise("Resume cannot replace the saved lane or package selection")
-        end
+        verify_plan_update!(Path.basename(path), previous, bytes)
 
         history = Path.join(config.evidence, "plan-history")
         File.mkdir_p!(history)
@@ -452,6 +444,18 @@ defmodule MedEx.Build.EcosystemQC do
         raise "Cannot retain qualification plan: #{inspect(reason)}"
     end
   end
+
+  defp verify_plan_update!("runner-options.json", previous, bytes) do
+    old = JSON.decode!(previous)
+    current = JSON.decode!(bytes)
+    selection = ~w(all package)
+
+    unless old["mode"] == current["mode"] and
+             Map.take(old["options"], selection) == Map.take(current["options"], selection),
+           do: raise("Resume cannot replace the saved lane or package selection")
+  end
+
+  defp verify_plan_update!(_, _, _), do: :ok
 
   defp freeze_input!(%{verify_only: true}, path, bytes) do
     unless File.read!(path) == bytes, do: raise("Frozen qualification input changed: #{path}")
@@ -788,15 +792,16 @@ defmodule MedEx.Build.EcosystemQC do
         "$turnserver" => config.opts[:turnserver] || ""
       }
 
-      args =
-        Enum.map(declaration["argv"], fn arg ->
-          Enum.reduce(replacements, arg, fn {key, value}, text ->
-            String.replace(text, key, value)
-          end)
-        end)
+      args = Enum.map(declaration["argv"], &replace_arguments(&1, replacements))
 
       {id, declaration["repository"], declaration["prerequisites"], args}
     end
+  end
+
+  defp replace_arguments(arg, replacements) do
+    Enum.reduce(replacements, arg, fn {key, value}, text ->
+      String.replace(text, key, value)
+    end)
   end
 
   defp persist_integrated_plan!(config, nodes) do
@@ -1022,22 +1027,23 @@ defmodule MedEx.Build.EcosystemQC do
     validate_native_inputs!(config, closure)
     verify = %{config | opts: Keyword.put(config.opts, :no_cache, false)}
 
-    closure
-    |> Enum.reject(&(elem(&1, 0) == final_id))
-    |> Enum.reduce(%{}, fn {id, repository, parents, args}, previous ->
-      checkout = Map.fetch!(config.repos, repository)
-      input = gate_input(verify, checkout, id, args, Map.take(previous, parents))
-      path = Path.join(config.evidence, id <> ".receipt.json")
-      outputs = gate_outputs(verify, checkout, id, log_path(config, id))
+    _verified =
+      closure
+      |> Enum.reject(&(elem(&1, 0) == final_id))
+      |> Enum.reduce(%{}, fn {id, repository, parents, args}, previous ->
+        checkout = Map.fetch!(config.repos, repository)
+        input = gate_input(verify, checkout, id, args, Map.take(previous, parents))
+        path = Path.join(config.evidence, id <> ".receipt.json")
+        outputs = gate_outputs(verify, checkout, id, log_path(config, id))
 
-      case reusable_gate(verify, id, path, input, outputs) do
-        {:ok, %{"cleanup" => "complete"}} ->
-          Map.put(previous, id, ReleaseInputs.file_digest!(path))
+        case reusable_gate(verify, id, path, input, outputs) do
+          {:ok, %{"cleanup" => "complete"}} ->
+            Map.put(previous, id, ReleaseInputs.file_digest!(path))
 
-        _ ->
-          raise "Final dependency is stale, partial or changed: #{id}"
-      end
-    end)
+          _ ->
+            raise "Final dependency is stale, partial or changed: #{id}"
+        end
+      end)
 
     :ok
   end
@@ -1362,40 +1368,43 @@ defmodule MedEx.Build.EcosystemQC do
     if declaration["leaf_entrypoint"] == "ops/qualification_leaf.sh" do
       result = Path.join([config.evidence, "leaves", id, "result.json"])
 
-      outputs =
-        try do
-          report = result |> File.read!() |> JSON.decode!()
-
-          unless report["schema"] == "medfabric.qualification_leaf.v1" and
-                   report["gate"] == id and report["status"] == "passed" and
-                   report["cleanup"] == "complete" and is_map(report["outputs"]) and
-                   map_size(report["outputs"]) > 0,
-                 do: raise("Invalid leaf proof")
-
-          attempt = report["attempt"]
-          paths = Map.keys(report["outputs"])
-
-          unless is_binary(attempt) and Path.type(attempt) == :absolute and
-                   Enum.all?(
-                     paths,
-                     &(Path.type(&1) == :absolute and
-                         String.starts_with?(&1, attempt <> "/"))
-                   ),
-                 do: raise("Invalid proof path")
-
-          required = Enum.map(declaration["required_leaf_outputs"], &Path.join(attempt, &1))
-          unless Enum.all?(required, &(&1 in paths)), do: raise("Missing mandatory leaf proof")
-          {:ok, actual} = Receipt.digests(Map.new(paths, &{&1, &1}))
-          unless actual == report["outputs"], do: raise("Changed leaf proof bytes")
-          paths
-        rescue
-          _ -> [result <> ".invalid-proof"]
-        end
-
-      [result | outputs]
+      [result | leaf_output_paths!(result, id, declaration["required_leaf_outputs"])]
     else
       []
     end
+  end
+
+  defp leaf_output_paths!(result, id, required_outputs) do
+    report = result |> File.read!() |> JSON.decode!()
+
+    verify_leaf_result!(report, id)
+
+    attempt = report["attempt"]
+    paths = Map.keys(report["outputs"])
+
+    unless is_binary(attempt) and Path.type(attempt) == :absolute and
+             Enum.all?(
+               paths,
+               &(Path.type(&1) == :absolute and
+                   String.starts_with?(&1, attempt <> "/"))
+             ),
+           do: raise("Invalid proof path")
+
+    required = Enum.map(required_outputs, &Path.join(attempt, &1))
+    unless Enum.all?(required, &(&1 in paths)), do: raise("Missing mandatory leaf proof")
+    {:ok, actual} = Receipt.digests(Map.new(paths, &{&1, &1}))
+    unless actual == report["outputs"], do: raise("Changed leaf proof bytes")
+    paths
+  rescue
+    _ -> [result <> ".invalid-proof"]
+  end
+
+  defp verify_leaf_result!(report, id) do
+    unless report["schema"] == "medfabric.qualification_leaf.v1" and
+             report["gate"] == id and report["status"] == "passed" and
+             report["cleanup"] == "complete" and is_map(report["outputs"]) and
+             map_size(report["outputs"]) > 0,
+           do: raise("Invalid leaf proof")
   end
 
   defp release_artifact_outputs(config) do
@@ -1543,54 +1552,7 @@ defmodule MedEx.Build.EcosystemQC do
              Enum.map(report["cases"], & &1["case"]) == cases,
            do: raise("Power-loss proof incomplete")
 
-    required =
-      for item <- report["cases"], reduce: [path] do
-        required ->
-          case_path = Path.join([directory, item["case"], "case.json"])
-          {:ok, digest} = Receipt.file_sha256(case_path)
-
-          unless item["report"] == item["case"] <> "/case.json" and digest == item["sha256"],
-            do: raise("Power-loss case identity changed")
-
-          detail = case_path |> File.read!() |> JSON.decode!()
-
-          unless detail["status"] == "passed" and detail["verdict"] == "PASS",
-            do: raise("Power-loss case failed")
-
-          root = Path.dirname(case_path)
-          sealed = Path.join(root, "unclean-data.qcow2")
-          {:ok, digest} = Receipt.file_sha256(sealed)
-
-          unless detail["unclean_data_snapshot"]["path"] == "unclean-data.qcow2" and
-                   detail["unclean_data_snapshot"]["sha256"] == digest,
-                 do: raise("Unclean disk proof changed")
-
-          snapshots =
-            for {name, hash} <- detail["snapshot_sha256"] do
-              unless Regex.match?(~r/\A[0-9]{8}\.mec4\z/, name),
-                do: raise("Invalid snapshot chunk name")
-
-              chunk = Path.join([root, "snapshot", "f1", name])
-              {:ok, ^hash} = Receipt.file_sha256(chunk)
-              chunk
-            end
-
-          logs =
-            for command <- detail["commands"],
-                key <- ~w(stdout stderr stdin_file),
-                name = command[key],
-                name do
-              unless Path.basename(name) == name, do: raise("Invalid case log path")
-              Path.join(root, name)
-            end
-
-          [
-            case_path,
-            sealed,
-            Path.join(root, "known-receipt.mej1"),
-            Path.join(root, "descriptor.mej1") | required ++ snapshots ++ logs
-          ]
-      end
+    required = [path | Enum.flat_map(report["cases"], &power_loss_case_paths!(directory, &1))]
 
     retained =
       Path.wildcard(Path.join(directory, "**/*"), match_dot: true)
@@ -1598,6 +1560,59 @@ defmodule MedEx.Build.EcosystemQC do
       |> Enum.reject(&(Path.basename(&1) in ~w(os-overlay.qcow2 owned-data.qcow2)))
 
     Enum.uniq(required ++ retained)
+  end
+
+  defp power_loss_case_paths!(directory, item) do
+    case_path = Path.join([directory, item["case"], "case.json"])
+    {:ok, digest} = Receipt.file_sha256(case_path)
+
+    unless item["report"] == item["case"] <> "/case.json" and digest == item["sha256"],
+      do: raise("Power-loss case identity changed")
+
+    detail = case_path |> File.read!() |> JSON.decode!()
+
+    unless detail["status"] == "passed" and detail["verdict"] == "PASS",
+      do: raise("Power-loss case failed")
+
+    root = Path.dirname(case_path)
+    {sealed, snapshots, logs} = verify_power_loss_outputs!(root, detail)
+
+    [
+      case_path,
+      sealed,
+      Path.join(root, "known-receipt.mej1"),
+      Path.join(root, "descriptor.mej1") | snapshots ++ logs
+    ]
+  end
+
+  defp verify_power_loss_outputs!(root, detail) do
+    sealed = Path.join(root, "unclean-data.qcow2")
+    {:ok, digest} = Receipt.file_sha256(sealed)
+
+    unless detail["unclean_data_snapshot"]["path"] == "unclean-data.qcow2" and
+             detail["unclean_data_snapshot"]["sha256"] == digest,
+           do: raise("Unclean disk proof changed")
+
+    snapshots =
+      for {name, hash} <- detail["snapshot_sha256"] do
+        unless Regex.match?(~r/\A[0-9]{8}\.mec4\z/, name),
+          do: raise("Invalid snapshot chunk name")
+
+        chunk = Path.join([root, "snapshot", "f1", name])
+        {:ok, ^hash} = Receipt.file_sha256(chunk)
+        chunk
+      end
+
+    logs =
+      for command <- detail["commands"],
+          key <- ~w(stdout stderr stdin_file),
+          name = command[key],
+          name do
+        unless Path.basename(name) == name, do: raise("Invalid case log path")
+        Path.join(root, name)
+      end
+
+    {sealed, snapshots, logs}
   end
 
   defp pointer_outputs(config, id, pattern) do

@@ -9,16 +9,7 @@ defmodule MedEx.Qualification.ReconnectDriver do
 
     checkout = opts |> Keyword.fetch!(:checkout) |> Path.expand()
     evidence = opts |> Keyword.fetch!(:evidence) |> Path.expand()
-    unless File.regular?(Path.join(checkout, "mix.exs")), do: raise("Missing target checkout")
-    revision = clean_revision!(checkout)
-    if File.exists?(evidence), do: raise("Benchmark evidence must be new")
-
-    if String.starts_with?(evidence <> "/", checkout <> "/"),
-      do: raise("Evidence must be outside the target checkout")
-
-    File.mkdir_p!(Path.dirname(evidence))
-    File.mkdir!(evidence)
-    File.chmod!(evidence, 0o700)
+    revision = prepare_target!(checkout, evidence)
     groups = opts[:groups] || "1671,7300"
     counts = groups |> String.split(",") |> Enum.map(&String.to_integer/1)
 
@@ -70,6 +61,20 @@ defmodule MedEx.Qualification.ReconnectDriver do
            do: raise("Benchmark source, helper or lock changed during the run")
 
     IO.puts("Reconnect evidence: " <> Path.join(evidence, "reconnect.json"))
+  end
+
+  defp prepare_target!(checkout, evidence) do
+    unless File.regular?(Path.join(checkout, "mix.exs")), do: raise("Missing target checkout")
+    revision = clean_revision!(checkout)
+    if File.exists?(evidence), do: raise("Benchmark evidence must be new")
+
+    if String.starts_with?(evidence <> "/", checkout <> "/"),
+      do: raise("Evidence must be outside the target checkout")
+
+    File.mkdir_p!(Path.dirname(evidence))
+    File.mkdir!(evidence)
+    File.chmod!(evidence, 0o700)
+    revision
   end
 
   defp command!(checkout, evidence, name, args, env) do
