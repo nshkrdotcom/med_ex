@@ -9,7 +9,7 @@ commands and precise scopes are documented in README. A focused standalone
 architecture rebuild is available as `build_support/check_architecture.sh`;
 consumer matrices use the already-built proof inventories from root quality
 and fail if they are absent. They do not repeat the ordinary source suites.
-Browser acquisition assets and their tests belong to Fabric.
+The SDK ships no browser assets; hosts own their browser integration and tests.
 
 Only `med_ex` is projected/prepared/tracked by Weld. `extensions/med_ex_opus` and
 `extensions/med_ex_rtc` use their own `mix.exs`, package inventory, locks and
@@ -47,8 +47,7 @@ Run equivalent declared checks for RTC, including actual independent receiver
 negotiation. Opus requires a real pinned libopus build and decode from the exact
 package, in addition to fixture-backed native protocol tests.
 
-Fabric selects development dependencies through `.mix_sources.json` only. Path
-sources declare current versions and API revision; Git refs are exact 40-character
-commits. Source lanes isolate lock/deps/build contexts and never mutate normal
-locks. Detached consumers use normal Hex requirements and exact qualified locks.
+Source lanes isolate lock/deps/build contexts and never mutate normal locks.
+Git source proof uses exact 40-character commits. Detached consumers use normal
+Hex requirements and exact qualified locks.
 See [release gates](releasing.md) before constructing any candidate.

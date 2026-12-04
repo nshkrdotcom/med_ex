@@ -60,13 +60,17 @@ interrupted artifact or a larger depth.
 
 Generic verified reads bind expected technical identity and root incarnation,
 verify immutable index bytes/stamp and hash the bounded bytes actually returned.
-Clinical manifest and actor authorization belong to the host before every read.
+Application-level manifest validation and actor authorization belong to the host
+before every read.
 A token does not survive root restart or prove resistance to a malicious local
 UID modifying files. The supported deployment is one trusted service root with
 real OS ownership, no simultaneous writable clone, and explicit host gates.
 
-Hashes detect exact byte changes relative to trusted prior identity; they do
-not authenticate hardware fidelity, calibration or patient association. Tests
-with simulated faults do not establish hardware power-loss behavior. Run the
+Hashes establish exact byte integrity relative to trusted prior identity; they
+do not establish physical source fidelity, calibration or correct
+application-level source attribution. Tests with simulated faults do not
+establish hardware power-loss behavior. The separate
+[disposable guest test](power_loss_qualification.md) interrupts guest RAM and
+page cache while the physical host and its storage remain powered. Run the
 real filesystem, installed artifact and named source qualification gates, and
 record unavailable gates as **NOT RUN**.

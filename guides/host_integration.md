@@ -1,10 +1,9 @@
 # Host integration
 
 Applications embedding MedEx must supply source authentication, root allocation,
-clinical and operational policy, authorization for durable effects and source
+application and operational policy, authorization for durable effects and source
 retention. MedEx supplies typed values, a pure progression planner, explicit
-staging and verification of the current file format. It requires neither Fabric
-nor an application callback framework.
+staging and verification of the current file format. It requires no host application framework.
 
 Before starting a source, call `StreamSpec.new` and pure `RecordingPlan.preflight`
 with actual profile bounds. Local values can exceed a transport's capacity; a

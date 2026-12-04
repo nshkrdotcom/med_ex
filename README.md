@@ -7,26 +7,41 @@
 <p align="center">
   <a href="https://github.com/nshkrdotcom/med_ex"><img src="https://img.shields.io/badge/GitHub-med__ex-345366" alt="GitHub source" /></a>
   <a href="https://github.com/nshkrdotcom/med_ex/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-458f8b" alt="MIT license" /></a>
+  <a href="https://hex.pm/packages/med_ex"><img src="https://img.shields.io/hexpm/v/med_ex" alt="med_ex Hex version" /></a>
+  <a href="https://hexdocs.pm/med_ex/"><img src="https://img.shields.io/badge/HexDocs-documentation-blue" alt="med_ex HexDocs documentation" /></a>
 </p>
 
-> **Release stability.** MedEx 0.6.0 combines revision-4 append storage with the
+**Measurements, Events & Devices**
+
+MedEx is a high-integrity Elixir SDK for waveform acquisition, measurement and
+status events, durable recording, verification and device integration. It
+preserves native source values and supplies typed technical contracts, clock
+alignment, device-control reconciliation and a fenced stream writer with
+independently verifiable journals and indexes. Hosts own source identity,
+authorization, exclusive filesystem ownership, event retention and domain
+interpretation. Independent optional packages provide Opus encoding and
+WebRTC/RTP transport.
+
+Originally developed for medical instrumentation, MedEx is used by
+[Med Fabric](https://github.com/nshkrdotcom/med_fabric), a reference host for
+clinical acquisition, review and observation delivery. The same primitives
+apply to industrial monitoring, scientific instrumentation, robotics, energy
+systems and other connected-device applications.
+
+> **Release stability.** The 0.6.0 candidate combines revision-4 append storage with the
 > revision-3 SDK receipt, wire, and ownership contracts into a stable architecture. Major
 > breaking changes to these core interfaces are expected to be significantly
 > less frequent going forward.
 
-MedEx 0.6.0 is an Elixir SDK for recording native waveform samples and
-representing measurements and device status without changing their source values.
-It provides typed contracts, a fenced stream writer and verification of immutable
-journals and indexes. Applications supply source identity, authorization,
-exclusive filesystem ownership and clinical interpretation.
-
 ## Packages
 
-| Package | Version | Build | Runtime purpose |
+The table describes the current source targets; Hex badges reflect registry versions.
+
+| Package | Target version | Build | Runtime purpose |
 |---|---|---|---|
-| med_ex | 0.6.0 | Weld package projection | Technical contracts and durable streams |
-| med_ex_opus | 0.4.0 | Direct Mix | Owner-bound Opus encoder |
-| med_ex_rtc | 0.3.2 | Direct Mix | Owner-bound WebRTC/RTP peer |
+| [med_ex](https://hex.pm/packages/med_ex) | 0.6.0 | Weld package projection | Technical contracts and durable streams |
+| [med_ex_opus](https://hex.pm/packages/med_ex_opus) | 0.4.0 | Direct Mix | Owner-bound Opus encoder |
+| [med_ex_rtc](https://hex.pm/packages/med_ex_rtc) | 0.3.2 | Direct Mix | Owner-bound WebRTC/RTP peer |
 
 The optional providers have no dependency on this base package or on each other.
 The base starts no recording or media service and contains no browser assets.
@@ -35,12 +50,12 @@ The base starts no recording or media service and contains no browser assets.
 def deps, do: [{:med_ex, "~> 0.6.0"}]
 ```
 
-Use Elixir `~> 1.20`. The source toolchain pins Elixir 1.20.5 and OTP 29.1.2
+Use Elixir `~> 1.20`. The source toolchain pins Elixir 1.20.5-otp-29, OTP 29.1.2 and Node 24.19.0
 in `.tool-versions`. SDK API revision 3 uses storage schema v4: bounded MEH4/MEC4
 append chunks, chunk-range segments and schema-4 indexes. MEX1 wire framing and
-nine-field receipt semantics remain unchanged. Fabric owns its
-acquisition protocol, including RPC encoding. See [Med Fabric](https://github.com/nshkrdotcom/med_fabric)
-for the reference host. RTC 0.3.2 separates peer authority
+nine-field receipt semantics remain unchanged. The integrating host owns its
+acquisition/control protocols, RPC encoding, source authentication and policy.
+RTC 0.3.2 separates peer authority
 from packet freshness.
 
 ## Recording
@@ -68,7 +83,8 @@ Successors reference exact sibling-fence chunk boundaries. Killing a caller, wai
 a file does not prove that an outstanding storage operation has stopped.
 
 The complete [standalone owner](https://github.com/nshkrdotcom/med_ex/blob/fd7f9d408022bdbaf04c5f01888b96d3c71e4df9/examples/standalone_owner/README.md)
-is shipped with the base package. It has one ordinary Hex dependency, no Fabric code,
+is shipped with the base package. It is an independent Mix consumer with one
+ordinary Hex dependency,
 multichannel recorded-input capture, event-only values, explicit timer ownership,
 pressure handling, unknown-outcome recovery and verified WAV export:
 
@@ -87,7 +103,9 @@ tools, not an additional production recorder or reader for earlier formats.
 
 Use fresh current namespaces. No historical reader, compatibility layer or
 automatic data reset exists. Software qualification, physical durability and
-clinical readiness are separate claims.
+suitability for a particular deployment are separate claims. A disposable
+[guest power-loss test](guides/power_loss_qualification.md) is not a physical
+host power-cut test.
 
 ## Guides
 
@@ -98,7 +116,7 @@ clinical readiness are separate claims.
 - [Source and package development](guides/source_development.md)
 - [Release gates](guides/releasing.md)
 - [Disposable VM power-loss qualification](guides/power_loss_qualification.md)
-- [Architecture](guides/architecture_and_roadmap.md)
+- [Architecture, runtime diagrams and release evolution](guides/architecture_and_roadmap.md)
 - [Current format](guides/current_format.md)
 - [Product scope](guides/product_horizon.md)
 
@@ -112,9 +130,9 @@ independently, then checks compiled ownership and public API boundaries.
 root; it never forwards that path into either provider. Blitz is source-only
 development tooling, excluded from the Weld package's dependencies and files.
 
-## Root command contract
+### Root command contract
 
-Both repositories expose the following source-development commands. They use
+The SDK source-development commands use
 released Blitz 0.6.0 with advisory CPU and memory admission based on the
 available host resources. No fixed project-worker cap or scheduler override
 is imposed by the workspace runner.
@@ -142,7 +160,7 @@ The root runner invokes native tasks without recursive aliases; startup tests
 exercise fetched-but-uncompiled dependencies and real Blitz failure propagation.
 A missing expected suite, empty BEAM set or incomplete Credo inventory fails.
 Cold PLTs can be slow; valid PLTs are not forcibly rebuilt. Root commands do not
-start PostgreSQL, HAPI, TURN, browsers, physical ENOSPC or long capture runs.
+provision native relay inputs or physical filesystem fault fixtures.
 
 These commands require the pinned toolchain and must be executed before release
 qualification can be claimed. The [release gates](guides/releasing.md) specify

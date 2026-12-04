@@ -7,6 +7,8 @@
 <p align="center">
   <a href="https://github.com/nshkrdotcom/med_ex/tree/main/extensions/med_ex_rtc"><img src="https://img.shields.io/badge/GitHub-med__ex__rtc-345366" alt="GitHub source" /></a>
   <a href="https://github.com/nshkrdotcom/med_ex/blob/main/extensions/med_ex_rtc/LICENSE"><img src="https://img.shields.io/badge/license-MIT-458f8b" alt="MIT license" /></a>
+  <a href="https://hex.pm/packages/med_ex_rtc"><img src="https://img.shields.io/hexpm/v/med_ex_rtc" alt="med_ex_rtc Hex version" /></a>
+  <a href="https://hexdocs.pm/med_ex_rtc/"><img src="https://img.shields.io/badge/HexDocs-documentation-blue" alt="med_ex_rtc HexDocs documentation" /></a>
 </p>
 
 > **Release stability.** `med_ex_rtc` 0.3.2 consolidates the owner-bound peer
@@ -101,12 +103,13 @@ lookup in the provider.
 
 Build tools, pkg-config and OpenSSL headers are needed for the ExWebRTC native
 DTLS/SRTP dependencies. ExWebRTC's transitive `ex_dtls`, `ex_libsrtp` and `shmex`
-NIFs load into the BEAM running `med_ex_rtc`. The base SDK, Opus Port, Exam and
-Handheld intended authoritative dependency closures contain no application-owned
+NIFs load into the BEAM running `med_ex_rtc`. The base SDK and the independent Opus Port package add no application-owned
 or third-party NIF extensions; OTP itself can use native implementations.
-Production `mf_preview` therefore runs in a separate OS BEAM with no clinical
-database or raw-record authority. The combined six-package `hex_smoke` example
-proves dependency resolution and installation, not safe production co-hosting.
+A separate OTP process or supervisor does not isolate a native VM failure.
+Hosts protecting authoritative recording or control from media failures must
+run this provider in a separate OS process/BEAM with appropriate privileges.
+Participation in monitoring does not confer access to authoritative storage.
+Combined package resolution proves installation, not safe production co-hosting.
 
 Run `mix test` for actual negotiation, receive-side RTP
 payload/sequence/timestamp checks, malformed input, owner/caller lifetimes,

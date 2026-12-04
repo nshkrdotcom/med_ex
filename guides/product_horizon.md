@@ -1,13 +1,16 @@
 # Product scope
 
-MedEx provides durable waveform recording and typed measurement/status contracts,
-with separate optional Opus and RTC packages. Hosts own event retention. Fabric
-uses these contracts for authorized
-examination acquisition and review: manual pulse, paired audio/ECG, PLX events
-and browser microphone capture.
+MedEx provides durable waveform recording and typed measurement and status
+contracts, with independent optional Opus and RTC packages. The SDK preserves
+source values and technical provenance and supplies explicit timing, recording,
+ownership, integrity and verification primitives without imposing an
+application-specific data model.
 
-Physical-device calibration, diagnostic interpretation, clinical readiness,
-browser offline durability, writable multi-node failover and additional storage
-backends are outside this release. These capabilities would require explicit
-ownership boundaries, implementation and qualification. Synthetic and reference
-sources qualify software behavior only.
+Hosts own source authentication, domain interpretation, event retention,
+acquisition protocols, authorization, device integration and source buffering.
+
+Physical-device calibration, application-specific interpretation, writable
+multi-node failover and additional storage backends are outside the current
+scope. Synthetic and reference sources qualify software behavior only. Physical
+source fidelity and suitability for a particular deployment require separate
+evidence.

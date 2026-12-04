@@ -1,8 +1,7 @@
 # Standalone owner with installed MedEx
 
 This example records stereo PCM, persists a separate sparse event and exports
-verified WAV segments using only MedEx. Copy the complete directory outside both
-SDK and Fabric repositories. Resolve
+verified WAV segments using only MedEx. Copy the complete directory to an independent external Mix project. Resolve
 `med_ex ~> 0.6.0` against the exact authenticated candidate registry (or the
 qualified official artifact), retain the genuine generated lock, then run:
 
@@ -57,5 +56,4 @@ has proved they are unreachable; the example never deletes recording evidence. R
 replacement cases run in child BEAM processes, while safe-release tests retain
 the real guardian and OS lock. These tests must run from the
 external Mix directory against installed artifact bytes; a source-tree run alone
-is not installed-artifact evidence. No Fabric, Phoenix, database, codec or RTC
-package is involved.
+is not installed-artifact evidence. No host application framework, database, codec or RTC provider is required.

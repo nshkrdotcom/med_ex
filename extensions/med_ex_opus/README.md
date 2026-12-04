@@ -7,6 +7,8 @@
 <p align="center">
   <a href="https://github.com/nshkrdotcom/med_ex/tree/main/extensions/med_ex_opus"><img src="https://img.shields.io/badge/GitHub-med__ex__opus-345366" alt="GitHub source" /></a>
   <a href="https://github.com/nshkrdotcom/med_ex/blob/main/extensions/med_ex_opus/LICENSE"><img src="https://img.shields.io/badge/license-MIT-458f8b" alt="MIT license" /></a>
+  <a href="https://hex.pm/packages/med_ex_opus"><img src="https://img.shields.io/hexpm/v/med_ex_opus" alt="med_ex_opus Hex version" /></a>
+  <a href="https://hexdocs.pm/med_ex_opus/"><img src="https://img.shields.io/badge/HexDocs-documentation-blue" alt="med_ex_opus HexDocs documentation" /></a>
 </p>
 
 `med_ex_opus` encodes mono PCM into Opus for applications that own their media
@@ -14,6 +16,9 @@ pipeline. It uses a native Port and pinned libopus, and requires Elixir
 `~> 1.20` and `elixir_make`. It does not depend on `med_ex`, `med_ex_rtc`,
 Phoenix or a host registry. Add `{:med_ex_opus, "~> 0.4.0"}` to the host's
 dependencies. Build from `extensions/med_ex_opus` when working from source.
+
+The 0.4.0 release archive remains immutable. This source README does not
+authorize rebuilding or republishing different bytes under that version.
 
 ## One encoder, one owner
 

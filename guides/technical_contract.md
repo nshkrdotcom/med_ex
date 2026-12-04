@@ -2,8 +2,8 @@
 
 This contract defines the supported MedEx 0.6.0 host APIs and their technical
 limits. The public package combines the private `med_core` functional core and
-`med_capture` effect layer with Weld. It runs on OTP without Fabric, network
-transport, Phoenix, PostgreSQL, native media or clinical composition. `Contract.api_revision/0` returns 3. The complete supported-function
+`med_capture` effect layer with Weld. It runs on OTP without a host application framework, network transport,
+database service or native media provider. `Contract.api_revision/0` returns 3. The complete supported-function
 inventory is `build_support/public_api.exs`; exported internal implementation
 seams are not supported host APIs or a storage plugin system.
 
@@ -37,7 +37,7 @@ uncertainty_ticks}`. Exact decimal mantissa/exponent, missing values, raw bytes
 or an explicitly identified digest, source record identity and provenance are
 preserved. A digest attests that value; the host retains retrievable source bytes
 when its evidence policy needs them. Typed status/events do not establish a
-waveform boundary or clinical meaning.
+waveform boundary or application-specific meaning.
 
 `Serialization` supports canonical byte and map parsing for descriptors,
 segments, measurements, statuses, spans, gaps and indexes. `Receipt.parse/1`
@@ -59,7 +59,7 @@ The current byte-level specification and independent golden fixtures are in
 Storage uses non-generation MEH4 chunk preambles and 116-byte MEC4 envelopes with
 revision-4 hash domains, `medex.journal.v4` metadata and schema-4 indexes. Only
 these current storage schemas are read.
-There is no SDK control-wire codec. Fabric owns its own protocol revision.
+There is no SDK control-wire codec. Hosts own their acquisition and control protocols.
 
 ## Three distinct public outcomes
 
@@ -251,7 +251,7 @@ expected map contains exactly root_owner,
 index_digest, stream_id, source_epoch, descriptor_ref, fence and journal_id. It
 checks actual immutable index bytes/digest and provenance. The returned
 `VerifiedIndex` holds index identity, stamp/root token and segment lookup, with
-no clinical manifest. Each segment has exactly `fence`, `chunk`, `record_offset`,
+no application-specific manifest. Each segment has exactly `fence`, `chunk`, `record_offset`,
 `payload_offset`, `byte_size`, `sha256`, `first_sample`, `end_sample`,
 `first_sequence`, `next_sequence`, `descriptor_ref`, `config_epoch`.
 `read_verified_segment/3` rechecks provenance, resolves the validated sibling
