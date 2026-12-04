@@ -112,9 +112,11 @@ File.write!(output, File.read!(manifest))
         fixture_python = "import os,json\nwith open(os.environ['MED_RESUME_FIXTURE_CALLS'],'a') as f:f.write(json.dumps({'child':__file__})+'\\n')\n"
         for path in ["qualification/check_ordering_model.py", "qualification/generate_vectors.py",
                      "build_support/release_launcher_test.py", "build_support/host_inputs_test.py",
-                     "build_support/stage_srtp_payload_test.py", "build_support/release_resume_test.py"]:
+                     "build_support/stage_srtp_payload_test.py"]:
             (self.sdk / path).write_text(fixture_python)
-        (qualification / "test_fixture.py").write_text("import unittest\nclass T(unittest.TestCase):\n def test_dispatch_fixture(self):self.assertTrue(True)\n")
+        fixture_test = "import unittest\nclass T(unittest.TestCase):\n def test_dispatch_fixture(self):self.assertTrue(True)\n"
+        (qualification / "test_fixture.py").write_text(fixture_test)
+        (self.sdk / "build_support/release_resume_test.py").write_text(fixture_python + fixture_test)
         (qualification / "golden_vectors_test.mjs").write_text("import test from 'node:test';test('dispatch fixture',()=>{});\n")
         installed = r'''#!/usr/bin/env python3
 import json,os,sys
