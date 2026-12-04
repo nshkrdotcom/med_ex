@@ -58,6 +58,21 @@ defmodule MedEx.StorageV4Test do
            }) == expected
   end
 
+  test "a valid record checksum cannot admit noncanonical metadata", f do
+    {:ok, writer} = F.start(f)
+    {:ok, receipt} = StreamWriter.receipt(writer, "f1", 1_000)
+    F.retire(writer)
+
+    metadata = ~s( {"type":"gap"})
+    previous = Base.decode16!(receipt.journal_digest, case: :lower)
+    header = <<"MEC4", byte_size(metadata)::32, 0::32, 2::64, previous::binary>>
+    check = :crypto.hash(:sha256, ["medex.chunk.header.v4", 0, header])
+    digest = :crypto.hash(:sha256, ["medex.chunk.record.v4", 0, header, check, metadata])
+    File.write!(Path.join(f.dir, "00000001.mec4"), [header, check, metadata, digest], [:append])
+
+    assert {:error, :invalid_mej1} = F.recover(f, known_receipt: receipt)
+  end
+
   test "real-descriptor chunks, rollover and durable conflict recover independently", f do
     {:ok, spec} = descriptor()
 

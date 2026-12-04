@@ -265,7 +265,6 @@ defmodule MedEx.Storage.Journal do
                  payload
                ]) == digest,
              {:ok, record} <- CanonicalJSON.decode(metadata),
-             true <- Serialization.bytes(record) == metadata,
              true <-
                (record["type"] == "group" and payload_len > 0) or
                  (record["type"] != "group" and payload_len == 0),
