@@ -7,7 +7,7 @@ defmodule MedEx.CurrentFormatGoldenTest do
 
   test "same independent pinned bytes are consumed by Elixir, Python and JavaScript" do
     manifest = File.read!(Path.join(@dir, "golden_vectors.json")) |> JSON.decode!()
-    assert manifest["schema"] == "medex.current_golden.v3"
+    assert manifest["schema"] == "medex.current_golden.v4"
 
     for {file, expected} <- manifest["files"] do
       bytes = File.read!(Path.join([@dir, "golden", file]))
@@ -37,6 +37,51 @@ defmodule MedEx.CurrentFormatGoldenTest do
     wav = File.read!(Path.join([@dir, "golden", "odd-s24.wav"]))
     assert {:ok, header, <<0>>} = Wav.header(:s24le, 1, 250, 3)
     assert wav == header <> <<0, 1, 128, 0>>
+  end
+
+  test "v4 segment shape and bounded predecessor are a candidate-breaking host API" do
+    vector = File.read!(Path.join([@dir, "golden", "worked-group-v4.json"])) |> JSON.decode!()
+    assert {:ok, segment} = Serialization.segment_ref(vector["segment"])
+    assert segment.payload_offset == 1888 and segment.record_offset == 1024
+    assert segment.fence == "f_vec_01" and segment.chunk == 1
+
+    assert Enum.sort(Map.keys(Map.from_struct(segment))) ==
+             Enum.sort([
+               :fence,
+               :chunk,
+               :record_offset,
+               :payload_offset,
+               :byte_size,
+               :sha256,
+               :first_sample,
+               :end_sample,
+               :first_sequence,
+               :next_sequence,
+               :descriptor_ref,
+               :config_epoch
+             ])
+
+    refute Map.has_key?(vector["metadata"], "payload_offset")
+    refute Map.has_key?(vector["metadata"], "record_offset")
+    assert MedEx.Contract.api_revision() == 3
+
+    for offset <- [-1, segment.record_offset + 84, 16_777_216] do
+      assert {:error, :invalid_segment} =
+               MedEx.SegmentRef.validate(%{segment | payload_offset: offset})
+    end
+
+    for fence <- [".", "..", "outside/path", "outside\\path", <<"bad", 0>>] do
+      assert {:error, :invalid_segment} = MedEx.SegmentRef.validate(%{segment | fence: fence})
+    end
+
+    [path] = Path.wildcard(Path.join([@dir, "golden", "terminal-v4", "*.index.mej1"]))
+    assert {:ok, index} = path |> File.read!() |> Serialization.stream_index()
+    assert index.schema_version == 4
+    old = Serialization.to_map(index) |> Map.put("schema_version", "3")
+    assert {:error, :invalid_stream_index} = Serialization.stream_index(old)
+
+    assert {:error, :invalid_predecessor} =
+             Serialization.predecessor(%{"prefix" => "obsolete", "size" => "1", "receipt" => %{}})
   end
 
   test "decode refuses 17 containers before JSON allocation" do

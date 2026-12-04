@@ -1,5 +1,8 @@
 defmodule MedEx.RecordingLimits do
-  @moduledoc "Structural recording budgets and optional narrower host admission policy. No SDK clock policy."
+  @moduledoc """
+  Structural recording budgets and optional narrower host admission policy.
+  No SDK clock policy.
+  """
   defstruct pending_bytes: 262_144,
             pending_frames: 16,
             max_frame_payload_bytes: 65_536,
@@ -10,11 +13,12 @@ defmodule MedEx.RecordingLimits do
             generations: 100_000,
             journal_bytes: 268_435_456,
             index_bytes: 268_435_456,
-            predecessor_depth: 32
+            predecessor_depth: 32,
+            chunk_bytes: 16_777_216
 
   @type t :: %__MODULE__{}
   @max_record 65_424
-  @envelope_bytes 112
+  @envelope_bytes 116
 
   def defaults, do: %__MODULE__{}
   def maximum, do: %{defaults() | pending_frames: 64}
@@ -57,18 +61,47 @@ defmodule MedEx.RecordingLimits do
     digest = String.duplicate("f", 64)
 
     max(
-      encoded_record_bytes(%{type: "terminal", status: "interrupted", reason: id}),
       encoded_record_bytes(%{
+        schema: "medex.journal.v4",
+        type: "terminal",
+        status: "interrupted",
+        reason: id
+      }),
+      encoded_record_bytes(%{
+        schema: "medex.journal.v4",
         type: "terminal",
         status: "failed",
         reason: "duplicate_conflict",
         conflict: %{family: "frame", id: id, attempted: digest, stored: digest}
       })
-    )
+    ) + preamble_reserve_bytes()
+  end
+
+  def preamble_bytes(fence, journal_id, stream_id),
+    do:
+      160 +
+        byte_size(
+          MedEx.Serialization.bytes(%{
+            fence: fence,
+            journal_id: journal_id,
+            stream_id: stream_id
+          })
+        )
+
+  def preamble_reserve_bytes do
+    escaped = String.duplicate(<<0>>, 256)
+    preamble_bytes(escaped, escaped, escaped)
   end
 
   @doc false
   def admit(%__MODULE__{} = limits, usage, pending, cursor, reserve) do
+    roll =
+      if pending.commits > 0 and
+           Map.get(usage, :chunk_offset, 0) + pending.encoded_bytes + pending.bytes >
+             limits.chunk_bytes,
+         do: Map.get(usage, :preamble_bytes, preamble_reserve_bytes()),
+         else: 0
+
     cond do
       duration_exceeded?(limits.duration_seconds, cursor) ->
         {:error, :duration_limit}
@@ -85,7 +118,7 @@ defmodule MedEx.RecordingLimits do
       usage.aggregate_generations + pending.commits + reserve.generations > limits.generations ->
         {:error, :journal_limit}
 
-      usage.journal_bytes + pending.encoded_bytes + reserve.bytes > limits.journal_bytes ->
+      usage.journal_bytes + pending.encoded_bytes + roll + reserve.bytes > limits.journal_bytes ->
         {:error, :journal_limit}
 
       usage.index_bytes + pending.index_bytes + reserve.index_bytes > limits.index_bytes ->

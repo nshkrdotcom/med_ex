@@ -13,6 +13,7 @@ defmodule MedEx.StreamWriter do
     ContractRules,
     Receipt,
     RecordingLimits,
+    RecordingPlan,
     Serialization,
     Staged,
     StreamCursor
@@ -20,41 +21,17 @@ defmodule MedEx.StreamWriter do
 
   alias MedEx.Storage.{File, Preflight, Records, RecoveredPrefix, Transfer, Usage}
 
-  @options [
-    :owner,
-    :fence,
-    :stream,
-    :artifact_dir,
-    :limits,
-    :predecessor,
-    :root_owner,
-    :terminal_only,
-    :admit_by,
-    :wait_until
-  ]
-
-  @doc "Pure composition validation; no process, ownership query or filesystem allocation."
-  def preflight(opts) when is_list(opts) do
-    if Keyword.keyword?(opts) and length(opts) == length(Enum.uniq_by(opts, &elem(&1, 0))) and
-         Enum.all?(Keyword.keys(opts), &(&1 in @options)),
-       do: Preflight.run(opts),
-       else: {:error, :invalid_options}
-  end
-
-  def preflight(_), do: {:error, :invalid_options}
   def start_link(opts), do: start_link_internal(opts, File, nil)
 
   @doc false
   def start_link_internal(opts, storage, hook) when is_list(opts) do
-    with true <-
-           Keyword.keyword?(opts) and length(opts) == length(Enum.uniq_by(opts, &elem(&1, 0))) and
-             Enum.all?(Keyword.keys(opts), &(&1 in @options)),
+    with true <- RecordingPlan.valid_options?(opts),
          {:ok, deadline} <- effect_options(Keyword.take(opts, [:admit_by, :wait_until])),
          true <- now() < deadline.admit_by,
          true <-
            local_owner?(opts[:owner]) and local_owner?(opts[:root_owner]) and
              is_binary(opts[:artifact_dir]),
-         {:ok, plan} <- preflight(opts),
+         {:ok, plan} <- Preflight.run(opts),
          {:ok, pid} <- GenServer.start_link(__MODULE__, {opts, storage, hook, plan, self()}) do
       case submitted(pid, opts[:fence], :open, Map.put(deadline, :kind, :effect)) do
         {:ok, _receipt} -> {:ok, pid}
@@ -92,6 +69,18 @@ defmodule MedEx.StreamWriter do
   end
 
   def retire(_, _, _), do: {:error, :invalid_call}
+
+  @doc "Retire after admitted I/O and return the exact continuously verified durable view."
+  def retire_with_prefix(pid, fence, timeout)
+      when is_pid(pid) and is_integer(timeout) and timeout > 0 do
+    GenServer.call(pid, {fence, :retire_with_prefix}, timeout)
+  catch
+    :exit, reason ->
+      MedEx.Storage.report_failure(:exit, reason, __STACKTRACE__)
+      {:error, {:unknown, :retirement_unavailable}}
+  end
+
+  def retire_with_prefix(_, _, _), do: {:error, :invalid_call}
 
   defp local_call(pid, fence, request, timeout, kind)
        when is_pid(pid) and is_integer(timeout) and timeout > 0 do
@@ -224,6 +213,16 @@ defmodule MedEx.StreamWriter do
 
   def handle_call({fence, _}, _, s) when fence != s.fence, do: {:reply, {:error, :stale_fence}, s}
 
+  def handle_call({_, :retire_with_prefix}, _, %{lifecycle: :live, storage: File} = s) do
+    case safely(fn -> File.retire_with_prefix(s.adapter) end) do
+      {:ok, prefix} -> {:stop, :normal, {:ok, prefix}, %{s | adapter: nil}}
+      error -> {:stop, :normal, error, s}
+    end
+  end
+
+  def handle_call({_, :retire_with_prefix}, _, s),
+    do: {:reply, {:error, :not_live}, s}
+
   def handle_call({_, :retire}, _, s) do
     case close_adapter(s) do
       {:ok, next} -> {:stop, :normal, :ok, next}
@@ -266,10 +265,10 @@ defmodule MedEx.StreamWriter do
 
   def handle_call(_, _, s), do: {:reply, {:error, :invalid_operation}, s}
 
-  defp adopt_open(s, %Transfer{handle: handle, result: result}) do
+  defp adopt_open(s, %Transfer{handle: handle} = transfer) do
     adopted = %{s | adapter: handle}
 
-    with {:ok, raw} <- result,
+    with {:ok, raw} <- Map.get(transfer, :result),
          {:ok, receipt} <- Receipt.parse(raw),
          :ok <-
            Receipt.validate_identity(receipt, %{
@@ -279,7 +278,8 @@ defmodule MedEx.StreamWriter do
              fence: s.fence
            }),
          :ok <- initial_prefix(receipt, s.opts[:predecessor]),
-         %Usage{} = usage <- safely(fn -> s.storage.usage(handle) end) do
+         %Usage{} = usage <- safely(fn -> s.storage.usage(handle) end),
+         true <- Usage.valid?(usage) do
       next = %{
         adopted
         | durable: receipt,
@@ -292,7 +292,10 @@ defmodule MedEx.StreamWriter do
           }
       }
 
-      {:reply, {:ok, receipt}, next}
+      # A resumed open may carry a complete recovered index and prepared view.
+      # Storage now owns the adopted view; startup inputs must not retain a
+      # second history snapshot for the rest of the writer's lifetime.
+      {:reply, {:ok, receipt}, Map.drop(next, [:opts, :hook, :starter])}
     else
       _ -> {:stop, :normal, {:error, {:unknown, :invalid_storage_open}}, adopted}
     end
@@ -445,7 +448,9 @@ defmodule MedEx.StreamWriter do
     do: {:reply, {:error, :profile_message_limit}, s}
 
   defp admit_stage(s, group, cursor) do
-    case RecordingLimits.admit(s.limits, s.usage, Records.pending_usage(group), cursor, s.reserve) do
+    pending = Records.pending_usage(group)
+
+    case RecordingLimits.admit(s.limits, s.usage, pending, cursor, s.reserve) do
       :ok ->
         next = %{
           s
@@ -558,7 +563,8 @@ defmodule MedEx.StreamWriter do
       {:ok, raw, adopted} ->
         with {:ok, receipt} <- Receipt.parse(raw),
              :ok <- Receipt.committed_successor(s.durable, receipt, s.cursor),
-             %Usage{} = usage <- safely(fn -> adopted.storage.usage(adopted.adapter) end) do
+             %Usage{} = usage <- safely(fn -> adopted.storage.usage(adopted.adapter) end),
+             true <- Usage.valid?(usage) do
           next = reset_stage(%{adopted | durable: receipt, usage: usage})
           {:reply, {:ok, receipt}, next}
         else
@@ -584,7 +590,7 @@ defmodule MedEx.StreamWriter do
 
   defp seal(s, status, reason) do
     case transfer(s, fn -> s.storage.seal(s.adapter, status, reason, s.effect_admit_by) end) do
-      {:ok, %Closed{} = closed, adopted} ->
+      {:ok, closed, adopted} ->
         accept_terminal(s, adopted, closed, status, reason)
 
       {:error, {:not_committed, _} = failure, adopted} ->
@@ -592,24 +598,22 @@ defmodule MedEx.StreamWriter do
 
       {:error, failure, adopted} ->
         {:stop, :normal, {:error, failure}, adopted}
-
-      _ ->
-        {:stop, :normal, {:error, {:unknown, :invalid_storage_terminal}}, s}
     end
   end
 
   defp accept_terminal(s, adopted, closed, status, reason) do
     expected_reason = if is_map(reason), do: "duplicate_conflict", else: reason
 
-    with true <- map_size(closed) == 4 and closed.status == status,
-         true <- closed.reason == expected_reason,
-         {:ok, receipt} <- Receipt.parse(closed.receipt),
-         true <- receipt == closed.receipt,
-         :ok <- Receipt.committed_successor(s.durable, closed.receipt, s.cursor),
+    with %Closed{status: ^status, reason: ^expected_reason, receipt: raw} <- closed,
+         true <- map_size(closed) == 4,
+         {:ok, receipt} <- Receipt.parse(raw),
+         true <- receipt == raw,
+         :ok <- Receipt.committed_successor(s.durable, receipt, s.cursor),
          %Usage{} = usage <- safely(fn -> adopted.storage.usage(adopted.adapter) end),
+         true <- Usage.valid?(usage),
          {:ok, next} <- close_adapter(adopted) do
       {:reply, {:ok, closed},
-       %{next | durable: closed.receipt, closed: closed, usage: usage, lifecycle: :closed}}
+       %{next | durable: receipt, closed: closed, usage: usage, lifecycle: :closed}}
     else
       _ -> {:stop, :normal, {:error, {:unknown, :invalid_storage_terminal}}, adopted}
     end

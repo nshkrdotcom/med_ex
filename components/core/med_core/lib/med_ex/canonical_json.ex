@@ -4,7 +4,7 @@ defmodule MedEx.CanonicalJSON do
   @max_array_entries 100_000
 
   @spec encode(value()) :: binary()
-  def encode(value), do: value |> emit() |> IO.iodata_to_binary()
+  def encode(value), do: emit(value, <<>>)
 
   @doc "Accept only exact canonical bytes. Re-encoding also rejects duplicate keys."
   def decode(bytes) when is_binary(bytes) and byte_size(bytes) <= 268_435_456 do
@@ -55,35 +55,87 @@ defmodule MedEx.CanonicalJSON do
   defp bounded_containers?(<<_, rest::binary>>, stack, quoted, false),
     do: bounded_containers?(rest, stack, quoted, false)
 
-  defp emit(nil), do: "null"
-  defp emit(true), do: "true"
-  defp emit(false), do: "false"
+  defp emit(nil, acc), do: <<acc::binary, "null">>
+  defp emit(true, acc), do: <<acc::binary, "true">>
+  defp emit(false, acc), do: <<acc::binary, "false">>
+  defp emit("", acc), do: <<acc::binary, "\"\"">>
 
-  defp emit(value) when is_binary(value) do
+  defp emit(value, acc) when is_binary(value) do
     unless String.valid?(value), do: raise(ArgumentError, "invalid UTF-8")
-    [34, for(<<cp::utf8 <- value>>, do: escape(cp)), 34]
+    acc = escape_bytes(value, value, 0, 0, <<acc::binary, 34>>)
+    <<acc::binary, 34>>
   end
 
-  defp emit(value) when is_list(value), do: [91, join(Enum.map(value, &emit/1)), 93]
+  defp emit([], acc), do: <<acc::binary, "[]">>
 
-  defp emit(value) when is_map(value) and not is_struct(value) do
-    fields =
-      value
-      |> Enum.sort_by(&elem(&1, 0))
-      |> Enum.map(fn {key, item} ->
-        unless is_binary(key) and Regex.match?(~r/\A[A-Za-z0-9_.:-]+\z/, key),
-          do: raise(ArgumentError, "MEJ1 object keys must be ASCII identifiers")
-
-        [emit(key), 58, emit(item)]
-      end)
-
-    [123, join(fields), 125]
+  defp emit([head | tail], acc) do
+    emit_tail(tail, emit(head, <<acc::binary, 91>>))
   end
 
-  defp emit(_),
+  defp emit(value, acc) when is_map(value) and not is_struct(value) do
+    case :lists.keysort(1, Map.to_list(value)) do
+      [] ->
+        <<acc::binary, "{}">>
+
+      [{key, item} | rest] ->
+        emit_fields(rest, emit_field(key, item, <<acc::binary, 123>>))
+    end
+  end
+
+  defp emit(_, _),
     do: raise(ArgumentError, "MEJ1 accepts strings, booleans, null, arrays and objects")
 
-  defp join(values), do: Enum.intersperse(values, 44)
+  defp emit_tail([], acc), do: <<acc::binary, 93>>
+  defp emit_tail(["" | tail], acc), do: emit_tail(tail, <<acc::binary, ",\"\"">>)
+  defp emit_tail([head | tail], acc), do: emit_tail(tail, emit(head, <<acc::binary, 44>>))
+
+  defp emit_fields([], acc), do: <<acc::binary, 125>>
+
+  defp emit_fields([{key, item} | rest], acc),
+    do: emit_fields(rest, emit_field(key, item, <<acc::binary, 44>>))
+
+  defp emit_field(key, item, acc) do
+    unless valid_key?(key),
+      do: raise(ArgumentError, "MEJ1 object keys must be ASCII identifiers")
+
+    emit(item, <<acc::binary, 34, key::binary, "\":">>)
+  end
+
+  defp valid_key?(<<c, rest::binary>>)
+       when c in ?A..?Z or c in ?a..?z or c in ?0..?9 or c in [?_, ?., ?:, ?-],
+       do: valid_key_rest?(rest)
+
+  defp valid_key?(_), do: false
+
+  defp valid_key_rest?(<<>>), do: true
+
+  defp valid_key_rest?(<<c, rest::binary>>)
+       when c in ?A..?Z or c in ?a..?z or c in ?0..?9 or c in [?_, ?., ?:, ?-],
+       do: valid_key_rest?(rest)
+
+  defp valid_key_rest?(_), do: false
+
+  defp escape_bytes(<<>>, orig, 0, _len, acc), do: <<acc::binary, orig::binary>>
+  defp escape_bytes(<<>>, _orig, _start, 0, acc), do: acc
+
+  defp escape_bytes(<<>>, orig, start, len, acc),
+    do: <<acc::binary, binary_part(orig, start, len)::binary>>
+
+  defp escape_bytes(<<b, rest::binary>>, orig, start, len, acc)
+       when b < 32 or b == 34 or b == 92 do
+    acc =
+      if len == 0 do
+        <<acc::binary, escape(b)::binary>>
+      else
+        <<acc::binary, binary_part(orig, start, len)::binary, escape(b)::binary>>
+      end
+
+    escape_bytes(rest, orig, start + len + 1, 0, acc)
+  end
+
+  defp escape_bytes(<<_, rest::binary>>, orig, start, len, acc),
+    do: escape_bytes(rest, orig, start, len + 1, acc)
+
   defp escape(34), do: "\\\""
   defp escape(92), do: "\\\\"
   defp escape(8), do: "\\b"
@@ -92,8 +144,8 @@ defmodule MedEx.CanonicalJSON do
   defp escape(13), do: "\\r"
   defp escape(9), do: "\\t"
 
-  defp escape(cp) when cp < 32,
-    do: "\\u" <> String.pad_leading(Integer.to_string(cp, 16) |> String.downcase(), 4, "0")
-
-  defp escape(cp), do: <<cp::utf8>>
+  for cp <- 0..31, cp not in [8, 9, 10, 12, 13] do
+    hex = "\\u" <> String.pad_leading(String.downcase(Integer.to_string(cp, 16)), 4, "0")
+    defp escape(unquote(cp)), do: unquote(hex)
+  end
 end

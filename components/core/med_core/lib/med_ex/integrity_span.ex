@@ -2,8 +2,9 @@ defmodule MedEx.IntegritySpan do
   @moduledoc "A source fact over a half-open sample range OR a nonempty set of event IDs."
   alias MedEx.ContractRules, as: R
   @enforce_keys [:stream_id, :source_epoch, :code, :source]
-  defstruct @enforce_keys ++
-              [first_sample: nil, end_sample: nil, event_ids: [], record_refs: [], context: %{}]
+  @defaults [first_sample: nil, end_sample: nil, event_ids: [], record_refs: [], context: %{}]
+  @fields @enforce_keys ++ Keyword.keys(@defaults)
+  defstruct @enforce_keys ++ @defaults
 
   @type t :: %__MODULE__{
           stream_id: String.t(),
@@ -16,9 +17,9 @@ defmodule MedEx.IntegritySpan do
           record_refs: [String.t()],
           context: map()
         }
-  @field_count length(@enforce_keys) + 6
+  @field_count length(@fields) + 1
   def validate(%__MODULE__{} = s) when map_size(s) == @field_count do
-    valid = valid_subject?(s) and valid_metadata?(s)
+    valid = Enum.all?(@fields, &Map.has_key?(s, &1)) and valid_subject?(s) and valid_metadata?(s)
 
     if valid, do: :ok, else: {:error, :invalid_integrity_span}
   end

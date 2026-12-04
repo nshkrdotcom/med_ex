@@ -144,7 +144,10 @@ defmodule MedEx.Serialization do
 
   def segment_ref(map) do
     segment = %SegmentRef{
-      key: map["key"],
+      fence: map["fence"],
+      chunk: integer!(map["chunk"]),
+      record_offset: integer!(map["record_offset"]),
+      payload_offset: integer!(map["payload_offset"]),
       sha256: map["sha256"],
       descriptor_ref: map["descriptor_ref"],
       byte_size: integer!(map["byte_size"]),
@@ -386,14 +389,31 @@ defmodule MedEx.Serialization do
   @doc false
   def predecessor(nil), do: {:ok, nil}
 
-  def predecessor(%{"prefix" => key, "size" => raw_size, "receipt" => raw} = value)
-      when map_size(value) == 3 do
-    with {:ok, size} <- parse_uint64(raw_size),
-         true <- size > 0 and size <= MedEx.RecordingLimits.maximum().journal_bytes,
-         <<hex::binary-size(64), ".prefix">> <- key,
-         true <- MedEx.ContractRules.digest?(hex),
-         {:ok, receipt} <- MedEx.Receipt.parse(raw) do
-      {:ok, %{prefix: key, size: size, receipt: receipt}}
+  def predecessor(
+        %{
+          "fence" => fence,
+          "journal_id" => journal_id,
+          "chunk" => raw_chunk,
+          "end_offset" => raw_offset,
+          "receipt" => raw
+        } = value
+      )
+      when map_size(value) == 5 do
+    with true <- MedEx.ContractRules.path_id?(fence) and MedEx.ContractRules.id?(journal_id),
+         {:ok, chunk} <- parse_uint64(raw_chunk),
+         true <- chunk in 1..99_999_999,
+         {:ok, offset} <- parse_uint64(raw_offset),
+         true <- offset in 1..16_777_216,
+         {:ok, receipt} <- MedEx.Receipt.parse(raw),
+         true <- receipt.fence == fence and receipt.journal_id == journal_id do
+      {:ok,
+       %{
+         fence: fence,
+         journal_id: journal_id,
+         chunk: chunk,
+         end_offset: offset,
+         receipt: receipt
+       }}
     else
       _ -> {:error, :invalid_predecessor}
     end

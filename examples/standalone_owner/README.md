@@ -1,9 +1,8 @@
 # Standalone owner with installed MedEx
 
 This example records stereo PCM, persists a separate sparse event and exports
-verified WAV segments using only MedEx. Copy the complete directory outside both
-SDK and Fabric repositories. Resolve
-`med_ex ~> 0.5.0` against the exact authenticated candidate registry (or the
+verified WAV segments using only MedEx. Copy the complete directory to an independent external Mix project. Resolve
+`med_ex ~> 0.6.0` against the exact authenticated candidate registry (or the
 qualified official artifact), retain the genuine generated lock, then run:
 
 ```sh
@@ -41,16 +40,20 @@ exits. Recovery requires a fresh host process after that exit has established
 actual worker and OS quiescence. Do not restart another writer in the failed VM.
 
 The capture command refuses an existing output root. It writes a terminal attempt
-to `OUTPUT_ROOT/attempt`, a nine-field `receipt.mej1`, an independently typed sparse
-`event-only.mej1` and verified segment WAV projections. Run the independent Python
+to `OUTPUT_ROOT/attempt` using bounded `.mec4` append chunks and a schema-4 index,
+a nine-field `receipt.mej1`, an independently typed sparse `event-only.mej1`, and
+verified segment WAV projections. Segments identify exact fence/chunk byte ranges;
+the reader checks each returned native payload before WAV projection. Run the independent Python
 current-format verifier against the terminal attempt. Normal finish only syncs
 and closes; explicit `reconcile_terminal` installs the verified index.
 
 Tests exercise timer/pressure collisions, oldest-group timeout, owner death,
-retirement, read-only recovery plus durability confirmation, successor replay,
-multichannel native preservation and event-only use. Root-death and directory
+retirement, read-only recovery plus durability confirmation, warm quiescent
+handoff without historical copies, successor replay, multichannel native
+preservation and event-only use. A successor uses a fresh sibling directory named
+for its validated fence. Old fences stay read-only and referenced until the host
+has proved they are unreachable; the example never deletes recording evidence. Root-death and directory
 replacement cases run in child BEAM processes, while safe-release tests retain
 the real guardian and OS lock. These tests must run from the
 external Mix directory against installed artifact bytes; a source-tree run alone
-is not installed-artifact evidence. No Fabric, Phoenix, database, codec or RTC
-package is involved.
+is not installed-artifact evidence. No host application framework, database, codec or RTC provider is required.

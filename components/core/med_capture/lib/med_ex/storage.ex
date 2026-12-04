@@ -76,10 +76,35 @@ defmodule MedEx.Storage.Usage do
     :journal_generation,
     :aggregate_generations,
     :index_bytes,
-    :predecessor_depth
+    :predecessor_depth,
+    :chunk_offset,
+    :preamble_bytes
   ]
   defstruct @enforce_keys
-  @type t :: %__MODULE__{}
+
+  @type t :: %__MODULE__{
+          raw_bytes: non_neg_integer(),
+          frame_count: non_neg_integer(),
+          span_count: non_neg_integer(),
+          journal_bytes: non_neg_integer(),
+          journal_generation: non_neg_integer(),
+          aggregate_generations: non_neg_integer(),
+          index_bytes: non_neg_integer(),
+          predecessor_depth: non_neg_integer(),
+          chunk_offset: non_neg_integer(),
+          preamble_bytes: non_neg_integer()
+        }
+
+  @field_count length(@enforce_keys) + 1
+  @spec valid?(term()) :: boolean()
+  def valid?(%__MODULE__{} = usage) when map_size(usage) == @field_count do
+    Enum.all?(@enforce_keys, fn key ->
+      value = Map.get(usage, key)
+      is_integer(value) and value >= 0
+    end)
+  end
+
+  def valid?(_), do: false
 end
 
 defmodule MedEx.Storage.RecoveredPrefix do
@@ -103,7 +128,7 @@ defmodule MedEx.Storage.RecoveredPrefix do
 end
 
 defmodule MedEx.Storage.VerifiedIndex do
-  @moduledoc "An immutable index bound to expected technical identity and exclusive root provenance."
+  @moduledoc "An immutable index bound to expected identity and exclusive root provenance."
   @enforce_keys [:artifact_dir, :index, :index_digest, :provenance, :segments]
   defstruct @enforce_keys
   @type t :: %__MODULE__{}

@@ -17,7 +17,7 @@ defmodule MedEx.StorageConformanceTest do
     F.finish_and_verify(writer, fixture).recovered
   end
 
-  test "independent current golden journal, index and PCM verify without Elixir-generated expectations",
+  test "independent golden chunks, index and PCM verify without generated expectations",
        f do
     source = Path.expand("../../med_core/test/fixtures/current_format/golden", __DIR__)
 
@@ -27,8 +27,8 @@ defmodule MedEx.StorageConformanceTest do
     File.mkdir_p!(f.dir)
     File.chmod!(f.dir, 0o700)
 
-    for name <- File.ls!(Path.join(source, "terminal-v3")),
-        do: File.cp!(Path.join([source, "terminal-v3", name]), Path.join(f.dir, name))
+    for name <- File.ls!(Path.join(source, "terminal-v4")),
+        do: File.cp!(Path.join([source, "terminal-v4", name]), Path.join(f.dir, name))
 
     {:ok, spec} = Serialization.stream_spec(File.read!(Path.join(source, "descriptor.mej1")))
     {:ok, receipt} = MedEx.Receipt.parse(File.read!(Path.join(source, "receipt.mej1")))
@@ -41,7 +41,7 @@ defmodule MedEx.StorageConformanceTest do
                known_receipt: receipt
              )
 
-    assert recovered.receipt == receipt and recovered.index.schema_version == 3 and
+    assert recovered.receipt == receipt and recovered.index.schema_version == 4 and
              recovered.sealed
 
     assert {:ok, ^receipt} = MedEx.Receipt.terminal_receipt(recovered.index, recovered, receipt)
@@ -60,7 +60,11 @@ defmodule MedEx.StorageConformanceTest do
     }
 
     {envelope, _} = Journal.envelope(1, Journal.zero(), wrong)
-    File.write!(Path.join(f.dir, "stream.mejournal"), envelope)
+
+    preamble =
+      Journal.preamble(1, %{fence: "fence-1", journal_id: "journal", stream_id: spec.stream_id})
+
+    File.write!(Path.join(f.dir, "00000001.mec4"), [preamble, envelope])
     before = dir_inventory(f.dir)
 
     assert {:error, :identity_mismatch} =
@@ -98,27 +102,46 @@ defmodule MedEx.StorageConformanceTest do
     end
   end
 
-  test "frozen prefix digest is verified during its one envelope fold", f do
-    {first, hash} = Journal.envelope(1, Journal.zero(), %{type: "test", value: "one"})
-    {second, _} = Journal.envelope(2, hash, %{type: "test", value: "two"})
-    bytes = IO.iodata_to_binary([first, second])
-    path = Path.join(f.root, "frozen.prefix")
+  test "a chunk fold authenticates the preamble, every record and the exact sealed bytes", f do
+    identity = %{fence: "f1", journal_id: "journal", stream_id: "audio"}
+    preamble = Journal.preamble(1, identity)
+
+    {first, hash} =
+      Journal.envelope(1, Journal.zero(), %{
+        schema: "medex.journal.v4",
+        type: "identity",
+        stream: f.spec,
+        fence: "f1",
+        journal_id: "journal",
+        predecessor: nil
+      })
+
+    {second, _} =
+      Journal.envelope(2, hash, %{
+        schema: "medex.journal.v4",
+        type: "terminal",
+        status: "interrupted",
+        reason: "source_finished"
+      })
+
+    bytes = IO.iodata_to_binary([preamble, first, second])
+    path = Path.join(f.root, "00000001.mec4")
     File.write!(path, bytes)
 
-    apply_record = fn record, generation, _, acc ->
-      {:ok, [{generation, record["value"]} | acc]}
+    apply_record = fn record, generation, _, _, acc ->
+      {:ok, [{generation, record["type"]} | acc]}
     end
 
-    expected = {byte_size(bytes), Serialization.sha256(bytes)}
+    expected = %{ordinal: 1, previous: nil, identity: identity, allow_torn: false}
 
-    assert {:ok, [{2, "two"}, {1, "one"}], _, false} =
-             Journal.fold(path, [], apply_record, expected)
+    assert {:ok, [{2, "terminal"}, {1, "identity"}], info} =
+             Journal.fold(path, expected, [], apply_record)
 
-    assert {:error, :object_digest} =
-             Journal.fold(path, [], apply_record, {byte_size(bytes), String.duplicate("f", 64)})
-
-    assert {:error, :invalid_journal_file} =
-             Journal.fold(path, [], apply_record, {byte_size(bytes) + 1, elem(expected, 1)})
+    assert info.sha256 == Serialization.sha256(bytes) and info.end_offset == byte_size(bytes)
+    assert info.generation == 2 and not info.torn_tail
+    <<before::binary-size(100), byte, after_bytes::binary>> = bytes
+    File.write!(path, <<before::binary, Bitwise.bxor(byte, 1), after_bytes::binary>>)
+    assert {:error, :corrupt_chunk_preamble} = Journal.fold(path, expected, [], apply_record)
   end
 
   defp dir_inventory(dir) do
@@ -131,13 +154,13 @@ defmodule MedEx.StorageConformanceTest do
     end)
   end
 
-  test "read-only recovery reports absent terminal index and explicit reconciliation installs once",
+  test "read-only recovery reports absent index and explicit reconciliation installs once",
        f do
     prefix = sealed(f)
     index_path = Path.join(f.dir, prefix.index_digest <> ".index.mej1")
     bytes = File.read!(index_path)
     File.rm!(index_path)
-    journal_path = Path.join(f.dir, "stream.mejournal")
+    journal_path = Path.join(f.dir, "00000001.mec4")
     journal = File.read!(journal_path)
     assert {:ok, %{terminal_recorded: true, index_status: :absent, sealed: false}} = F.recover(f)
     refute File.exists?(index_path)
@@ -165,26 +188,28 @@ defmodule MedEx.StorageConformanceTest do
     assert File.read!(path) == "bad"
   end
 
-  test "orphan object is not evidence and partial tail is distinct from corrupt chain", f do
+  test "a partial tail is distinct from corrupt acknowledged bytes and unsupported layout", f do
     {:ok, writer} = F.start(f)
     {:ok, _} = StreamWriter.push(writer, "f1", F.frame(0), 1000)
     {:ok, receipt} = StreamWriter.checkpoint(writer, "f1", F.effect(1000))
     F.retire(writer)
-    bytes = <<1, 2, 3, 4>>
-    File.write!(Path.join(f.dir, Serialization.sha256(bytes) <> ".pcm"), bytes)
-    path = Path.join(f.dir, "stream.mejournal")
+    path = Path.join(f.dir, "00000001.mec4")
     original = File.read!(path)
     File.write!(path, "ME", [:append])
     assert {:ok, %{torn_tail: true, receipt: ^receipt}} = F.recover(f, known_receipt: receipt)
     assert File.read!(path) == original <> "ME"
     File.write!(path, original <> <<255, 254>>)
-    assert {:error, :journal_magic} = F.recover(f)
-    <<head::binary-size(50), byte, rest::binary>> = original
+    assert {:error, :journal_header} = F.recover(f)
+    <<head::binary-size(100), byte, rest::binary>> = original
     File.write!(path, <<head::binary, Bitwise.bxor(byte, 1), rest::binary>>)
-    assert {:error, :journal_chain} = F.recover(f)
+    assert {:error, :corrupt_chunk_preamble} = F.recover(f)
+    File.write!(path, original)
+    File.write!(Path.join(f.dir, "unsupported-layout"), "preserved")
+    assert {:error, :unsupported_storage_layout} = F.recover(f)
+    assert File.read!(Path.join(f.dir, "unsupported-layout")) == "preserved"
   end
 
-  test "verified bounded segment reads reject tamper, wrong binding, symlinks and index replacement",
+  test "bounded segment reads reject tamper, binding errors, symlinks and index replacement",
        f do
     prefix = sealed(f)
     {:ok, index} = F.verified(prefix)
@@ -206,16 +231,17 @@ defmodule MedEx.StorageConformanceTest do
 
     assert {:error, :segment_not_found} = Store.read_verified_segment(index, 1, expected)
     [segment] = prefix.index.segments
-    path = Path.join(f.dir, segment.key)
-    File.write!(path, :binary.copy(<<1>>, segment.byte_size))
-    assert {:error, :invalid_object} = Store.read_verified_segment(index, 0, expected)
+    path = Path.join(f.dir, Store.chunk_name(segment.chunk))
+    chunk = File.read!(path)
+    File.write!(path, :binary.copy(<<1>>, byte_size(chunk)))
+    assert {:error, :invalid_chunk_payload} = Store.read_verified_segment(index, 0, expected)
     File.rm!(path)
     outside = Path.join(f.root, "untrusted")
     File.write!(outside, bytes)
     File.ln_s!(outside, path)
-    assert {:error, :invalid_object} = Store.read_verified_segment(index, 0, expected)
+    assert {:error, :invalid_chunk_payload} = Store.read_verified_segment(index, 0, expected)
     File.rm!(path)
-    File.write!(path, bytes)
+    File.write!(path, chunk)
     index_path = Path.join(f.dir, prefix.index_digest <> ".index.mej1")
     # Retain the original inode so the replacement cannot coincidentally reuse
     # it. Identical content is insufficient for reusing old file provenance.
@@ -249,6 +275,38 @@ defmodule MedEx.StorageConformanceTest do
     end
   end
 
+  test "index cap is enforced before allocation and segment provenance checks enlarged files",
+       f do
+    prefix = sealed(f)
+    expected = F.expected(prefix)
+    path = Path.join(f.dir, prefix.index_digest <> ".index.mej1")
+    bytes = File.read!(path)
+    size = byte_size(bytes)
+    assert {:ok, verified} = Store.read_verified_index(f.dir, prefix.index_digest, expected, size)
+
+    assert {:error, :invalid_index_file} =
+             Store.read_verified_index(f.dir, prefix.index_digest, expected, size - 1)
+
+    for cap <- [0, -1, nil, 1.0, MedEx.RecordingLimits.maximum().index_bytes + 1] do
+      assert {:error, :unverified_index} =
+               Store.read_verified_index(f.dir, prefix.index_digest, expected, cap)
+    end
+
+    File.write!(path, bytes <> " ")
+
+    assert {:error, :verification_provenance_changed} =
+             Store.read_verified_segment(verified, 0, expected)
+
+    # Sparse growth exceeds the SDK ceiling without allocating or reading it.
+    {:ok, fd} = :file.open(path, [:raw, :binary, :read, :write])
+    {:ok, _} = :file.position(fd, MedEx.RecordingLimits.maximum().index_bytes)
+    :ok = :file.write(fd, <<0>>)
+    :ok = :file.close(fd)
+    assert {:error, :invalid_index_file} = Store.read_verified_segment(verified, 0, expected)
+    File.write!(path, <<>>)
+    assert {:error, :invalid_index_file} = Store.read_verified_segment(verified, 0, expected)
+  end
+
   test "N bounded segment reads reuse immutable index provenance without N journal scans", f do
     {:ok, writer} = F.start(f)
 
@@ -260,16 +318,19 @@ defmodule MedEx.StorageConformanceTest do
     terminal = F.finish_and_verify(writer, f)
     {:ok, index} = F.verified(terminal.recovered)
     expected = F.expected(terminal.recovered)
-    # Removing only the journal makes any per-read full-acquisition scan fail;
-    # established index+segment scope remains sufficient for bounded playback.
-    File.rm!(Path.join(f.dir, "stream.mejournal"))
+    # Bounded playback proves the requested payload against the sealed index.
+    # Damage to the separate identity header makes a full recovery fail, while
+    # avoiding any dependence on reading unrelated historical metadata here.
+    path = Path.join(f.dir, "00000001.mec4")
+    <<_, remaining::binary>> = File.read!(path)
+    File.write!(path, <<0, remaining::binary>>)
 
     for sequence <- 0..7 do
       assert {:ok, bytes} = Store.read_verified_segment(index, sequence * 960, expected)
       assert bytes == F.frame(sequence).payload
     end
 
-    assert {:error, :enoent} = F.recover(f)
+    assert {:error, :corrupt_chunk_preamble} = F.recover(f)
   end
 
   test "another OS root owner is denied and lost root ownership denies effects", f do
@@ -280,11 +341,11 @@ defmodule MedEx.StorageConformanceTest do
     assert {:error, _} = StreamWriter.checkpoint(writer, "f1", F.effect(1000))
   end
 
-  test "permissions changed after object installation are rechecked before journal append", f do
+  test "permissions changed before checkpoint admission are rechecked before journal append", f do
     changed = :atomics.new(1, [])
 
     Process.put({StreamWriter, :fault_hook}, fn
-      :after_object_install ->
+      :before_checkpoint_admission ->
         if :atomics.add_get(changed, 1, 1) == 1, do: File.chmod!(f.root, 0o777)
         :ok
 
@@ -294,7 +355,7 @@ defmodule MedEx.StorageConformanceTest do
 
     {:ok, writer} = F.start(f)
     {:ok, original} = StreamWriter.receipt(writer, "f1", 1000)
-    journal = Path.join(f.dir, "stream.mejournal")
+    journal = Path.join(f.dir, "00000001.mec4")
     before = File.read!(journal)
     {:ok, _} = StreamWriter.push(writer, "f1", F.frame(0), 1000)
 
@@ -311,14 +372,14 @@ defmodule MedEx.StorageConformanceTest do
     assert {:ok, %{receipt: ^committed}} = F.recover(f)
   end
 
-  test "owner revocation after object installation cannot create a durable journal record", f do
+  test "owner revocation before checkpoint admission cannot create a durable journal record", f do
     Process.put({StreamWriter, :fault_hook}, fn
-      :after_object_install -> GenServer.stop(f.root_owner)
+      :before_checkpoint_admission -> GenServer.stop(f.root_owner)
       _ -> :ok
     end)
 
     {:ok, writer} = F.start(f)
-    journal = Path.join(f.dir, "stream.mejournal")
+    journal = Path.join(f.dir, "00000001.mec4")
     before = File.read!(journal)
     {:ok, _} = StreamWriter.push(writer, "f1", F.frame(0), 1000)
 
@@ -334,7 +395,7 @@ defmodule MedEx.StorageConformanceTest do
     assert recovered.receipt.durable_sample == 0
   end
 
-  test "a post-install symlink replacement is denied despite the live owner token", f do
+  test "a pre-admission symlink replacement is denied despite the live owner token", f do
     moved = f.root <> "-moved"
 
     on_exit(fn ->
@@ -345,7 +406,7 @@ defmodule MedEx.StorageConformanceTest do
     end)
 
     Process.put({StreamWriter, :fault_hook}, fn
-      :after_object_install ->
+      :before_checkpoint_admission ->
         File.rename!(f.root, moved)
         File.ln_s!(moved, f.root)
 
@@ -354,7 +415,7 @@ defmodule MedEx.StorageConformanceTest do
     end)
 
     {:ok, writer} = F.start(f)
-    journal = Path.join(f.dir, "stream.mejournal")
+    journal = Path.join(f.dir, "00000001.mec4")
     before = File.read!(journal)
     {:ok, _} = StreamWriter.push(writer, "f1", F.frame(0), 1000)
 
@@ -415,7 +476,7 @@ defmodule MedEx.StorageConformanceTest do
        f do
     assert {:error, :insufficient_budget} = F.start(f, limits: %{generations: 3})
     refute File.exists?(f.dir)
-    {:ok, plan} = StreamWriter.preflight(F.opts(f))
+    {:ok, plan} = MedEx.RecordingPlan.preflight(F.opts(f))
 
     for bytes <- [plan.identity_bytes + plan.closure_reserve_bytes - 1, plan.identity_bytes] do
       assert {:error, :insufficient_budget} = F.start(f, limits: %{journal_bytes: bytes})
@@ -434,14 +495,72 @@ defmodule MedEx.StorageConformanceTest do
   end
 
   test "service-owned root below a sticky temporary ancestor is supported", _f do
-    root = Path.join(System.tmp_dir!(), "med-ex-root-#{System.unique_integer([:positive])}")
+    suffix = Base.url_encode64(:crypto.strong_rand_bytes(12), padding: false)
+    root = Path.join(System.tmp_dir!(), "med-ex-root-" <> suffix)
     {:ok, guard} = MedEx.TestRootOwner.start(root)
-    fixture = %{root: root, root_owner: guard, dir: Path.join(root, "attempt"), spec: F.spec()}
+    fixture = %{root: root, root_owner: guard, dir: Path.join(root, "f1"), spec: F.spec()}
     on_exit(fn -> F.cleanup(fixture) end)
     {:ok, writer} = F.start(fixture)
     assert {:ok, _} = StreamWriter.push(writer, "f1", F.frame(0), 1000)
     terminal = F.finish_and_verify(writer, fixture)
     assert {:ok, %{receipt: receipt}} = F.recover(fixture)
     assert terminal.receipt == receipt
+  end
+end
+
+defmodule MedEx.IndexCapAdmissionTest do
+  use ExUnit.Case, async: true
+  alias MedEx.CaptureFixture, as: F
+  alias MedEx.Storage.File, as: Store
+
+  test "oversized index admission does not open or read the index" do
+    fixture = F.root()
+    on_exit(fn -> F.cleanup(fixture) end)
+    {:ok, writer} = F.start(fixture)
+    {:ok, _} = MedEx.StreamWriter.push(writer, "f1", F.frame(0), 1_000)
+    prefix = F.finish_and_verify(writer, fixture).recovered
+    path = Path.join(fixture.dir, prefix.index_digest <> ".index.mej1")
+    cap = File.stat!(path).size - 1
+    expected = F.expected(prefix)
+    parent = self()
+
+    worker =
+      spawn(fn ->
+        receive do
+          :read ->
+            send(
+              parent,
+              {:read_result,
+               Store.read_verified_index(fixture.dir, prefix.index_digest, expected, cap)}
+            )
+
+            receive do
+              :stop -> :ok
+            end
+
+          :stop ->
+            :ok
+        end
+      end)
+
+    functions = [{:file, :open, 2}, {:file, :read_file, 1}]
+    session = :trace.session_create(__MODULE__, self(), [])
+
+    try do
+      for function <- functions, do: 1 = :trace.function(session, function, true, [:local])
+      1 = :trace.process(session, worker, true, [:call])
+      send(worker, :read)
+      assert_receive {:read_result, {:error, :invalid_index_file}}, 2_000
+      delivered = :trace.delivered(session, worker)
+      assert_receive {:trace_delivered, ^worker, ^delivered}
+      characters = String.to_charlist(path)
+      refute_received {:trace, ^worker, :call, {:file, :open, [^path, _]}}
+      refute_received {:trace, ^worker, :call, {:file, :open, [^characters, _]}}
+      refute_received {:trace, ^worker, :call, {:file, :read_file, [^path]}}
+      refute_received {:trace, ^worker, :call, {:file, :read_file, [^characters]}}
+    after
+      :trace.session_destroy(session)
+      send(worker, :stop)
+    end
   end
 end

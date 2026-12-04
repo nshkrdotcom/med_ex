@@ -1,4 +1,5 @@
 defmodule MedEx.StorageENOSPCTest do
+  # The configured ext4 fixture is a shared physical volume exhausted by each test.
   use ExUnit.Case, async: false
   alias MedEx.CaptureFixture, as: F
   alias MedEx.{Receipt, StreamWriter}
@@ -51,7 +52,7 @@ defmodule MedEx.StorageENOSPCTest do
     fixture = %{
       root: case_root,
       root_owner: guard,
-      dir: Path.join(case_root, "attempt"),
+      dir: Path.join(case_root, "f1"),
       spec: F.spec(),
       filler: Path.join(case_root, "filler"),
       fill_limit: marker["max_fill_bytes"]
@@ -61,30 +62,34 @@ defmodule MedEx.StorageENOSPCTest do
     fixture
   end
 
-  test "real object ENOSPC returns no durable acceptance and recovery preserves the old prefix",
+  test "real chunk ENOSPC gives an unknown result and preserves the known prefix",
        f do
     {:ok, writer} = F.start(f)
     {:ok, before} = StreamWriter.receipt(writer, "f1", 1000)
-    {:ok, _} = StreamWriter.push(writer, "f1", F.frame(0), 1000)
-    :ok = exhaust(f)
 
-    assert {:error, {:not_committed, :enospc}} =
+    for sequence <- 0..15,
+        do: assert({:ok, _} = StreamWriter.push(writer, "f1", F.frame(sequence), 1000))
+
+    :ok = exhaust(f)
+    monitor = Process.monitor(writer)
+
+    assert {:error, {:unknown, :enospc}} =
              StreamWriter.checkpoint(writer, "f1", F.effect(30_000))
 
-    assert {:ok, observed} = StreamWriter.receipt(writer, "f1", 1000)
-    assert observed == before
-    F.retire(writer)
+    assert_receive {:DOWN, ^monitor, :process, ^writer, :normal}, 2000
     release_space(f)
-    assert {:ok, %{receipt: ^before, terminal_recorded: false}} = F.recover(f)
+
+    assert {:ok, %{receipt: ^before, terminal_recorded: false}} =
+             F.recover(f, known_receipt: before)
   end
 
-  test "real journal ENOSPC after object install retires and leaves no fictitious receipt", f do
+  test "real chunk ENOSPC at admission retires and leaves no fictitious receipt", f do
     test = self()
 
     Process.put({StreamWriter, :fault_hook}, fn
-      :after_object_install ->
+      :before_checkpoint_admission ->
         :ok = exhaust(f)
-        send(test, :object_installed_and_volume_full)
+        send(test, :volume_full_before_append)
         :ok
 
       _ ->
@@ -93,27 +98,32 @@ defmodule MedEx.StorageENOSPCTest do
 
     {:ok, writer} = F.start(f)
     {:ok, before} = StreamWriter.receipt(writer, "f1", 1000)
-    # Sixteen frame metadata records make this append larger than a filesystem
-    # block, so it cannot fit in the identity record's existing allocation.
-    {record, _, _} = Records.chunk_record(Enum.map(0..15, &F.frame/1))
-    assert MedEx.RecordingLimits.encoded_record_bytes(record) > 4096
+    # The record includes inline samples and must require a new filesystem block.
+    group =
+      Enum.reduce(0..15, Records.empty_group(), fn sequence, group ->
+        frame = F.frame(sequence)
+        Records.stage_frame(group, frame, Records.frame_metadata(frame))
+      end)
+
+    {:ok, record, payload, _} = Records.assemble(group)
+    assert MedEx.RecordingLimits.encoded_record_bytes(record) + byte_size(payload) > 4096
 
     for sequence <- 0..15,
         do: assert({:ok, _} = StreamWriter.push(writer, "f1", F.frame(sequence), 1000))
 
     monitor = Process.monitor(writer)
-    assert {:error, {:unknown, _}} = StreamWriter.checkpoint(writer, "f1", F.effect(30_000))
-    assert_receive :object_installed_and_volume_full
+    assert {:error, {:unknown, :enospc}} = StreamWriter.checkpoint(writer, "f1", F.effect(30_000))
+    assert_receive :volume_full_before_append
     assert_receive {:DOWN, ^monitor, :process, ^writer, :normal}, 2000
     release_space(f)
 
     assert {:ok, %{receipt: ^before, terminal_recorded: false}} =
              F.recover(f, known_receipt: before)
 
-    assert Enum.any?(File.ls!(f.dir), &String.ends_with?(&1, ".pcm"))
+    assert File.exists?(Path.join(f.dir, "00000001.mec4"))
   end
 
-  test "real index ENOSPC retains terminal journal truth and explicit reconciliation installs once",
+  test "real index ENOSPC retains terminal truth and reconciliation installs once",
        f do
     {:ok, writer} = F.start(f)
     {:ok, _} = StreamWriter.push(writer, "f1", F.frame(0), 1000)

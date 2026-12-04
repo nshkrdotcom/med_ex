@@ -3,6 +3,12 @@ defmodule MedEx.ContractRules do
   def uint?(v, max), do: is_integer(v) and v >= 0 and v <= max
   def id?(v), do: is_binary(v) and byte_size(v) in 1..256 and String.valid?(v)
   def key?(v), do: id?(v) and Regex.match?(~r/\A[A-Za-z0-9_.:-]+\z/, v)
+
+  def path_id?(v),
+    do:
+      id?(v) and v not in [".", ".."] and
+        not String.contains?(v, ["/", "\\", <<0>>])
+
   def signed?(v), do: is_integer(v) and abs(v) <= 0xFFFFFFFFFFFFFFFF
 
   def digest?(v),

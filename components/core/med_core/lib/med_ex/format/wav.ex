@@ -6,7 +6,7 @@ defmodule MedEx.Format.Wav do
       when encoding in [:s16le, :s24le, :s32le] and is_integer(channels) and channels in 1..65_535 and
              is_integer(rate) and rate in 1..0xFFFFFFFF and is_integer(bytes) and
              bytes in 0..0xFFFFFFDA do
-    pcm_header(MedEx.StreamSpec.bytes_per_value(encoding), channels, rate, bytes)
+    pcm_header(MedEx.SignalFormat.bytes_per_value(encoding), channels, rate, bytes)
   end
 
   def header(_, _, _, _), do: {:error, :invalid_wav_projection}

@@ -16,5 +16,11 @@ defmodule MedEx.CanonicalJSONTest do
 
     assert CanonicalJSON.encode(%{"x" => <<0, 8, 34, 92>>}) ==
              "{\"x\":\"\\u0000\\b\\\"\\\\\"}"
+
+    assert CanonicalJSON.encode(%{
+             "b" => [],
+             "a" => ["", <<9, 10, 12, 13, 11, 31>>],
+             "c" => %{}
+           }) == "{\"a\":[\"\",\"\\t\\n\\f\\r\\u000b\\u001f\"],\"b\":[],\"c\":{}}"
   end
 end

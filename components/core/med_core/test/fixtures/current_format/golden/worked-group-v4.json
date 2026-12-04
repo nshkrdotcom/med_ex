@@ -1,0 +1,51 @@
+{
+  "header_checksum": "ea0506aafe2bca482e0bccd409fb3f9a104886fd7fe68c96aeff8bb223ea167e",
+  "meta_len": 780,
+  "metadata": {
+    "config_epoch": "1",
+    "descriptor_ref": "6ab55a23a96d6c65f0605bfffcdc4ac56f10545a418698a5add38029cde356ad",
+    "end_sample": "8",
+    "first_sample": "0",
+    "first_sequence": "0",
+    "frames": [
+      {
+        "fingerprint": "4d95490feb9fe63acf9935cc31d138ae0c1914ba51e2da862a99a7aa56e8d0aa",
+        "first_sample": "0",
+        "payload_sha256": "ea99f710d9d0b8ba192295c969a63ed7ce8fc5743da20d2057fa2b6d2c404bfb",
+        "sample_count": "4",
+        "sequence": "0"
+      },
+      {
+        "fingerprint": "2f6ef665998393c88d9412a23c7903759a7104a4fb17b61f1d706237d88394f9",
+        "first_sample": "4",
+        "payload_sha256": "09f20ab88ee7790b6a5d1595b419be20f2a393901e8c283e8b505fbb6e08f274",
+        "sample_count": "4",
+        "sequence": "1"
+      }
+    ],
+    "next_sequence": "2",
+    "payload_bytes": "16",
+    "payload_sha256": "e3fd6a0a483c5b121ce5f2ca94a5a3b5115f6a02a4605cd7c903f9b76f3ec7db",
+    "schema": "medex.journal.v4",
+    "type": "group"
+  },
+  "payload_len": 16,
+  "previous_digest": "9135e7ebfebecba0afa8091073def7a39451247eeb95e6d080ef04623122e01d",
+  "record_bytes": 912,
+  "record_checksum": "795594ff41d778ff5c7809a622ad1e90691489ea623f908ddccd22852aed83e1",
+  "record_offset": 1024,
+  "segment": {
+    "byte_size": "16",
+    "chunk": "1",
+    "config_epoch": "1",
+    "descriptor_ref": "6ab55a23a96d6c65f0605bfffcdc4ac56f10545a418698a5add38029cde356ad",
+    "end_sample": "8",
+    "fence": "f_vec_01",
+    "first_sample": "0",
+    "first_sequence": "0",
+    "next_sequence": "2",
+    "payload_offset": "1888",
+    "record_offset": "1024",
+    "sha256": "e3fd6a0a483c5b121ce5f2ca94a5a3b5115f6a02a4605cd7c903f9b76f3ec7db"
+  }
+}

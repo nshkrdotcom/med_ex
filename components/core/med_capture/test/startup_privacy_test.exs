@@ -1,4 +1,5 @@
 defmodule MedEx.StartupPrivacyTest do
+  # Logger capture asserts the absence of any startup crash report in this VM.
   use ExUnit.Case, async: false
   require Logger
   alias MedEx.CaptureFixture, as: F
@@ -31,12 +32,13 @@ defmodule MedEx.StartupPrivacyTest do
     refute log =~ "CRASH REPORT"
     refute log =~ "crasher:"
     refute F.recover(f) == {:error, :writer_active}
-    assert File.read!(Path.join(f.dir, "stream.mejournal")) == ""
+    refute File.exists?(Path.join(f.dir, "00000001.mec4"))
+    assert {:error, :enoent} = F.recover(f)
   end
 
   defp refused_start(fixture, test, sentinel) do
     Process.put({StreamWriter, :fault_hook}, fn
-      :before_journal_append ->
+      :before_chunk_create ->
         send(self(), {:private_startup_message, sentinel})
         {:error, :startup_refused}
 

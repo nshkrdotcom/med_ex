@@ -64,7 +64,8 @@ defmodule MedEx.Receipt do
   end
 
   defp valid?(r) do
-    Enum.all?([r.stream_id, r.fence, r.journal_id], &ContractRules.id?/1) and
+    Enum.all?(@fields, &Map.has_key?(r, &1)) and
+      Enum.all?([r.stream_id, r.fence, r.journal_id], &ContractRules.id?/1) and
       ContractRules.digest?(r.descriptor_ref) and ContractRules.digest?(r.journal_digest) and
       Enum.all?(@counts, &ContractRules.uint?(Map.fetch!(r, &1), @max)) and
       r.source_epoch <= 0xFFFFFFFF and r.journal_generation >= 1 and
