@@ -61,8 +61,13 @@ class PrepareCandidatesTest(unittest.TestCase):
         self.write(self.sdk / "build_support/prepare_qualification.sh", '#!/bin/sh\nmkdir "$1"\n')
         self.write(self.sdk / "build_support/check_consumers.sh", """#!/bin/bash
 set -eu
-while [[ $1 != -- ]]; do shift; done
+maintainer=false
+while [[ $1 != -- ]]; do
+  if [[ $1 == --registry-lock && $2 == */tools/maintainer/mix.lock ]]; then maintainer=true; fi
+  shift
+done
 shift
+if [[ $2 == _build ]]; then "$maintainer"; fi
 export TEST_REGISTRY_ACTIVE=1
 exec "$@"
 """)

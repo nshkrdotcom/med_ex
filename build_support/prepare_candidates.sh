@@ -237,6 +237,9 @@ registry() {
   local callback=$1
   local locks=() p
   for p in "${projects[@]}"; do locks+=(--registry-lock "$fabric/$p/mix.lock"); done
+  if [[ $callback == _build && " ${fabric_keys[*]} " == *" mf_exam "* ]]; then
+    locks+=(--registry-lock "$fabric/tools/maintainer/mix.lock")
+  fi
   "$sdk/build_support/check_consumers.sh" --registry --registry-manifest "$out/sdk-inputs.json" \
     --registry-expectations "$out/sdk-expectations.json" "${locks[@]}" \
     --evidence "$out/registry-${callback#_}-$(date +%s)-$$" -- "$self" "$callback" "$out" "${common[@]}"
