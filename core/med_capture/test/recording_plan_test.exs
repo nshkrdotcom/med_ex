@@ -102,13 +102,21 @@ defmodule MedEx.RecordingPlanTest do
 
     target = Path.join(fixture.root, "prepared")
 
-    {:ok, prepared} =
-      MedEx.Storage.File.prepare_successor(target,
-        stream: fixture.spec,
-        fence: "f2",
-        root_owner: fixture.root_owner,
-        predecessor: prefix
-      )
+    preparation = [
+      stream: fixture.spec,
+      fence: "f2",
+      root_owner: fixture.root_owner,
+      predecessor: prefix
+    ]
+
+    assert {:error, :admission_expired} =
+             MedEx.Storage.File.prepare_successor(
+               target,
+               Keyword.put(preparation, :admit_by, System.monotonic_time(:millisecond))
+             )
+
+    refute File.exists?(target)
+    {:ok, prepared} = MedEx.Storage.File.prepare_successor(target, preparation)
 
     assert {:ok, _} =
              RecordingPlan.preflight(

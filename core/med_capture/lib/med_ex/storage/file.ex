@@ -261,23 +261,36 @@ defmodule MedEx.Storage.File do
 
   defp prepare_successor_validated(dir, opts) do
     timeout = Keyword.get(opts, :timeout, 30_000)
+    admit_by = opts[:admit_by]
 
     if is_integer(timeout) and timeout in 1..300_000 and
+         (is_nil(admit_by) or is_integer(admit_by)) and
          is_struct(opts[:predecessor], RecoveredPrefix) do
-      bounded([timeout: timeout, _mode: :effect], fn ->
-        prepare_successor_quiescent(dir, opts)
-      end)
+      deadline = admit_by || System.monotonic_time(:millisecond) + timeout
+
+      with :ok <- before_preparation_deadline(deadline) do
+        bounded([timeout: timeout, _mode: :effect], fn ->
+          prepare_successor_quiescent(dir, opts, deadline)
+        end)
+      end
     else
       {:error, :invalid_preparation_options}
     end
   end
 
-  defp prepare_successor_quiescent(dir, opts) do
+  defp before_preparation_deadline(deadline) do
+    if System.monotonic_time(:millisecond) < deadline,
+      do: :ok,
+      else: {:error, :admission_expired}
+  end
+
+  defp prepare_successor_quiescent(dir, opts, deadline) do
     with {:ok, ownership} <- root_ownership(dir, opts[:root_owner]),
          {:ok, plan} <- Preflight.run(opts),
          true <- acquire(dir) do
       try do
-        prepare_successor_locked(dir, opts, ownership, plan.limits)
+        with :ok <- before_preparation_deadline(deadline),
+             do: prepare_successor_locked(dir, opts, ownership, plan.limits)
       after
         release(dir)
       end
