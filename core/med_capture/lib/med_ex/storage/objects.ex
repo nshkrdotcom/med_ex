@@ -1,25 +1,190 @@
 defmodule MedEx.Storage.Objects do
   @moduledoc false
 
-  # The caller supplies its once-computed index digest. Existing immutable
-  # destinations are still hashed from their actual bytes before reuse.
-  def install(dir, name, bytes, hook, digest) do
-    temp = Path.join(dir, ".#{nonce()}.part")
+  alias MedEx.{ContractRules, Storage}
+  alias MedEx.Storage.{EffectiveUID, RootAuthority}
 
-    with {:ok, fd} <- :file.open(temp, [:raw, :binary, :write, :exclusive]) do
-      try do
-        with :ok <- :file.write(fd, bytes),
-             :ok <- hook.(:before_object_sync),
-             :ok <- :file.sync(fd),
-             :ok <- hook.(:after_object_sync),
-             :ok <-
-               link(temp, Path.join(dir, name), byte_size(bytes), digest),
-             :ok <- sync_directory(dir),
-             do: hook.(:after_object_install)
-      after
-        :file.close(fd)
-        File.rm(temp)
+  # The host has already established exclusive root custody. Never create or
+  # replace a directory here; namespace creation has its own durable barrier.
+  def install(dir, name, bytes, opts)
+      when is_binary(dir) and is_binary(name) and is_binary(bytes) and is_list(opts) do
+    with true <- Keyword.keyword?(opts),
+         max when is_integer(max) and max in 1..268_435_456 <- opts[:max_bytes],
+         true <- byte_size(bytes) in 1..max and ContractRules.path_id?(name),
+         true <- Path.type(dir) == :absolute and Path.expand(dir) == dir,
+         {:ok, uid} <- EffectiveUID.resolve(),
+         {:ok, stat} <- File.lstat(dir),
+         true <- RootAuthority.trusted_directory_stat?(stat, uid, :private),
+         {:ok, temp} <- temp_path(dir, name, opts[:namespace]),
+         hook when is_function(hook, 1) <- Keyword.get(opts, :hook, fn _ -> :ok end) do
+      target = Path.join(dir, name)
+
+      case File.lstat(target) do
+        {:error, :enoent} -> stage_and_publish(temp, target, bytes, hook)
+        {:ok, _} -> confirm_existing(target, bytes)
+        {:error, reason} -> {:error, {:unknown, reason}}
       end
+    else
+      _ -> {:error, {:not_committed, :invalid_immutable_target}}
+    end
+  rescue
+    error ->
+      Storage.report_failure(:error, error, __STACKTRACE__)
+      {:error, {:unknown, :immutable_install_exception}}
+  catch
+    kind, reason ->
+      Storage.report_failure(kind, reason, __STACKTRACE__)
+      {:error, {:unknown, :immutable_install_exception}}
+  end
+
+  def install(_, _, _, _), do: {:error, {:not_committed, :invalid_immutable_target}}
+
+  # These are the existing recognized staging namespaces. No new recovery
+  # format or wildcard cleanup policy is introduced.
+  defp temp_path(dir, _name, :index), do: {:ok, Path.join(dir, ".#{nonce()}.part")}
+  defp temp_path(dir, name, :manifest), do: {:ok, Path.join(dir, name <> ".tmp-" <> nonce())}
+
+  defp temp_path(dir, name, :spool) do
+    suffix = Base.url_encode64(:crypto.strong_rand_bytes(12), padding: false)
+    {:ok, Path.join(dir, name <> ".tmp." <> suffix)}
+  end
+
+  defp temp_path(_, _, _), do: {:error, :invalid_namespace}
+
+  defp stage_and_publish(temp, target, bytes, hook) do
+    case :file.open(temp, [:raw, :binary, :write, :exclusive]) do
+      {:ok, fd} ->
+        case checked_close(fd, fn ->
+               with :ok <- File.chmod(temp, 0o600),
+                    :ok <- :file.write(fd, bytes),
+                    :ok <- hook.(:before_object_sync),
+                    :ok <- :file.sync(fd),
+                    do: hook.(:after_object_sync)
+             end) do
+          :ok ->
+            publish(temp, target, bytes, hook)
+
+          {:error, {:close_failed, _, _} = reason} ->
+            {:error, {:unknown, reason}}
+
+          {:error, reason} ->
+            cleanup_temp(temp)
+            {:error, {:not_committed, reason}}
+        end
+
+      {:error, reason} ->
+        {:error, {:not_committed, reason}}
+    end
+  end
+
+  defp publish(temp, target, bytes, hook) do
+    case hook.(:before_object_link) do
+      :ok ->
+        publish_link(temp, target, bytes, hook)
+
+      {:error, reason} ->
+        cleanup_temp(temp)
+        {:error, {:not_committed, reason}}
+    end
+  end
+
+  defp publish_link(temp, target, bytes, hook) do
+    result =
+      case File.ln(temp, target) do
+        :ok -> :ok
+        {:error, :eexist} -> verify_existing_and_sync(target, bytes)
+        {:error, reason} -> {:error, {:not_committed, reason}}
+      end
+
+    case result do
+      :ok ->
+        with :ok <- hook.(:after_object_link),
+             :ok <- sync_directory(Path.dirname(target)),
+             :ok <- hook.(:after_object_install) do
+          cleanup_temp(temp)
+          :ok
+        else
+          {:error, reason} -> {:error, {:unknown, reason}}
+        end
+
+      {:error, {:not_committed, _}} = error ->
+        cleanup_temp(temp)
+        error
+
+      {:error, :immutable_conflict} = error ->
+        cleanup_temp(temp)
+        error
+
+      {:error, reason} ->
+        {:error, {:unknown, reason}}
+    end
+  end
+
+  defp confirm_existing(target, bytes) do
+    with :ok <- verify_existing_and_sync(target, bytes),
+         :ok <- sync_directory(Path.dirname(target)) do
+      :ok
+    else
+      {:error, :immutable_conflict} = error -> error
+      {:error, reason} -> {:error, {:unknown, reason}}
+    end
+  end
+
+  defp verify_existing_and_sync(path, bytes) do
+    size = byte_size(bytes)
+
+    with {:ok, %{size: ^size} = stamp} <- regular_file_stamp(path, size),
+         {:ok, fd} <- :file.open(path, [:raw, :binary, :read]) do
+      checked_close(fd, fn ->
+        with {:ok, before} <- :file.read_file_info(fd, time: :posix),
+             true <- file_stamp(File.Stat.from_record(before)) == stamp,
+             {:ok, ^bytes} <- :file.read(fd, size + 1),
+             :ok <- :file.sync(fd),
+             {:ok, after_record} <- :file.read_file_info(fd, time: :posix),
+             true <- file_stamp(File.Stat.from_record(after_record)) == stamp,
+             {:ok, ^stamp} <- regular_file_stamp(path, size) do
+          :ok
+        else
+          {:error, reason} -> {:error, reason}
+          _ -> {:error, :immutable_conflict}
+        end
+      end)
+    else
+      _ -> {:error, :immutable_conflict}
+    end
+  end
+
+  # Temp cleanup cannot revoke a published final. An uncertain barrier leaves
+  # the recognizable staging file for recovery, not a replacement candidate.
+  defp cleanup_temp(temp) do
+    result =
+      case File.rm(temp) do
+        :ok -> sync_directory(Path.dirname(temp))
+        {:error, :enoent} -> :ok
+        error -> error
+      end
+
+    if result != :ok, do: Storage.report_failure(:error, :immutable_temp_cleanup, [])
+    :ok
+  catch
+    kind, reason ->
+      Storage.report_failure(kind, reason, __STACKTRACE__)
+      :ok
+  end
+
+  defp checked_close(fd, fun) do
+    result =
+      try do
+        fun.()
+      catch
+        kind, reason ->
+          Storage.report_failure(kind, reason, __STACKTRACE__)
+          {:error, :file_operation_exception}
+      end
+
+    case :file.close(fd) do
+      :ok -> result
+      {:error, reason} -> {:error, {:close_failed, result, reason}}
     end
   end
 
@@ -42,22 +207,9 @@ defmodule MedEx.Storage.Objects do
     end
   end
 
-  def link(src, dst, size, digest) do
-    case File.ln(src, dst) do
-      :ok -> :ok
-      {:error, :eexist} -> verify(dst, size, digest)
-      error -> error
-    end
-  end
-
   def sync_directory(dir) when is_binary(dir) do
-    with {:ok, fd} <- :file.open(dir, [:raw, :read, :directory]) do
-      try do
-        :file.sync(fd)
-      after
-        :file.close(fd)
-      end
-    end
+    with {:ok, fd} <- :file.open(dir, [:raw, :read, :directory]),
+         do: checked_close(fd, fn -> :file.sync(fd) end)
   end
 
   def read_bounded_regular_file(path, max_bytes, hook \\ fn _ -> :ok end)

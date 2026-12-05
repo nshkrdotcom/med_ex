@@ -349,14 +349,48 @@ defmodule MedEx.StorageV4Test do
     end
   end
 
-  test "an incorrect physical append extent is detected before issuing a receipt", f do
+  test "displaced descriptor refuses before writing", f do
     %MedEx.Storage.Transfer{handle: handle, result: {:ok, before}} = Store.open(F.opts(f))
+    path = Path.join(f.dir, "00000001.mec4")
+    original = File.read!(path)
+    frame = F.frame(0)
+    group = Records.stage_frame(Records.empty_group(), frame, Records.frame_metadata(frame))
+    {:ok, _} = :file.position(handle.fd, handle.offset + 1)
+
+    assert %MedEx.Storage.Transfer{result: {:error, {:not_committed, :chunk_changed}}} =
+             Store.commit_batch(handle, {:group, group}, F.effect().admit_by)
+
+    assert File.read!(path) == original
+    assert Store.usage(handle).journal_generation == before.journal_generation
+    assert :ok = Store.close(handle)
+    assert {:ok, _} = F.recover(f, known_receipt: before)
+  end
+
+  test "an incorrect physical append extent is detected before issuing a receipt", f do
+    key = make_ref()
+
+    hook = fn
+      :before_journal_append ->
+        case Process.get(key) do
+          nil ->
+            :ok
+
+          {fd, offset} ->
+            {:ok, _} = :file.position(fd, offset + 1)
+            :ok
+        end
+
+      _ ->
+        :ok
+    end
+
+    %MedEx.Storage.Transfer{handle: handle, result: {:ok, before}} =
+      Store.open(F.opts(f, _fault_hook: hook))
+
     original = File.read!(Path.join(f.dir, "00000001.mec4"))
     frame = F.frame(0)
     group = Records.stage_frame(Records.empty_group(), frame, Records.frame_metadata(frame))
-    # Exercise the post-write short-extent guard with a displaced raw descriptor.
-    # A complete API write alone does not prove the expected record boundary.
-    {:ok, _} = :file.position(handle.fd, handle.offset + 1)
+    Process.put(key, {handle.fd, handle.offset})
 
     assert %MedEx.Storage.Transfer{handle: current, result: {:error, {:unknown, :short_write}}} =
              Store.commit_batch(handle, {:group, group}, F.effect().admit_by)

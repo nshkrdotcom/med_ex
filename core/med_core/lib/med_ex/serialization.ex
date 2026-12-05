@@ -104,7 +104,8 @@ defmodule MedEx.Serialization do
   def unscalar!(v) when is_binary(v) or is_boolean(v), do: v
 
   def status_event(bytes) when is_binary(bytes) do
-    with {:ok, map} <- CanonicalJSON.decode(bytes), do: status_event(map)
+    with {:ok, map} <- CanonicalJSON.decode(bytes, CanonicalJSON.limits(1_048_576, 8192)),
+         do: status_event(map)
   end
 
   def status_event(map) do
@@ -139,7 +140,8 @@ defmodule MedEx.Serialization do
     do: %{clock_id: id, earliest: integer!(first), latest: integer!(last)}
 
   def segment_ref(bytes) when is_binary(bytes) do
-    with {:ok, map} <- CanonicalJSON.decode(bytes), do: segment_ref(map)
+    with {:ok, map} <- CanonicalJSON.decode(bytes, CanonicalJSON.limits(1_048_576, 8192)),
+         do: segment_ref(map)
   end
 
   def segment_ref(map) do
@@ -168,7 +170,8 @@ defmodule MedEx.Serialization do
   end
 
   def stream_spec(bytes) when is_binary(bytes) do
-    with {:ok, map} <- CanonicalJSON.decode(bytes), do: stream_spec(map)
+    with {:ok, map} <- CanonicalJSON.decode(bytes, CanonicalJSON.limits(1_048_576, 8192)),
+         do: stream_spec(map)
   end
 
   def stream_spec(map) do
@@ -204,7 +207,8 @@ defmodule MedEx.Serialization do
 
   @doc "Restore a validated sparse event, preserving exact decimal and raw payload identity."
   def measurement(bytes) when is_binary(bytes) do
-    with {:ok, map} <- CanonicalJSON.decode(bytes), do: measurement(map)
+    with {:ok, map} <- CanonicalJSON.decode(bytes, CanonicalJSON.limits(1_048_576, 8192)),
+         do: measurement(map)
   end
 
   def measurement(map) do
@@ -262,7 +266,8 @@ defmodule MedEx.Serialization do
     }
 
   def integrity_span(bytes) when is_binary(bytes) do
-    with {:ok, map} <- CanonicalJSON.decode(bytes), do: integrity_span(map)
+    with {:ok, map} <- CanonicalJSON.decode(bytes, CanonicalJSON.limits(1_048_576, 8192)),
+         do: integrity_span(map)
   end
 
   def integrity_span(map) when is_map(map) do
@@ -297,7 +302,8 @@ defmodule MedEx.Serialization do
   def integrity_span(_), do: {:error, :invalid_integrity_span}
 
   def gap(bytes) when is_binary(bytes) do
-    with {:ok, map} <- CanonicalJSON.decode(bytes), do: gap(map)
+    with {:ok, map} <- CanonicalJSON.decode(bytes, CanonicalJSON.limits(1_048_576, 8192)),
+         do: gap(map)
   end
 
   def gap(map) when is_map(map) do
@@ -321,7 +327,8 @@ defmodule MedEx.Serialization do
   def gap(_), do: {:error, :invalid_gap}
 
   def stream_index(bytes) when is_binary(bytes) do
-    with {:ok, map} <- CanonicalJSON.decode(bytes), do: stream_index(map)
+    with {:ok, map} <- CanonicalJSON.decode(bytes, CanonicalJSON.limits(268_435_456, 64_000_000)),
+         do: stream_index(map)
   end
 
   def stream_index(map) when is_map(map) do

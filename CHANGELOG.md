@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.0 - 2026-12-05 (incomplete candidate)
+
+- Require explicit canonical JSON resource limits and validate before decoding.
+- Add shared checked immutable publication and directory close handling.
+- Release blocked; no BEAM or installed qualification evidence.
+
 ## [0.6.0] - 2026-12-03
 
 - Replace storage schema 3 with bounded revision-4 MEH4/MEC4 append chunks.

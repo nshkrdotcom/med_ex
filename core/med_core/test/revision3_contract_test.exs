@@ -65,7 +65,9 @@ defmodule MedEx.Revision3ContractTest do
 
   test "encoded container entry budget is rejected before JSON allocation" do
     oversized = "[" <> Enum.map_join(1..100_001, ",", fn _ -> "null" end) <> "]"
-    assert {:error, :invalid_mej1} = MedEx.CanonicalJSON.decode(oversized)
+
+    assert {:error, :invalid_mej1} =
+             MedEx.CanonicalJSON.decode(oversized, MedEx.CanonicalJSON.limits(1_000_000, 200_000))
   end
 
   test "descriptor constructor binds exact semantic identity" do

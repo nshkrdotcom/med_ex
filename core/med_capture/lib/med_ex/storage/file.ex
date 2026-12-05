@@ -827,7 +827,12 @@ defmodule MedEx.Storage.File do
   defp install_index(dir, index, hook) do
     bytes = Serialization.bytes(index)
     digest = Serialization.sha256(bytes)
-    Objects.install(dir, digest <> ".index.mej1", bytes, hook, digest)
+
+    install_immutable(dir, digest <> ".index.mej1", bytes,
+      namespace: :index,
+      max_bytes: @maximum_index_bytes,
+      hook: hook
+    )
   end
 
   @doc """
@@ -1444,7 +1449,7 @@ defmodule MedEx.Storage.File do
          path = Path.join(dir, digest <> ".index.mej1"),
          {:ok, bytes, stamp} <- read_index_bytes(path, max_bytes),
          true <- Serialization.sha256(bytes) == digest,
-         {:ok, map} <- CanonicalJSON.decode(bytes),
+         {:ok, map} <- CanonicalJSON.decode(bytes, CanonicalJSON.limits(max_bytes, 64_000_000)),
          {:ok, index} <- Serialization.stream_index(map),
          true <- Serialization.bytes(index) == bytes,
          :ok <- index_identity(index, expected) do
@@ -1534,6 +1539,16 @@ defmodule MedEx.Storage.File do
       else: {:error, :index_identity}
   end
 
+  @doc """
+  Publish exact immutable bytes in an already trusted, exclusively owned directory.
+  The caller supplies the format-specific byte bound and staging namespace.
+  Success includes a checked file close and the final directory barrier. A
+  conflicting existing object is never replaced. Unknown outcomes require
+  reconciliation under the existing root custody policy.
+  """
+  @spec install_immutable(binary(), binary(), binary(), keyword()) :: :ok | {:error, term()}
+  def install_immutable(dir, name, bytes, opts), do: Objects.install(dir, name, bytes, opts)
+
   @doc "Sync a local directory entry table after atomic file installation."
   @spec sync_directory(binary()) :: :ok | {:error, term()}
   def sync_directory(dir) when is_binary(dir), do: Objects.sync_directory(dir)
@@ -1585,11 +1600,19 @@ defmodule MedEx.Storage.File do
          {:ok, current} <- root_ownership(s.dir, s.ownership.owner),
          true <- current == s.ownership,
          true <- is_nil(s.view.terminal),
-         :ok <- unchanged_current_chunk(s) do
+         :ok <- unchanged_current_chunk(s),
+         :ok <- current_offset(s) do
       :ok
     else
       {:error, :chunk_changed} = error -> error
       _ -> {:error, :ownership_lost_or_sealed}
+    end
+  end
+
+  defp current_offset(s) do
+    case :file.position(s.fd, :cur) do
+      {:ok, offset} when offset == s.offset -> :ok
+      _ -> {:error, :chunk_changed}
     end
   end
 

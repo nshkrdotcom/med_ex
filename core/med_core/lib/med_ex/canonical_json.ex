@@ -1,14 +1,38 @@
 defmodule MedEx.CanonicalJSON do
   @moduledoc "MEJ1 metadata bytes. Numbers must already be decimal strings."
   @type value :: binary() | boolean() | nil | [value()] | %{binary() => value()}
-  @max_array_entries 100_000
+  @maximum_bytes 268_435_456
+  @maximum_entries 100_000
+
+  @type limits :: %{
+          max_bytes: pos_integer(),
+          max_depth: pos_integer(),
+          max_array_entries: pos_integer(),
+          max_object_entries: pos_integer(),
+          max_nodes: pos_integer()
+        }
 
   @spec encode(value()) :: binary()
   def encode(value), do: emit(value, <<>>)
 
-  @doc "Accept only exact canonical bytes. Re-encoding also rejects duplicate keys."
-  def decode(bytes) when is_binary(bytes) and byte_size(bytes) <= 268_435_456 do
-    with true <- bounded_containers?(bytes, [], false, false),
+  @doc "Construct explicit limits within the MEJ1 representation ceiling."
+  @spec limits(pos_integer(), pos_integer()) :: limits()
+  def limits(max_bytes, max_nodes) do
+    %{
+      max_bytes: max_bytes,
+      max_depth: 16,
+      max_array_entries: @maximum_entries,
+      max_object_entries: @maximum_entries,
+      max_nodes: max_nodes
+    }
+  end
+
+  @doc "Accept only exact canonical bytes within caller-selected structural limits."
+  @spec decode(binary(), limits()) :: {:ok, value()} | {:error, :invalid_mej1}
+  def decode(bytes, limits) when is_binary(bytes) do
+    with true <- valid_limits?(limits),
+         true <- byte_size(bytes) <= limits.max_bytes,
+         true <- scan(bytes, [], 0, limits.max_nodes, limits),
          {:ok, value} <- JSON.decode(bytes),
          true <- encode(value) == bytes do
       {:ok, value}
@@ -19,41 +43,77 @@ defmodule MedEx.CanonicalJSON do
     ArgumentError -> {:error, :invalid_mej1}
   end
 
-  def decode(_), do: {:error, :invalid_mej1}
+  def decode(_, _), do: {:error, :invalid_mej1}
 
-  # Bound the current schemas' maximum array cardinality and nesting before JSON
-  # allocation. Strings/escapes cannot contribute structural commas or braces.
-  # JSON.decode and canonical replay still perform the actual syntax checks.
-  defp bounded_containers?(<<>>, [], false, false), do: true
-  defp bounded_containers?(<<>>, _, _, _), do: false
+  defp valid_limits?(
+         %{
+           max_bytes: bytes,
+           max_depth: depth,
+           max_array_entries: arrays,
+           max_object_entries: objects,
+           max_nodes: nodes
+         } = limits
+       ) do
+    map_size(limits) == 5 and is_integer(bytes) and bytes in 1..@maximum_bytes and
+      is_integer(depth) and depth in 1..16 and is_integer(arrays) and
+      arrays in 1..@maximum_entries and is_integer(objects) and
+      objects in 1..@maximum_entries and is_integer(nodes) and nodes > 0
+  end
 
-  defp bounded_containers?(<<_, rest::binary>>, stack, true, true),
-    do: bounded_containers?(rest, stack, true, false)
+  defp valid_limits?(_), do: false
 
-  defp bounded_containers?(<<92, rest::binary>>, stack, true, false),
-    do: bounded_containers?(rest, stack, true, true)
+  # Count one node for each value/container and each object key. For valid JSON,
+  # a nonempty container has exactly one more entry than its separator count.
+  # Quotes and escapes are consumed by a separate tail-recursive scanner.
+  # JSON.decode and exact replay reject malformed grammar and duplicate keys.
+  # MEJ1 has no unquoted numbers or whitespace, so reject these before allocation.
+  defp scan(<<>>, [], 0, _, _), do: true
+  defp scan(<<>>, _, _, _, _), do: false
 
-  defp bounded_containers?(<<34, rest::binary>>, stack, quoted, false),
-    do: bounded_containers?(rest, stack, not quoted, false)
+  defp scan(<<34, rest::binary>>, stack, depth, nodes, limits) when nodes > 0,
+    do: scan_string(rest, stack, depth, nodes - 1, limits)
 
-  defp bounded_containers?(<<char, rest::binary>>, stack, false, false)
-       when char in [123, 91] and length(stack) < 16,
-       do: bounded_containers?(rest, [{char, 0} | stack], false, false)
+  defp scan(<<char, rest::binary>>, stack, depth, nodes, limits)
+       when char in [123, 91] and nodes > 0 and depth < limits.max_depth do
+    entries = if char == 123, do: limits.max_object_entries, else: limits.max_array_entries
+    scan(rest, [{char, entries - 1} | stack], depth + 1, nodes - 1, limits)
+  end
 
-  defp bounded_containers?(<<char, _::binary>>, _, false, false) when char in [123, 91], do: false
+  defp scan(<<44, rest::binary>>, [{char, remaining} | stack], depth, nodes, limits)
+       when remaining > 0,
+       do: scan(rest, [{char, remaining - 1} | stack], depth, nodes, limits)
 
-  defp bounded_containers?(<<44, rest::binary>>, [{91, commas} | stack], false, false)
-       when commas < @max_array_entries - 1,
-       do: bounded_containers?(rest, [{91, commas + 1} | stack], false, false)
+  defp scan(<<125, rest::binary>>, [{123, _} | stack], depth, nodes, limits),
+    do: scan(rest, stack, depth - 1, nodes, limits)
 
-  defp bounded_containers?(<<44, _::binary>>, [{91, _} | _], false, false), do: false
+  defp scan(<<93, rest::binary>>, [{91, _} | stack], depth, nodes, limits),
+    do: scan(rest, stack, depth - 1, nodes, limits)
 
-  defp bounded_containers?(<<char, rest::binary>>, [_ | stack], false, false)
-       when char in [125, 93],
-       do: bounded_containers?(rest, stack, false, false)
+  defp scan(<<58, rest::binary>>, [{123, _} | _] = stack, depth, nodes, limits),
+    do: scan(rest, stack, depth, nodes, limits)
 
-  defp bounded_containers?(<<_, rest::binary>>, stack, quoted, false),
-    do: bounded_containers?(rest, stack, quoted, false)
+  defp scan(<<"true", rest::binary>>, stack, depth, nodes, limits) when nodes > 0,
+    do: scan(rest, stack, depth, nodes - 1, limits)
+
+  defp scan(<<"false", rest::binary>>, stack, depth, nodes, limits) when nodes > 0,
+    do: scan(rest, stack, depth, nodes - 1, limits)
+
+  defp scan(<<"null", rest::binary>>, stack, depth, nodes, limits) when nodes > 0,
+    do: scan(rest, stack, depth, nodes - 1, limits)
+
+  defp scan(_, _, _, _, _), do: false
+
+  defp scan_string(<<92, _, rest::binary>>, stack, depth, nodes, limits),
+    do: scan_string(rest, stack, depth, nodes, limits)
+
+  defp scan_string(<<34, rest::binary>>, stack, depth, nodes, limits),
+    do: scan(rest, stack, depth, nodes, limits)
+
+  defp scan_string(<<char, rest::binary>>, stack, depth, nodes, limits)
+       when char >= 32 and char != 92,
+       do: scan_string(rest, stack, depth, nodes, limits)
+
+  defp scan_string(_, _, _, _, _), do: false
 
   defp emit(nil, acc), do: <<acc::binary, "null">>
   defp emit(true, acc), do: <<acc::binary, "true">>

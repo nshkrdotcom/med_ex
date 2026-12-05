@@ -183,7 +183,7 @@ defmodule MedEx.Storage.Journal do
     with true <-
            :crypto.hash(:sha256, ["medex.chunk.preamble_body.v4", 0, header, check, metadata]) ==
              checksum,
-         {:ok, identity} <- CanonicalJSON.decode(metadata),
+         {:ok, identity} <- CanonicalJSON.decode(metadata, CanonicalJSON.limits(@max_meta, 7)),
          true <- valid_identity?(identity) and identity_matches?(identity, expected) do
       {:ok, identity, <<header::binary, check::binary, metadata::binary, checksum::binary>>}
     else
@@ -295,7 +295,7 @@ defmodule MedEx.Storage.Journal do
 
   defp authenticate_record([_, _, metadata, payload] = parts, digest) do
     with true <- :crypto.hash(:sha256, ["medex.chunk.record.v4", 0, parts]) == digest,
-         {:ok, record} <- CanonicalJSON.decode(metadata),
+         {:ok, record} <- CanonicalJSON.decode(metadata, CanonicalJSON.limits(@max_meta, 32_712)),
          true <- record["type"] == "group" == (payload != <<>>) do
       {:ok, record}
     else
