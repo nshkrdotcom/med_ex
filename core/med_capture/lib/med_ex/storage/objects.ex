@@ -8,24 +8,9 @@ defmodule MedEx.Storage.Objects do
   # replace a directory here; namespace creation has its own durable barrier.
   def install(dir, name, bytes, opts)
       when is_binary(dir) and is_binary(name) and is_binary(bytes) and is_list(opts) do
-    with true <- Keyword.keyword?(opts),
-         max when is_integer(max) and max in 1..268_435_456 <- opts[:max_bytes],
-         true <- byte_size(bytes) in 1..max and ContractRules.path_id?(name),
-         true <- Path.type(dir) == :absolute and Path.expand(dir) == dir,
-         {:ok, uid} <- EffectiveUID.resolve(),
-         {:ok, stat} <- File.lstat(dir),
-         true <- RootAuthority.trusted_directory_stat?(stat, uid, :private),
-         {:ok, temp} <- temp_path(dir, name, opts[:namespace]),
-         hook when is_function(hook, 1) <- Keyword.get(opts, :hook, fn _ -> :ok end) do
-      target = Path.join(dir, name)
-
-      case File.lstat(target) do
-        {:error, :enoent} -> stage_and_publish(temp, target, bytes, hook)
-        {:ok, _} -> confirm_existing(target, bytes)
-        {:error, reason} -> {:error, {:unknown, reason}}
-      end
-    else
-      _ -> {:error, {:not_committed, :invalid_immutable_target}}
+    case validate_install(dir, name, bytes, opts) do
+      {:ok, temp, hook} -> install_validated(Path.join(dir, name), temp, bytes, hook)
+      :error -> {:error, {:not_committed, :invalid_immutable_target}}
     end
   rescue
     error ->
@@ -38,6 +23,38 @@ defmodule MedEx.Storage.Objects do
   end
 
   def install(_, _, _, _), do: {:error, {:not_committed, :invalid_immutable_target}}
+
+  defp validate_install(dir, name, bytes, opts) do
+    with true <- Keyword.keyword?(opts),
+         max when is_integer(max) and max in 1..268_435_456 <- opts[:max_bytes],
+         true <- byte_size(bytes) in 1..max and ContractRules.path_id?(name),
+         true <- Path.type(dir) == :absolute and Path.expand(dir) == dir,
+         :ok <- validate_private_dir(dir),
+         {:ok, temp} <- temp_path(dir, name, opts[:namespace]),
+         hook when is_function(hook, 1) <- Keyword.get(opts, :hook, fn _ -> :ok end) do
+      {:ok, temp, hook}
+    else
+      _ -> :error
+    end
+  end
+
+  defp validate_private_dir(dir) do
+    with {:ok, uid} <- EffectiveUID.resolve(),
+         {:ok, stat} <- File.lstat(dir),
+         true <- RootAuthority.trusted_directory_stat?(stat, uid, :private) do
+      :ok
+    else
+      _ -> :error
+    end
+  end
+
+  defp install_validated(target, temp, bytes, hook) do
+    case File.lstat(target) do
+      {:error, :enoent} -> stage_and_publish(temp, target, bytes, hook)
+      {:ok, _} -> confirm_existing(target, bytes)
+      {:error, reason} -> {:error, {:unknown, reason}}
+    end
+  end
 
   # These are the existing recognized staging namespaces. No new recovery
   # format or wildcard cleanup policy is introduced.
@@ -54,27 +71,35 @@ defmodule MedEx.Storage.Objects do
   defp stage_and_publish(temp, target, bytes, hook) do
     case :file.open(temp, [:raw, :binary, :write, :exclusive]) do
       {:ok, fd} ->
-        case checked_close(fd, fn ->
-               with :ok <- File.chmod(temp, 0o600),
-                    :ok <- :file.write(fd, bytes),
-                    :ok <- hook.(:before_object_sync),
-                    :ok <- :file.sync(fd),
-                    do: hook.(:after_object_sync)
-             end) do
-          :ok ->
-            publish(temp, target, bytes, hook)
-
-          {:error, {:close_failed, _, _} = reason} ->
-            {:error, {:unknown, reason}}
-
-          {:error, reason} ->
-            cleanup_temp(temp)
-            {:error, {:not_committed, reason}}
-        end
+        finish_staged(
+          checked_close(fd, fn -> write_staged(fd, temp, bytes, hook) end),
+          temp,
+          target,
+          bytes,
+          hook
+        )
 
       {:error, reason} ->
         {:error, {:not_committed, reason}}
     end
+  end
+
+  defp write_staged(fd, temp, bytes, hook) do
+    with :ok <- File.chmod(temp, 0o600),
+         :ok <- :file.write(fd, bytes),
+         :ok <- hook.(:before_object_sync),
+         :ok <- :file.sync(fd),
+         do: hook.(:after_object_sync)
+  end
+
+  defp finish_staged(:ok, temp, target, bytes, hook), do: publish(temp, target, bytes, hook)
+
+  defp finish_staged({:error, {:close_failed, _, _} = reason}, _temp, _target, _bytes, _hook),
+    do: {:error, {:unknown, reason}}
+
+  defp finish_staged({:error, reason}, temp, _target, _bytes, _hook) do
+    cleanup_temp(temp)
+    {:error, {:not_committed, reason}}
   end
 
   defp publish(temp, target, bytes, hook) do
@@ -135,21 +160,23 @@ defmodule MedEx.Storage.Objects do
 
     with {:ok, %{size: ^size} = stamp} <- regular_file_stamp(path, size),
          {:ok, fd} <- :file.open(path, [:raw, :binary, :read]) do
-      checked_close(fd, fn ->
-        with {:ok, before} <- :file.read_file_info(fd, time: :posix),
-             true <- file_stamp(File.Stat.from_record(before)) == stamp,
-             {:ok, ^bytes} <- :file.read(fd, size + 1),
-             :ok <- :file.sync(fd),
-             {:ok, after_record} <- :file.read_file_info(fd, time: :posix),
-             true <- file_stamp(File.Stat.from_record(after_record)) == stamp,
-             {:ok, ^stamp} <- regular_file_stamp(path, size) do
-          :ok
-        else
-          {:error, reason} -> {:error, reason}
-          _ -> {:error, :immutable_conflict}
-        end
-      end)
+      checked_close(fd, fn -> verify_existing_fd(fd, path, bytes, size, stamp) end)
     else
+      _ -> {:error, :immutable_conflict}
+    end
+  end
+
+  defp verify_existing_fd(fd, path, bytes, size, stamp) do
+    with {:ok, before} <- :file.read_file_info(fd, time: :posix),
+         true <- file_stamp(File.Stat.from_record(before)) == stamp,
+         {:ok, ^bytes} <- :file.read(fd, size + 1),
+         :ok <- :file.sync(fd),
+         {:ok, after_record} <- :file.read_file_info(fd, time: :posix),
+         true <- file_stamp(File.Stat.from_record(after_record)) == stamp,
+         {:ok, ^stamp} <- regular_file_stamp(path, size) do
+      :ok
+    else
+      {:error, reason} -> {:error, reason}
       _ -> {:error, :immutable_conflict}
     end
   end

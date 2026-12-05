@@ -54,13 +54,17 @@ defmodule MedEx.CanonicalJSON do
            max_nodes: nodes
          } = limits
        ) do
-    map_size(limits) == 5 and is_integer(bytes) and bytes in 1..@maximum_bytes and
-      is_integer(depth) and depth in 1..16 and is_integer(arrays) and
-      arrays in 1..@maximum_entries and is_integer(objects) and
-      objects in 1..@maximum_entries and is_integer(nodes) and nodes > 0
+    map_size(limits) == 5 and
+      in_range?(bytes, 1..@maximum_bytes) and
+      in_range?(depth, 1..16) and
+      in_range?(arrays, 1..@maximum_entries) and
+      in_range?(objects, 1..@maximum_entries) and
+      is_integer(nodes) and nodes > 0
   end
 
   defp valid_limits?(_), do: false
+
+  defp in_range?(value, range), do: is_integer(value) and value in range
 
   # Count one node for each value/container and each object key. For valid JSON,
   # a nonempty container has exactly one more entry than its separator count.
