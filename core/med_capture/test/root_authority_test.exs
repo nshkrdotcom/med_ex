@@ -11,7 +11,11 @@ defmodule MedEx.RootAuthorityTest.Host do
 
   def handle_call({:med_ex_begin_consumer, _path, scope, :read, _parent}, {caller, _}, state) do
     send(state.test, {:admitted, scope, caller})
-    {:noreply, Map.merge(state, %{scope: scope, caller: caller, status: :active})}
+
+    case Map.get(state, :begin_status, :active) do
+      :absent -> {:noreply, Map.merge(state, %{scope: scope, caller: caller, status: :absent})}
+      status -> {:noreply, Map.merge(state, %{scope: scope, caller: caller, status: status})}
+    end
   end
 
   def handle_call(
@@ -142,5 +146,19 @@ defmodule MedEx.RootAuthorityTest do
     started = System.monotonic_time(:millisecond)
     assert {:error, :root_owner_unavailable} = RootAuthority.request(f.owner, f.root)
     assert System.monotonic_time(:millisecond) - started < 2_000
+  end
+
+  test "lost begin reply whose readback is absent fails closed without scope admission", f do
+    {:ok, owner} =
+      GenServer.start(MedEx.RootAuthorityTest.Host, %{
+        test: self(),
+        reply: {:ok, f.proof},
+        begin_status: :absent
+      })
+
+    on_exit(fn -> if Process.alive?(owner), do: GenServer.stop(owner) end)
+
+    assert {:error, :root_scope_unavailable} =
+             RootAuthority.begin_consumer(owner, f.root, f.proof, :read)
   end
 end

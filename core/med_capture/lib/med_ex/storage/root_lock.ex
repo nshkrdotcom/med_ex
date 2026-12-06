@@ -26,21 +26,40 @@ defmodule MedEx.Storage.RootLock do
   end
 
   defp create_inode(path) do
-    case :file.open(path, [:raw, :binary, :write, :exclusive]) do
+    tmp = path <> ".tmp." <> Objects.nonce()
+
+    case :file.open(tmp, [:raw, :binary, :write, :exclusive]) do
       {:ok, fd} ->
-        result = with :ok <- File.chmod(path, 0o600), do: :file.sync(fd)
+        result = with :ok <- File.chmod(tmp, 0o600), do: :file.sync(fd)
 
         case :file.close(fd) do
-          :ok -> result
-          _ -> System.halt(1)
-        end
+          :ok ->
+            link_inode(tmp, path, result)
 
-      {:error, :eexist} ->
-        :ok
+          _ ->
+            System.halt(1)
+        end
 
       error ->
         error
     end
+  end
+
+  defp link_inode(tmp, path, :ok) do
+    result =
+      case File.ln(tmp, path) do
+        :ok -> :ok
+        {:error, :eexist} -> :ok
+        error -> error
+      end
+
+    _ = File.rm(tmp)
+    result
+  end
+
+  defp link_inode(tmp, _path, error) do
+    _ = File.rm(tmp)
+    error
   end
 
   @doc "Return the exact private regular lock inode; never follow a link."

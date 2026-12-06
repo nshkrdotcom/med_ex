@@ -59,4 +59,22 @@ defmodule MedEx.Storage.RootLockProtocolTest do
     assert {:ok, identity} = RootLock.ensure_file(path, uid)
     assert {:ok, ^identity} = RootLock.ensure_file(path, uid)
   end
+
+  test "concurrent ensure_file callers converge on one lock inode" do
+    root = Path.join(System.tmp_dir!(), "root-lock-race-" <> Objects.nonce())
+    File.mkdir!(root)
+    File.chmod!(root, 0o700)
+    on_exit(fn -> File.rm_rf!(root) end)
+    {:ok, uid} = EffectiveUID.resolve()
+    path = Path.join(root, "lock")
+
+    results =
+      1..8
+      |> Enum.map(fn _ -> Task.async(fn -> RootLock.ensure_file(path, uid) end) end)
+      |> Task.await_many(5_000)
+
+    identities = Enum.map(results, fn {:ok, id} -> id end)
+    assert length(Enum.uniq(identities)) == 1
+    assert {:ok, hd(identities)} == RootLock.file_identity(path, uid)
+  end
 end

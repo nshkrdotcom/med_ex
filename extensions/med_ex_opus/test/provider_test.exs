@@ -105,6 +105,69 @@ defmodule MedEx.Opus.ProviderTest do
     end
   end
 
+  test "hard-killing the BEAM reaps both the opus guardian and a stopped codec child" do
+    assert :os.type() == {:unix, :linux}
+    ebin = Path.dirname(:code.which(Provider))
+    pid_file = Path.join(System.tmp_dir!(), "opus-kill-#{System.unique_integer([:positive])}")
+    on_exit(fn -> File.rm(pid_file) end)
+
+    code = """
+    {:ok, provider} = MedEx.Opus.Provider.start_link(owner: self())
+    port = :sys.get_state(provider).port
+    {:os_pid, guardian} = Port.info(port, :os_pid)
+    [worker] = "/proc/\#{guardian}/task/\#{guardian}/children" |> File.read!() |> String.split() |> Enum.map(&String.to_integer/1)
+    {_, 0} = System.cmd("kill", ["-STOP", "--", to_string(worker)])
+    File.write!(#{inspect(pid_file)}, "\#{guardian} \#{worker}")
+    receive do :never -> :ok end
+    """
+
+    port =
+      Port.open({:spawn_executable, System.find_executable("elixir")}, [
+        :binary,
+        :exit_status,
+        :stderr_to_stdout,
+        args: ["-pa", ebin, "-e", code]
+      ])
+
+    {:os_pid, beam_pid} = Port.info(port, :os_pid)
+    deadline = System.monotonic_time(:millisecond) + 5_000
+
+    {guardian, worker} =
+      Stream.repeatedly(fn ->
+        if File.exists?(pid_file) do
+          case String.split(File.read!(pid_file)) do
+            [g, w] -> {String.to_integer(g), String.to_integer(w)}
+            _ -> nil
+          end
+        else
+          nil
+        end
+      end)
+      |> Enum.find(fn
+        nil ->
+          assert System.monotonic_time(:millisecond) < deadline
+          Process.sleep(20)
+          false
+
+        _ ->
+          true
+      end)
+
+    try do
+      assert {_, 0} = System.cmd("kill", ["-KILL", "--", to_string(beam_pid)])
+      assert_receive {^port, {:exit_status, _}}, 3_000
+      reap_deadline = System.monotonic_time(:millisecond) + 3_000
+      await_native_exit(guardian, reap_deadline)
+      await_native_exit(worker, reap_deadline)
+    after
+      if Port.info(port) != nil, do: Port.close(port)
+
+      for p <- [worker, guardian] do
+        if File.exists?("/proc/#{p}"), do: System.cmd("kill", ["-KILL", "--", to_string(p)])
+      end
+    end
+  end
+
   defp await_native_exit(pid, deadline) do
     if File.exists?("/proc/#{pid}") do
       assert System.monotonic_time(:millisecond) < deadline, "native worker survived retirement"
