@@ -76,5 +76,22 @@ defmodule MedEx.Storage.RootLockProtocolTest do
     identities = Enum.map(results, fn {:ok, id} -> id end)
     assert length(Enum.uniq(identities)) == 1
     assert {:ok, hd(identities)} == RootLock.file_identity(path, uid)
+    assert File.ls!(root) == ["lock"]
+    assert Bitwise.band(File.stat!(path).mode, 0o777) == 0o600
+  end
+
+  test "existing lock does not authorize removal of another staging inode" do
+    root = Path.join(System.tmp_dir!(), "root-lock-stage-" <> Objects.nonce())
+    File.mkdir!(root)
+    File.chmod!(root, 0o700)
+    on_exit(fn -> File.rm_rf!(root) end)
+    {:ok, uid} = EffectiveUID.resolve()
+    path = Path.join(root, "lock")
+    stage = path <> ".tmp." <> Objects.nonce()
+    File.write!(stage, "other initializer")
+    assert {:ok, identity} = RootLock.ensure_file(path, uid)
+    assert {:ok, ^identity} = RootLock.ensure_file(path, uid)
+    assert File.read!(stage) == "other initializer"
+    assert Enum.sort(File.ls!(root)) == Enum.sort(["lock", Path.basename(stage)])
   end
 end

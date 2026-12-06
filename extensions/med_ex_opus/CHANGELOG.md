@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.4.1] - 2026-12-06
+
+- Align package identity and ecosystem requirements for the coordinated release.
+  No additional production behavior change is claimed for this package.
+- Qualification of this candidate is pending; prior results do not qualify it.
+
 All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),

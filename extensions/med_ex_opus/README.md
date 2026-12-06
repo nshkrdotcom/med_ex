@@ -14,11 +14,11 @@
 `med_ex_opus` encodes mono PCM into Opus for applications that own their media
 pipeline. It uses a native Port and pinned libopus, and requires Elixir
 `~> 1.20` and `elixir_make`. It does not depend on `med_ex`, `med_ex_rtc`,
-Phoenix or a host registry. Add `{:med_ex_opus, "~> 0.4.0"}` to the host's
+Phoenix or a host registry. Add `{:med_ex_opus, "~> 0.4.1"}` to the host's
 dependencies. Build from `extensions/med_ex_opus` when working from source.
 
-The 0.4.0 release archive remains immutable. This source README does not
-authorize rebuilding or republishing different bytes under that version.
+The 0.4.0 release archive remains immutable. The 0.4.1 candidate has a new
+package identity and requires fresh source, native and installed qualification.
 
 ## One encoder, one owner
 
@@ -137,7 +137,7 @@ accepts the same payload. The emitted `OPUS_BUSY_PORT` record identifies OTP,
 ERTS and the observed delivery counts. This does not substitute for the real
 encoder stall test in `test/provider_test.exs` or prove the production provider's
 new refusal/error/operation-ID contract. Complete both branches before applying
-the conditional `:nosuspend` change and choosing a 0.4.1 candidate.
+the conditional `:nosuspend` change in the current 0.4.1 candidate. No native change is claimed here.
 
 The independent Python decoder honors the exact absolute
 `MED_EX_OPUS_DECODER` shared-library override. A missing, invalid or unloadable

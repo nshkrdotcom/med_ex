@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.3.3] - 2026-12-06
+
+- Align package identity and ecosystem requirements for the coordinated release.
+  No additional production behavior change is claimed for this package.
+- Qualification of this candidate is pending; prior results do not qualify it.
+
 ## [0.3.2] - 2026-12-03
 
 - Require both exact PeerConnection DOWN proof and Provider DOWN before close

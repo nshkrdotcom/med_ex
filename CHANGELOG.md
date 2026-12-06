@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.1] - 2026-12-06
+
+- Check root-lock staging removal and parent-directory synchronization; preserve
+  uncertain staging evidence and never unlink the published lock inode.
+- Add lock publication concurrency and independent staging-file regressions.
+- Qualification of this candidate is pending; prior results do not qualify it.
+
 ## [0.7.0] - 2026-12-05
 
 - Require explicit canonical JSON resource limits (`CanonicalJSON.decode/2`) and

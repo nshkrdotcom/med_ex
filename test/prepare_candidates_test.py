@@ -145,7 +145,7 @@ else:
 +args=sys.argv[1:]
 +if len(args)==4 and args[2]=='show' and args[3].split(':')[0] in ['b55724ea3c48fe570e4e45bfe4eae954d70703c0','5e58c0a2a568a39ec9876dda03d13ce7bba5fc00']:
 + path=args[3].split(':',1)[1]
-+ print('0.3.1' if 'med_ex_rtc' in path else '0.4.0' if 'med_ex_opus' in path or args[3].startswith('5e58') else '0.5.0')
++ print('0.3.1' if 'med_ex_rtc' in path else os.environ.get('TEST_BASELINE_OPUS_VERSION','0.4.0') if 'med_ex_opus' in path else '0.4.0' if args[3].startswith('5e58') else '0.5.0')
 +else:os.execv(""".replace('\n+','\n') + repr(real_git) + ", [" + repr(real_git) + "]+args)\n")
         for repo in (self.sdk, self.fabric):
             self.commit(repo)
@@ -300,10 +300,22 @@ else:
         data = json.loads(self.expectations.read_text())
         data["packages"]["med_ex_opus"] = dict(origin="candidate", source_revision=self.git(self.sdk, "rev-parse", "HEAD"))
         self.expectations.write_text(json.dumps(data))
-        result = self.run_stage("build")
+        result = self.run_stage("build", TEST_BASELINE_OPUS_VERSION=self.versions["med_ex_opus"])
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Unchanged package version requires", result.stderr)
         self.assertFalse(self.out.exists())
+
+    def test_new_opus_version_can_build_new_candidate(self):
+        self.select("med_ex_opus")
+        data = json.loads(self.expectations.read_text())
+        data["packages"]["med_ex_opus"] = dict(
+            origin="candidate", source_revision=self.git(self.sdk, "rev-parse", "HEAD"))
+        self.expectations.write_text(json.dumps(data))
+        result = self.run_stage("build", TEST_BASELINE_OPUS_VERSION="0.4.0")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        entry = json.loads((self.out / "candidate-inputs.json").read_text())["packages"]["med_ex_opus"]
+        self.assertEqual(entry["origin"], "candidate")
+        self.assertEqual(entry["version"], self.versions["med_ex_opus"])
 
 
 if __name__ == "__main__":

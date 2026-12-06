@@ -38,10 +38,9 @@ defmodule MedEx.Build.EcosystemQC do
            [--artifacts MANIFEST --expectations EXPECTATIONS] [--released MANIFEST]
          build_support/qualify_ecosystem.sh verify-proof --evidence SDK_EVIDENCE
            --artifacts CONSUMING_MANIFEST --expectations CONSUMING_EXPECTATIONS
-  SDK release --all selects only the three SDK packages. Retained Opus 0.4.0
-  requires its original archive, genuine lock and independently trusted source
-  evidence; pass --released and --expectations. No release gate rebuilds that
-  unchanged identity. See guides/releasing.md for provisioning and provenance.
+  SDK release --all selects only the three SDK packages. New Opus 0.4.1 requires
+  its own candidate archive, genuine lock and native evidence. Released identities
+  still require their original archive and independently trusted provenance. See guides/releasing.md for provisioning and provenance.
     --repos DIR      Parent directory of med_ex and med_fabric
     --base REV       Change base for plan/dev (default HEAD in each repo)
     --evidence DIR   Private receipt directory, required for resume/status

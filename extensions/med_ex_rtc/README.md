@@ -11,14 +11,14 @@
   <a href="https://hexdocs.pm/med_ex_rtc/"><img src="https://img.shields.io/badge/HexDocs-documentation-blue" alt="med_ex_rtc HexDocs documentation" /></a>
 </p>
 
-> **Release stability.** `med_ex_rtc` 0.3.2 consolidates the owner-bound peer
+> **Release stability.** `med_ex_rtc` 0.3.3 consolidates the owner-bound peer
 > lifecycle and close-proof contract into a stable interface; major breaking
 > changes are expected to be less frequent going forward.
 
 `med_ex_rtc` sends externally encoded Opus packets over WebRTC. It provides an
 owner-bound peer for hosts that manage their own signaling and authorization.
 It requires Elixir `~> 1.20`, ExWebRTC `~> 0.18.0` and ExRTP `~> 0.4.1`, with no
-dependency on `med_ex` or `med_ex_opus`. Add `{:med_ex_rtc, "~> 0.3.2"}` to the
+dependency on `med_ex` or `med_ex_opus`. Add `{:med_ex_rtc, "~> 0.3.3"}` to the
 host's dependencies. Build from `extensions/med_ex_rtc` when working from source.
 
 ## Owner-bound peer

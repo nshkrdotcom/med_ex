@@ -28,7 +28,7 @@ clinical acquisition, review and observation delivery. The same primitives
 apply to industrial monitoring, scientific instrumentation, robotics, energy
 systems and other connected-device applications.
 
-> **Release note.** MedEx 0.7.0 pairs revision-4 append storage with the
+> **Release note.** MedEx 0.7.1 pairs revision-4 append storage with the
 > revision-3 SDK receipt, wire, and ownership contracts. These core interfaces
 > are settling, though targeted refinements may still occur as operational
 > experience grows.
@@ -37,15 +37,15 @@ systems and other connected-device applications.
 
 | Package | Version | Build | Runtime purpose |
 |---|---|---|---|
-| [med_ex](https://hex.pm/packages/med_ex) | 0.7.0 | Weld package projection | Technical contracts and durable streams |
-| [med_ex_opus](https://hex.pm/packages/med_ex_opus) | 0.4.0 | Direct Mix | Owner-bound Opus encoder |
-| [med_ex_rtc](https://hex.pm/packages/med_ex_rtc) | 0.3.2 | Direct Mix | Owner-bound WebRTC/RTP peer |
+| [med_ex](https://hex.pm/packages/med_ex) | 0.7.1 | Weld package projection | Technical contracts and durable streams |
+| [med_ex_opus](https://hex.pm/packages/med_ex_opus) | 0.4.1 | Direct Mix | Owner-bound Opus encoder |
+| [med_ex_rtc](https://hex.pm/packages/med_ex_rtc) | 0.3.3 | Direct Mix | Owner-bound WebRTC/RTP peer |
 
 The optional providers have no dependency on this base package or on each other.
 The base starts no recording or media service and contains no browser assets.
 
 ```elixir
-def deps, do: [{:med_ex, "~> 0.7.0"}]
+def deps, do: [{:med_ex, "~> 0.7.1"}]
 ```
 
 Use Elixir `~> 1.20`. The source toolchain pins Elixir 1.20.5-otp-29, OTP 29.1.2 and Node 24.19.0
@@ -53,7 +53,7 @@ in `.tool-versions`. SDK API revision 3 uses storage schema v4: bounded MEH4/MEC
 append chunks, chunk-range segments and schema-4 indexes. MEX1 wire framing and
 nine-field receipt semantics remain unchanged. The integrating host owns its
 acquisition/control protocols, RPC encoding, source authentication and policy.
-RTC 0.3.2 separates peer authority
+RTC 0.3.3 separates peer authority
 from packet freshness.
 
 ## Recording
