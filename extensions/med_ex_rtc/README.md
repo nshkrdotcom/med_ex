@@ -121,6 +121,15 @@ excluded and remains **NOT RUN**. Browser and deployment NAT/TURN behavior must
 also be qualified in the deployment environment. A source/static check does
 not establish WebRTC, native DTLS, browser or relay qualification.
 
+If the Linux test build reports `libsrtp2.so.1: cannot open shared object file`,
+rebuild the SRTP NIF from the RTC project in the same environment used to run
+the tests:
+
+```sh
+MIX_ENV=test mix deps.compile ex_libsrtp --force
+mix test
+```
+
 **License:** [MIT](LICENSE).
 
 ### Pinned dependency review
