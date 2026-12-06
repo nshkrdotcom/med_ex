@@ -1,7 +1,5 @@
 # Architecture and composition
 
-> **Reliability candidate status:** partial source implementation only. Release is blocked; compilation and qualification are not established. See the paired Fabric engineering handoff and reliability ledger. Historical assessments below are not evidence for this candidate.
-
 The public `:med_ex` OTP application combines two private source components: the
 pure `core/med_core` contracts and the `core/med_capture` storage/writer layer.
 Weld constructs the package through `:package_projection`; root Mix compiles
