@@ -9,23 +9,27 @@ defmodule MedEx.Storage.RootLock do
   alias MedEx.Storage.Objects
 
   @doc "Create the lock inode once, durably, and return its checked identity."
-  def ensure_file(path, uid) when is_binary(path) and is_integer(uid) do
-    with :ok <- ensure_inode(path),
+  def ensure_file(path, uid), do: ensure_file(path, uid, fn _ -> :ok end)
+
+  @doc false
+  def ensure_file(path, uid, hook)
+      when is_binary(path) and is_integer(uid) and is_function(hook, 1) do
+    with :ok <- ensure_inode(path, hook),
          {:ok, identity} <- file_identity(path, uid),
          :ok <- Objects.sync_directory(Path.dirname(path)) do
       {:ok, identity}
     end
   end
 
-  defp ensure_inode(path) do
+  defp ensure_inode(path, hook) do
     case File.lstat(path) do
       {:ok, _} -> :ok
-      {:error, :enoent} -> create_inode(path)
+      {:error, :enoent} -> create_inode(path, hook)
       error -> error
     end
   end
 
-  defp create_inode(path) do
+  defp create_inode(path, hook) do
     tmp = path <> ".tmp." <> Objects.nonce()
 
     case :file.open(tmp, [:raw, :binary, :write, :exclusive]) do
@@ -34,7 +38,7 @@ defmodule MedEx.Storage.RootLock do
 
         case :file.close(fd) do
           :ok ->
-            link_inode(tmp, path, result)
+            link_inode(tmp, path, result, hook)
 
           _ ->
             System.halt(1)
@@ -45,16 +49,21 @@ defmodule MedEx.Storage.RootLock do
     end
   end
 
-  defp link_inode(tmp, path, :ok) do
-    case File.ln(tmp, path) do
+  defp link_inode(tmp, path, :ok, hook) do
+    result = with :ok <- hook.(:before_link), do: File.ln(tmp, path)
+
+    case result do
       :ok ->
         # Establish publication before removing our staging name. A failed
         # barrier leaves the staging name available for stopped inspection.
-        with :ok <- Objects.sync_directory(Path.dirname(path)), do: remove_stage(tmp)
+        with :ok <- hook.(:before_publish_sync),
+             :ok <- Objects.sync_directory(Path.dirname(path)) do
+          remove_stage(tmp, hook)
+        end
 
       {:error, :eexist} ->
         # Another initializer won. Do not touch its final inode.
-        remove_stage(tmp)
+        remove_stage(tmp, hook)
 
       error ->
         # Do not discard the only staging evidence of uncertain publication.
@@ -62,17 +71,21 @@ defmodule MedEx.Storage.RootLock do
     end
   end
 
-  defp link_inode(tmp, _path, error) do
+  defp link_inode(tmp, _path, error, hook) do
     # No publication was attempted. Only the staging name created by this
     # invocation is eligible for cleanup.
-    case remove_stage(tmp) do
+    case remove_stage(tmp, hook) do
       :ok -> error
       cleanup_error -> cleanup_error
     end
   end
 
-  defp remove_stage(tmp) do
-    with :ok <- File.rm(tmp), do: Objects.sync_directory(Path.dirname(tmp))
+  defp remove_stage(tmp, hook) do
+    with :ok <- hook.(:before_remove),
+         :ok <- File.rm(tmp),
+         :ok <- hook.(:before_remove_sync) do
+      Objects.sync_directory(Path.dirname(tmp))
+    end
   end
 
   @doc "Return the exact private regular lock inode; never follow a link."

@@ -94,4 +94,46 @@ defmodule MedEx.Storage.RootLockProtocolTest do
     assert File.read!(stage) == "other initializer"
     assert Enum.sort(File.ls!(root)) == Enum.sort(["lock", Path.basename(stage)])
   end
+
+  test "failed publication and cleanup barriers retain the appropriate lock evidence" do
+    {:ok, uid} = EffectiveUID.resolve()
+
+    for {barrier, published?, staged?} <- [
+          {:before_link, false, true},
+          {:before_publish_sync, true, true},
+          {:before_remove, true, true},
+          {:before_remove_sync, true, false}
+        ] do
+      root = Path.join(System.tmp_dir!(), "root-lock-barrier-" <> Objects.nonce())
+      File.mkdir!(root)
+      File.chmod!(root, 0o700)
+      on_exit(fn -> File.rm_rf!(root) end)
+      path = Path.join(root, "lock")
+      foreign = path <> ".tmp.foreign"
+      File.write!(foreign, "foreign")
+
+      hook = fn
+        ^barrier -> {:error, :eio}
+        _ -> :ok
+      end
+
+      assert {:error, :eio} = RootLock.ensure_file(path, uid, hook)
+      assert File.exists?(path) == published?
+      assert File.read!(foreign) == "foreign"
+
+      stages = Path.wildcard(path <> ".tmp.*") -- [foreign]
+      assert length(stages) == 1 == staged?
+
+      if published? do
+        assert {:ok, id} = RootLock.file_identity(path, uid)
+
+        for stage <- stages do
+          assert {:ok, ^id} = RootLock.file_identity(stage, uid)
+        end
+
+        assert {:ok, ^id} = RootLock.ensure_file(path, uid)
+        assert Path.wildcard(path <> ".tmp.*") -- [foreign] == stages
+      end
+    end
+  end
 end

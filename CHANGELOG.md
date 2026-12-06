@@ -2,6 +2,7 @@
 
 ## [0.7.1] - 2026-12-06
 
+- Exercise root-lock link, removal and directory sync failure barriers.
 - Check root-lock staging removal and parent-directory synchronization; preserve
   uncertain staging evidence and never unlink the published lock inode.
 - Add lock publication concurrency and independent staging-file regressions.
