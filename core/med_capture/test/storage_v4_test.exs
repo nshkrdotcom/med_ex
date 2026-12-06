@@ -133,6 +133,72 @@ defmodule MedEx.StorageV4Test do
     end
   end
 
+  test "layout rejects malformed chunk namespace, links and anchors", f do
+    {:ok, spec} = descriptor()
+    dir = fixture(f, "rollover-v4")
+    opts = [stream: spec, fence: "fence-1", root_owner: f.root_owner]
+    assert {:ok, prefix} = Store.recover(dir, opts)
+    assert {:ok, index} = F.verified(prefix)
+    first = Path.join(dir, Journal.chunk_name(1))
+    last = Path.join(dir, Journal.chunk_name(2))
+    first_bytes = File.read!(first)
+    last_bytes = File.read!(last)
+    layout = fn -> Store.inspect_sealed_layout(dir, index, prefix.receipt, f.root_owner) end
+    assert :ok = layout.()
+
+    for {path, bytes, offset} <- [
+          {first, first_bytes, 0},
+          {first, first_bytes, 96},
+          {first, first_bytes, 128},
+          {first, first_bytes, byte_size(first_bytes) - 1},
+          {last, last_bytes, 8},
+          {last, last_bytes, byte_size(last_bytes) - 33}
+        ] do
+      <<head::binary-size(^offset), byte, tail::binary>> = bytes
+      File.write!(path, [head, <<Bitwise.bxor(byte, 1)>>, tail])
+      assert {:error, :unverified_sealed_layout} = layout.()
+      File.write!(path, bytes)
+      assert :ok = layout.()
+    end
+
+    wrong = Path.join(dir, Journal.chunk_name(3))
+    File.rename!(first, wrong)
+    assert {:error, :unverified_sealed_layout} = layout.()
+    File.rename!(wrong, first)
+
+    target = Path.join(f.root, "detached-chunk")
+    File.rename!(first, target)
+    File.ln_s!(target, first)
+    assert {:error, :unverified_sealed_layout} = layout.()
+    File.rm!(first)
+    File.rename!(target, first)
+    assert :ok = layout.()
+  end
+
+  test "adjacent identity and terminal anchors must have an exact chain", f do
+    identity = %{fence: "f1", stream_id: f.spec.stream_id, journal_id: "journal"}
+    record = MedEx.Storage.Preflight.identity(f.spec, "f1", "journal", nil)
+    terminal = %{schema: "medex.journal.v4", type: "terminal", status: :interrupted,
+                 reason: "source_interrupted"}
+    preamble = Journal.preamble(1, identity)
+    {first, first_digest} = Journal.envelope(1, Journal.zero(), record)
+    path = Path.join(f.root, "anchor.mec4")
+
+    for {generation, prior, valid?} <- [
+          {2, first_digest, true},
+          {2, Journal.zero(), false},
+          {3, first_digest, false}
+        ] do
+      {last, digest} = Journal.envelope(generation, prior, terminal)
+      File.write!(path, [preamble, first, last])
+      result = Journal.layout_chunk(path, 1, identity, record, {generation, digest, terminal})
+
+      if valid?,
+        do: assert({:ok, _} = result),
+        else: assert({:error, :sealed_layout_changed} = result)
+    end
+  end
+
   test "cold successor resolves exact sibling fence without historical copies", f do
     {:ok, spec} = descriptor()
     parent = fixture(f, "successor-v4")

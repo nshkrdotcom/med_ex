@@ -211,9 +211,18 @@ defmodule MedEx.Storage.Journal do
              {:ok, _, bytes} <- read_preamble_body(fd, header, check, identity, length, size),
              preamble_size = byte_size(bytes),
              true <- size >= preamble_size + 117,
-             {:ok, identity_end} <- layout_identity(fd, first_record, preamble_size, size),
+             {:ok, identity_end, identity_digest} <-
+               layout_identity(fd, first_record, preamble_size, size),
              {:ok, terminal_start} <-
-               layout_terminal(fd, terminal, previous, preamble_size, identity_end, size),
+               layout_terminal(
+                 fd,
+                 terminal,
+                 previous,
+                 preamble_size,
+                 identity_end,
+                 identity_digest,
+                 size
+               ),
              {:ok, <<trailer::binary-size(32)>>} <- :file.pread(fd, size - 32, 32),
              {:ok, after_record} <- :file.read_file_info(fd, time: :posix),
              true <- Objects.file_stamp(File.Stat.from_record(after_record)) == stamp,
@@ -239,31 +248,48 @@ defmodule MedEx.Storage.Journal do
     end
   end
 
-  defp layout_identity(_fd, nil, start, _size), do: {:ok, start}
+  defp layout_identity(_fd, nil, start, _size), do: {:ok, start, nil}
 
   defp layout_identity(fd, metadata, start, size) do
     length = 116 + byte_size(Serialization.bytes(metadata))
 
     with true <- start + length <= size,
-         {:ok, previous, _} <- layout_anchor(fd, start, 1, metadata),
+         {:ok, previous, digest} <- layout_anchor(fd, start, 1, metadata),
          true <- previous == @zero do
-      {:ok, start + length}
+      {:ok, start + length, digest}
     else
       _ -> {:error, :sealed_layout_changed}
     end
   end
 
-  defp layout_terminal(_fd, nil, _previous, _preamble, _identity_end, size), do: {:ok, size}
+  defp layout_terminal(_fd, nil, _previous, _preamble, _identity_end, _digest, size),
+    do: {:ok, size}
 
-  defp layout_terminal(fd, {generation, digest, metadata}, previous, preamble, identity_end, size) do
+  defp layout_terminal(
+         fd,
+         {generation, digest, metadata},
+         previous,
+         preamble,
+         identity_end,
+         identity_digest,
+         size
+       ) do
     start = size - 116 - byte_size(Serialization.bytes(metadata))
 
-    with true <- start >= identity_end and generation > previous.generation,
+    # Both anchors are authenticated. When they are adjacent, the intervening
+    # chain is known exactly; do not accept a claimed generation gap or an
+    # unrelated digest. Otherwise this is deliberately only a layout proof.
+    {prior_end, prior_generation, expected_digest} =
+      if is_nil(identity_digest),
+        do: {preamble, previous.generation, previous.digest},
+        else: {identity_end, 1, identity_digest}
+
+    with true <- start >= prior_end,
          {:ok, prior_digest, ^digest} <- layout_anchor(fd, start, generation, metadata),
          true <-
-           if(start == preamble,
-             do: generation == previous.generation + 1 and prior_digest == previous.digest,
-             else: generation > previous.generation + 1
+           if(start == prior_end,
+             do: generation == prior_generation + 1 and prior_digest == expected_digest,
+             else: generation > prior_generation + 1
            ) do
       {:ok, start}
     else

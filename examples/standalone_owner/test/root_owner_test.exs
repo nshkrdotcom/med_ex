@@ -112,32 +112,93 @@ defmodule StandaloneOwner.RootOwnerTest do
              """)
   end
 
-  defp child(body) do
+  test "killed live writer stops its domain and a cold successor retains the ACK" do
+    root = fresh_root()
+    on_exit(fn -> File.rm_rf!(root) end)
+
+    {output, 1} =
+      run_child(root, """
+      {:ok, guard} = StandaloneOwner.RootOwner.start_link(root)
+      {:ok, state} = StandaloneOwner.open(Path.join(root, "local-1"), guard)
+      {:ok, pending} = StandaloneOwner.stage(state, StandaloneOwner.frame(state.stream, 0, <<1::256>>))
+      {:ok, ready} = StandaloneOwner.settle(pending)
+      1 = ready.receipt.durable_sequence
+      IO.puts("ACK:" <> Base.encode64(MedEx.Serialization.bytes(ready.receipt)))
+      Process.unlink(ready.writer)
+      Process.exit(ready.writer, :kill)
+      Process.sleep(5_000)
+      System.halt(42)
+      """)
+
+    assert [_, encoded] = Regex.run(~r/^ACK:([A-Za-z0-9+\/=]+)$/m, output)
+    receipt = Base.decode64!(encoded)
+    previous = Path.join([root, "local-1", "00000001.mec4"])
+    original = File.read!(previous)
+
+    # Require the actual lock to become available; no deletion or replacement
+    # of the old inode. A stalled helper makes this test fail.
+    assert {_, 0} = System.cmd("flock", ["-w", "5", Path.join(root, ".capture-root.lock"), "true"])
+
+    assert {output, 0} =
+             run_child(root, """
+             {:ok, guard} = StandaloneOwner.RootOwner.start_link(root)
+             {:ok, spec} = StandaloneOwner.descriptor()
+             {:ok, known} = MedEx.Receipt.parse(#{inspect(receipt)})
+             {:ok, recovered} = MedEx.Storage.File.recover(Path.join(root, "local-1"),
+               stream: spec, fence: "local-1", root_owner: guard, known_receipt: known)
+             true = recovered.receipt == known
+             {:ok, next} = StandaloneOwner.open_successor(Path.join(root, "local-2"), guard,
+               Path.join(root, "local-1"), "local-1", known, fence: "local-2")
+             {:ok, pending} = StandaloneOwner.stage(next, StandaloneOwner.frame(spec, 1, <<2::256>>))
+             {:ok, final} = StandaloneOwner.close(pending)
+             2 = final.receipt.durable_sequence
+             ["local-1", "local-2"] = Enum.map(final.index.segments, & &1.fence)
+             :ok = StandaloneOwner.RootOwner.stop(guard)
+             IO.puts("SUCCESSOR_VERIFIED")
+             """)
+
+    assert String.contains?(output, "SUCCESSOR_VERIFIED")
+    assert File.read!(previous) == original
+  end
+
+  defp fresh_root do
     suffix = Base.url_encode64(:crypto.strong_rand_bytes(12), padding: false)
-    root = Path.join(System.tmp_dir!(), "standalone-root-" <> suffix)
-    source = Path.expand("../lib/root_owner.ex", __DIR__)
-    executable = System.find_executable("elixir") || flunk("elixir executable is required")
-    Code.ensure_loaded!(MedEx.Storage.EffectiveUID)
-    sdk_ebin = MedEx.Storage.EffectiveUID |> :code.which() |> List.to_string() |> Path.dirname()
+    Path.join(System.tmp_dir!(), "standalone-root-" <> suffix)
+  end
+
+  defp child(body) do
+    root = fresh_root()
 
     try do
-      System.cmd(
-        executable,
-        [
-          "--erl",
-          "+S 2:2",
-          "-pa",
-          sdk_ebin,
-          "-r",
-          source,
-          "-e",
-          "root = #{inspect(root)}\n" <> body
-        ],
-        stderr_to_stdout: true
-      )
+      run_child(root, body)
     after
       File.rm_rf!(root)
       File.rm_rf!(root <> ".old")
     end
+  end
+
+  defp run_child(root, body) do
+    source = Path.expand("../lib/root_owner.ex", __DIR__)
+    recipe = Path.expand("../lib/standalone_owner.ex", __DIR__)
+    executable = System.find_executable("elixir") || flunk("elixir executable is required")
+    Code.ensure_loaded!(MedEx.Storage.EffectiveUID)
+    sdk_ebin = MedEx.Storage.EffectiveUID |> :code.which() |> List.to_string() |> Path.dirname()
+
+    System.cmd(
+      executable,
+      [
+        "--erl",
+        "+S 2:2",
+        "-pa",
+        sdk_ebin,
+        "-r",
+        source,
+        "-r",
+        recipe,
+        "-e",
+        "root = #{inspect(root)}\n" <> body
+      ],
+      stderr_to_stdout: true
+    )
   end
 end
