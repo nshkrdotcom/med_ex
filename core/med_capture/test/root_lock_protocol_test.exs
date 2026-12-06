@@ -98,11 +98,17 @@ defmodule MedEx.Storage.RootLockProtocolTest do
   test "failed publication and cleanup barriers retain the appropriate lock evidence" do
     {:ok, uid} = EffectiveUID.resolve()
 
-    for {barrier, published?, staged?} <- [
-          {:before_link, false, true},
-          {:before_publish_sync, true, true},
-          {:before_remove, true, true},
-          {:before_remove_sync, true, false}
+    source_path = RootLock.module_info(:compile) |> Keyword.fetch!(:source) |> to_string()
+    source = File.read!(source_path)
+
+    io_error = "#{inspect(__MODULE__)}.injected_io_error()"
+
+    for {suffix, operation, replacement, published?, staged?} <- [
+          {Link, "File.ln(tmp, path)", io_error, false, true},
+          {PublishSync, "Objects.sync_directory(Path.dirname(path)), do: remove_stage(tmp)",
+           io_error <> ", do: remove_stage(tmp)", true, true},
+          {Remove, "File.rm(tmp)", io_error, true, true},
+          {RemoveSync, "Objects.sync_directory(Path.dirname(tmp))", io_error, true, false}
         ] do
       root = Path.join(System.tmp_dir!(), "root-lock-barrier-" <> Objects.nonce())
       File.mkdir!(root)
@@ -112,12 +118,21 @@ defmodule MedEx.Storage.RootLockProtocolTest do
       foreign = path <> ".tmp.foreign"
       File.write!(foreign, "foreign")
 
-      hook = fn
-        ^barrier -> {:error, :eio}
-        _ -> :ok
-      end
+      module = Module.concat(__MODULE__, suffix)
 
-      assert {:error, :eio} = RootLock.ensure_file(path, uid, hook)
+      assert [_] = :binary.matches(source, operation)
+
+      instrumented =
+        source
+        |> String.replace(
+          "defmodule MedEx.Storage.RootLock do",
+          "defmodule #{inspect(module)} do"
+        )
+        |> String.replace(operation, replacement)
+
+      # Compile a separate module so async tests never observe altered SDK code.
+      assert [{^module, _}] = Code.compile_string(instrumented, source_path)
+      assert {:error, :eio} = module.ensure_file(path, uid)
       assert File.exists?(path) == published?
       assert File.read!(foreign) == "foreign"
 
@@ -136,4 +151,6 @@ defmodule MedEx.Storage.RootLockProtocolTest do
       end
     end
   end
+
+  def injected_io_error, do: {:error, :eio}
 end
