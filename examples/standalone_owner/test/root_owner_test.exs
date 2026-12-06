@@ -20,6 +20,38 @@ defmodule StandaloneOwner.RootOwnerTest do
              """)
   end
 
+  test "active guardian and actual lock helper loss stop the service domain" do
+    for failure <- [
+          "Process.exit(state.guardian, :kill)",
+          ~s(System.cmd("kill", ["-TERM", Integer.to_string(pid)]))
+        ] do
+      root = fresh_root()
+
+      try do
+        assert {output, 1} =
+                 run_child(root, """
+                 {:ok, guard} = StandaloneOwner.RootOwner.start_link(root)
+                 state = :sys.get_state(guard)
+                 {:ok, proof} = MedEx.Storage.RootAuthority.request(guard, root)
+                 {:ok, _scope} = MedEx.Storage.RootAuthority.begin_consumer(guard, root, proof, :write)
+                 {:os_pid, pid} = Port.info(state.port, :os_pid)
+                 IO.puts("ACTIVE_HELPER=" <> Integer.to_string(pid))
+                 #{failure}
+                 Process.sleep(2_000)
+                 System.halt(42)
+                 """)
+
+        [_, pid] = Regex.run(~r/ACTIVE_HELPER=(\d+)/, output)
+        assert {_, 0} =
+                 System.cmd("flock", ["-w", "5", Path.join(root, ".capture-root.lock"), "true"])
+
+        assert helper_retired?(pid, 100)
+      after
+        File.rm_rf!(root)
+      end
+    end
+  end
+
   test "replacing the trusted root fails closed even though the old lock is alive" do
     assert {_, 1} =
              child("""
@@ -160,6 +192,16 @@ defmodule StandaloneOwner.RootOwnerTest do
 
     assert String.contains?(output, "SUCCESSOR_VERIFIED")
     assert File.read!(previous) == original
+  end
+
+  defp helper_retired?(pid, attempts) do
+    cond do
+      not File.exists?("/proc/" <> pid) -> true
+      attempts == 0 -> false
+      true ->
+        Process.sleep(20)
+        helper_retired?(pid, attempts - 1)
+    end
   end
 
   defp fresh_root do

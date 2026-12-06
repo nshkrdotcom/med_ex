@@ -205,6 +205,30 @@ defmodule MedEx.StorageV4Test do
     end
   end
 
+  test "layout rejects a terminal generation that cannot fit in the interior extent", f do
+    identity = %{fence: "f1", stream_id: f.spec.stream_id, journal_id: "journal"}
+    record = Preflight.identity(f.spec, "f1", "journal", nil)
+
+    terminal = %{
+      schema: "medex.journal.v4",
+      type: "terminal",
+      status: :interrupted,
+      reason: "source_interrupted"
+    }
+
+    preamble = Journal.preamble(1, identity)
+    {first, first_digest} = Journal.envelope(1, Journal.zero(), record)
+    {last, digest} = Journal.envelope(3, first_digest, terminal)
+    path = Path.join(f.root, "impossible-gap.mec4")
+    # The terminal and identity anchors are individually authentic, but there
+    # is not enough room for the intervening generation, even at the minimum
+    # possible MEC4 envelope size.
+    File.write!(path, [preamble, first, :binary.copy(<<0>>, 116), last])
+
+    assert {:error, :sealed_layout_changed} =
+             Journal.layout_chunk(path, 1, identity, record, {3, digest, terminal})
+  end
+
   test "cold successor resolves exact sibling fence without historical copies", f do
     {:ok, spec} = descriptor()
     parent = fixture(f, "successor-v4")

@@ -1849,7 +1849,10 @@ defmodule MedEx.Storage.File do
              first,
              {receipt.journal_generation, receipt.journal_digest, terminal}
            ),
-         :ok <- layout_extents(index, chunks) do
+         :ok <- layout_extents(index, chunks),
+         {:ok, ^names} <- chunk_names(dir),
+         :ok <- sealed_index_namespace(dir, verified),
+         {:ok, ^ownership} <- root_ownership(dir, owner) do
       :ok
     else
       _ -> {:error, :unverified_sealed_layout}
@@ -1921,7 +1924,21 @@ defmodule MedEx.Storage.File do
   defp layout_link?(previous, prior, prior_generation, terminal_generation) do
     previous.ordinal == prior.ordinal and previous.size == prior.size and
       previous.digest == prior.trailer and previous.generation > prior_generation and
-      previous.generation < terminal_generation and ContractRules.digest?(previous.sha256)
+      previous.generation < terminal_generation and ContractRules.digest?(previous.sha256) and
+      layout_generation_fits?(previous.generation, prior, prior_generation)
+  end
+
+  # The prior SHA and generation are declarations, not full replay evidence.
+  # Even a checksummed declaration cannot fit more records than the actual
+  # previous chunk permits. Account for the authenticated identity separately.
+  defp layout_generation_fits?(generation, prior, prior_generation) do
+    identity_count = if prior.ordinal == 1, do: 1, else: 0
+    unknown_count = generation - prior_generation - identity_count
+    available = prior.size - prior.first_record_end
+
+    unknown_count >= 0 and
+      (unknown_count > 0 or available == 0) and
+      unknown_count <= div(available, 117)
   end
 
   defp layout_extents(index, chunks) do

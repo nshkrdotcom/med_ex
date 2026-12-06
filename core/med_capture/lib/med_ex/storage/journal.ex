@@ -7,6 +7,8 @@ defmodule MedEx.Storage.Journal do
   @max_payload RecordingLimits.maximum().pending_bytes
   @max_generations RecordingLimits.maximum().generations
   @max_chunk 16_777_216
+  # Every MEC4 record has 116 envelope bytes and at least one metadata byte.
+  @min_record_bytes 117
   @zero String.duplicate("0", 64)
   def zero, do: @zero
 
@@ -210,7 +212,7 @@ defmodule MedEx.Storage.Journal do
              {:ok, ^ordinal, previous, length} <- preamble_header(header, check),
              {:ok, _, bytes} <- read_preamble_body(fd, header, check, identity, length, size),
              preamble_size = byte_size(bytes),
-             true <- size >= preamble_size + 117,
+             true <- size >= preamble_size + @min_record_bytes,
              {:ok, identity_end, identity_digest} <-
                layout_identity(fd, first_record, preamble_size, size),
              {:ok, terminal_start} <-
@@ -289,7 +291,10 @@ defmodule MedEx.Storage.Journal do
          true <-
            if(start == prior_end,
              do: generation == prior_generation + 1 and prior_digest == expected_digest,
-             else: generation > prior_generation + 1
+             else:
+               generation > prior_generation + 1 and
+                 generation - prior_generation - 1 <=
+                   div(start - prior_end, @min_record_bytes)
            ) do
       {:ok, start}
     else
