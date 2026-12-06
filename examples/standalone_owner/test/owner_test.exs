@@ -116,7 +116,11 @@ defmodule StandaloneOwnerTest do
 
     {:ok, next} =
       StandaloneOwner.open_successor(
-        Path.join(f.root, "local-2"), f.guard, dir, "local-1", prefix.receipt,
+        Path.join(f.root, "local-2"),
+        f.guard,
+        dir,
+        "local-1",
+        prefix.receipt,
         fence: "local-2"
       )
 

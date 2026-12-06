@@ -338,18 +338,73 @@ defmodule MedEx.Storage.Objects do
   end
 
   defp collect_stamps(executable, batch, {:ok, acc}) do
-    {output, code} =
-      System.cmd(executable, ["--printf=%d:%i:%s:%f:%u:%y:%z\\0", "--" | batch],
-        stderr_to_stdout: true,
-        env: [{"LC_ALL", "C"}]
-      )
+    # The helper participates in physical proof. A deadline or excess output
+    # without positive exit status is an unretired OS obligation, not a normal
+    # proof refusal. Halt the owning service rather than release its root.
+    args = ["--printf=%d:%i:%s:%f:%u:%y:%z\\0", "--" | batch]
 
-    stamps = String.split(output, <<0>>, trim: true)
+    port =
+      Port.open({:spawn_executable, String.to_charlist(executable)}, [
+        :binary,
+        :exit_status,
+        :use_stdio,
+        :stderr_to_stdout,
+        :hide,
+        args: Enum.map(args, &String.to_charlist/1),
+        env: [{~c"LC_ALL", ~c"C"}]
+      ])
 
-    if code == 0 and length(stamps) == length(batch) and
-         Enum.all?(stamps, &(byte_size(&1) in 1..512)),
-       do: {:cont, {:ok, [stamps | acc]}},
-       else: {:halt, {:error, :change_stamp_unavailable}}
+    deadline = System.monotonic_time(:millisecond) + 2_000
+
+    case checked_stamp_output(port, deadline, length(batch) * 513) do
+      {:ok, output} ->
+        stamps = :binary.split(output, <<0>>, [:global])
+
+        case Enum.split(stamps, length(batch)) do
+          {records, [""]} when length(records) == length(batch) ->
+            if Enum.all?(records, &(byte_size(&1) in 1..512)),
+              do: {:cont, {:ok, [records | acc]}},
+              else: {:halt, {:error, :change_stamp_unavailable}}
+
+          _ ->
+            {:halt, {:error, :change_stamp_unavailable}}
+        end
+
+      :error ->
+        {:halt, {:error, :change_stamp_unavailable}}
+    end
+  end
+
+  defp checked_stamp_output(port, deadline, limit) do
+    stamp_output(port, deadline, limit, <<>>)
+  rescue
+    _ -> System.halt(1)
+  catch
+    _, _ -> System.halt(1)
+  end
+
+  defp stamp_output(port, deadline, limit, output) do
+    left = deadline - System.monotonic_time(:millisecond)
+    if left <= 0, do: System.halt(1)
+
+    receive do
+      {^port, {:data, bytes}} when byte_size(output) + byte_size(bytes) <= limit ->
+        stamp_output(port, deadline, limit, output <> bytes)
+
+      {^port, {:data, _}} ->
+        System.halt(1)
+
+      {^port, {:exit_status, 0}} ->
+        {:ok, output}
+
+      {^port, {:exit_status, _}} ->
+        :error
+
+      {:EXIT, ^port, _} ->
+        stamp_output(port, deadline, limit, output)
+    after
+      left -> System.halt(1)
+    end
   end
 
   def file_stamp(stat),

@@ -14,15 +14,21 @@ defmodule MedEx.RootAuthorityTest.Host do
     {:noreply, Map.merge(state, %{scope: scope, caller: caller, status: :active})}
   end
 
-  def handle_call({:med_ex_finish_consumer, scope, :completed}, {caller, _},
-        %{scope: scope, caller: caller, status: :active} = state) do
+  def handle_call(
+        {:med_ex_finish_consumer, scope, :completed},
+        {caller, _},
+        %{scope: scope, caller: caller, status: :active} = state
+      ) do
     send(state.test, {:retired, scope, caller})
     {:noreply, %{state | status: {:retired, :completed}}}
   end
 
-  def handle_call({:med_ex_consumer_status, scope}, {caller, _}, %{scope: scope, caller: caller} = state),
-    do: {:reply, state.status, state}
-
+  def handle_call(
+        {:med_ex_consumer_status, scope},
+        {caller, _},
+        %{scope: scope, caller: caller} = state
+      ),
+      do: {:reply, state.status, state}
 end
 
 defmodule MedEx.RootAuthorityTest do

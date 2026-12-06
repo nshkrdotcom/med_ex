@@ -19,9 +19,8 @@ defmodule StandaloneOwner.RootOwner do
          :ok <- File.mkdir_p(root),
          :ok <- if(existed, do: :ok, else: File.chmod(root, 0o700)),
          {:ok, identity} <- path_identity(root, :directory, uid),
-         :ok <- ensure_lock_file(root, uid),
-         {:ok, guardian, monitor, port, tag} <- RootLock.prepare(lock_path(root)),
-         {:ok, lock_identity} <- path_identity(lock_path(root), :regular, uid) do
+         {:ok, lock_identity} <- RootLock.ensure_file(lock_path(root), uid),
+         {:ok, guardian, monitor, port, tag} <- RootLock.prepare(lock_path(root)) do
       state = %{
         root: root,
         uid: uid,
@@ -50,7 +49,7 @@ defmodule StandaloneOwner.RootOwner do
         {:error, reason} -> {:stop, reason}
       end
     else
-      RootLock.cancel(state.guardian, state.tag)
+      RootLock.cancel(state.guardian, state.guardian_monitor, state.tag)
       {:stop, :untrusted_root}
     end
   end
@@ -67,12 +66,17 @@ defmodule StandaloneOwner.RootOwner do
     end
   end
 
-  def handle_call({:med_ex_begin_consumer, path, {epoch, token} = scope, mode, _parent}, {pid, _}, state)
+  def handle_call(
+        {:med_ex_begin_consumer, path, {epoch, token} = scope, mode, _parent},
+        {pid, _},
+        state
+      )
       when mode in [:read, :write] and is_reference(token) do
     unless trusted?(state), do: System.halt(1)
 
     if epoch == state.token and is_binary(path) and
-         Path.expand(path) == path and (path == state.root or String.starts_with?(path, state.root <> "/")) and
+         Path.expand(path) == path and
+         (path == state.root or String.starts_with?(path, state.root <> "/")) and
          not Map.has_key?(state.consumers, scope) do
       {:reply, :ok, put_in(state.consumers[scope], %{owner: pid, ref: Process.monitor(pid)})}
     else
@@ -87,23 +91,41 @@ defmodule StandaloneOwner.RootOwner do
         Process.demonitor(ref, [:flush])
         state = forget_scope_receipt(state, pid)
         receipt = %{scope: scope, outcome: outcome, ref: Process.monitor(pid)}
-        {:reply, :ok, %{state | consumers: Map.delete(state.consumers, scope),
-          scope_receipts: Map.put(state.scope_receipts, pid, receipt)}}
-      _ -> {:reply, {:error, :root_scope_owner_required}, state}
+
+        {:reply, :ok,
+         %{
+           state
+           | consumers: Map.delete(state.consumers, scope),
+             scope_receipts: Map.put(state.scope_receipts, pid, receipt)
+         }}
+
+      _ ->
+        {:reply, {:error, :root_scope_owner_required}, state}
     end
   end
 
   def handle_call({:med_ex_consumer_status, {epoch, token} = scope}, {pid, _}, state)
       when is_reference(token) do
     unless trusted?(state), do: System.halt(1)
-    status = cond do
-      epoch != state.token -> {:error, :root_epoch_changed}
-      match?(%{owner: ^pid}, state.consumers[scope]) -> :active
-      Map.has_key?(state.consumers, scope) -> {:error, :root_scope_owner_required}
-      match?(%{scope: ^scope}, state.scope_receipts[pid]) ->
-        {:retired, state.scope_receipts[pid].outcome}
-      true -> :absent
-    end
+
+    status =
+      cond do
+        epoch != state.token ->
+          {:error, :root_epoch_changed}
+
+        match?(%{owner: ^pid}, state.consumers[scope]) ->
+          :active
+
+        Map.has_key?(state.consumers, scope) ->
+          {:error, :root_scope_owner_required}
+
+        match?(%{scope: ^scope}, state.scope_receipts[pid]) ->
+          {:retired, state.scope_receipts[pid].outcome}
+
+        true ->
+          :absent
+      end
+
     {:reply, status, state}
   end
 
@@ -136,7 +158,9 @@ defmodule StandaloneOwner.RootOwner do
 
     state =
       if match?(%{ref: ^ref}, state.scope_receipts[consumer]),
-        do: forget_scope_receipt(state, consumer), else: state
+        do: forget_scope_receipt(state, consumer),
+        else: state
+
     {:noreply, state}
   end
 
@@ -146,7 +170,9 @@ defmodule StandaloneOwner.RootOwner do
   # retirement result. This is a readback receipt, not a physical obligation.
   defp forget_scope_receipt(state, pid) do
     case Map.pop(state.scope_receipts, pid) do
-      {nil, _} -> state
+      {nil, _} ->
+        state
+
       {%{ref: ref}, remaining} ->
         Process.demonitor(ref, [:flush])
         %{state | scope_receipts: remaining}
@@ -157,7 +183,7 @@ defmodule StandaloneOwner.RootOwner do
     Process.alive?(state.guardian) and Port.info(state.port) != nil and
       effective_uid() == {:ok, state.uid} and trusted_path(state.root, state.uid, false) == :ok and
       path_identity(state.root, :directory, state.uid) == {:ok, state.identity} and
-      path_identity(lock_path(state.root), :regular, state.uid) == {:ok, state.lock_identity}
+      RootLock.file_identity(lock_path(state.root), state.uid) == {:ok, state.lock_identity}
   end
 
   defp effective_uid do
@@ -175,21 +201,6 @@ defmodule StandaloneOwner.RootOwner do
 
       _ ->
         {:error, :untrusted_root}
-    end
-  end
-
-  defp ensure_lock_file(root, uid) do
-    path = lock_path(root)
-
-    case File.open(path, [:write, :exclusive], fn _ -> File.chmod(path, 0o600) end) do
-      {:ok, result} ->
-        result
-
-      {:error, :eexist} ->
-        with {:ok, _} <- path_identity(path, :regular, uid), do: :ok
-
-      error ->
-        error
     end
   end
 

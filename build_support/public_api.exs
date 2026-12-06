@@ -59,7 +59,14 @@ defmodule MedEx.Build.PublicAPI do
     MedEx.CheckpointSchedule => [new: 1, plan: 4, matches?: 2],
     MedEx.RecordingPlan => [preflight: 1],
     MedEx.Storage.EffectiveUID => [resolve: 0],
-    MedEx.Storage.RootLock => [prepare: 1, activate: 3, cancel: 2, release: 3],
+    MedEx.Storage.RootLock => [
+      ensure_file: 2,
+      file_identity: 2,
+      prepare: 1,
+      activate: 3,
+      cancel: 3,
+      release: 3
+    ],
     MedEx.Storage.RootAuthority => [
       request: 2,
       check: 3,

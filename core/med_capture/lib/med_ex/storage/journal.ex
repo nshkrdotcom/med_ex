@@ -154,7 +154,16 @@ defmodule MedEx.Storage.Journal do
 
   defp decode_preamble(fd, header, check, expected, limit) do
     with {:ok, ordinal, previous, length} <- preamble_header(header, check),
-         true <- ordinal == expected.ordinal and previous == Map.take(expected.previous || origin(), [:ordinal, :size, :generation, :sha256, :digest]) do
+         true <-
+           ordinal == expected.ordinal and
+             previous ==
+               Map.take(expected.previous || origin(), [
+                 :ordinal,
+                 :size,
+                 :generation,
+                 :sha256,
+                 :digest
+               ]) do
       read_preamble_body(fd, header, check, expected.identity, length, limit)
     else
       _ -> {:error, :corrupt_chunk_preamble}
@@ -172,8 +181,13 @@ defmodule MedEx.Storage.Journal do
     if :crypto.hash(:sha256, ["medex.chunk.preamble.v4", 0, header]) == check and
          length in 1..@max_meta do
       {:ok, ordinal,
-       %{ordinal: previous_ordinal, size: previous_size, generation: generation,
-         sha256: hex(sha), digest: hex(digest)}, length}
+       %{
+         ordinal: previous_ordinal,
+         size: previous_size,
+         generation: generation,
+         sha256: hex(sha),
+         digest: hex(digest)
+       }, length}
     else
       {:error, :corrupt_chunk_preamble}
     end
@@ -198,14 +212,22 @@ defmodule MedEx.Storage.Journal do
              preamble_size = byte_size(bytes),
              true <- size >= preamble_size + 117,
              {:ok, identity_end} <- layout_identity(fd, first_record, preamble_size, size),
-             {:ok, terminal_start} <- layout_terminal(fd, terminal, previous, preamble_size, identity_end, size),
+             {:ok, terminal_start} <-
+               layout_terminal(fd, terminal, previous, preamble_size, identity_end, size),
              {:ok, <<trailer::binary-size(32)>>} <- :file.pread(fd, size - 32, 32),
              {:ok, after_record} <- :file.read_file_info(fd, time: :posix),
              true <- Objects.file_stamp(File.Stat.from_record(after_record)) == stamp,
              {:ok, after_stat} <- File.lstat(path, time: :posix),
              true <- Objects.file_stamp(after_stat) == stamp do
-          {:ok, %{ordinal: ordinal, size: size, previous: previous, trailer: hex(trailer),
-            first_record_end: identity_end, record_end: terminal_start}}
+          {:ok,
+           %{
+             ordinal: ordinal,
+             size: size,
+             previous: previous,
+             trailer: hex(trailer),
+             first_record_end: identity_end,
+             record_end: terminal_start
+           }}
         else
           _ -> {:error, :sealed_layout_changed}
         end
@@ -238,9 +260,11 @@ defmodule MedEx.Storage.Journal do
 
     with true <- start >= identity_end and generation > previous.generation,
          {:ok, prior_digest, ^digest} <- layout_anchor(fd, start, generation, metadata),
-         true <- if(start == preamble,
-           do: generation == previous.generation + 1 and prior_digest == previous.digest,
-           else: generation > previous.generation + 1) do
+         true <-
+           if(start == preamble,
+             do: generation == previous.generation + 1 and prior_digest == previous.digest,
+             else: generation > previous.generation + 1
+           ) do
       {:ok, start}
     else
       _ -> {:error, :sealed_layout_changed}
@@ -251,8 +275,9 @@ defmodule MedEx.Storage.Journal do
     metadata = Serialization.bytes(record)
     length = byte_size(metadata)
 
-    with {:ok, <<"MEC4", ^length::32, 0::32, ^generation::64, raw_previous::binary-size(32),
-                 _::binary>> = actual} <- :file.pread(fd, offset, 116 + length),
+    with {:ok,
+          <<"MEC4", ^length::32, 0::32, ^generation::64, raw_previous::binary-size(32),
+            _::binary>> = actual} <- :file.pread(fd, offset, 116 + length),
          previous = hex(raw_previous),
          {envelope, digest} = envelope(generation, previous, record),
          true <- actual == IO.iodata_to_binary(envelope) do

@@ -19,4 +19,44 @@ defmodule MedEx.Storage.RootLockProtocolTest do
 
     assert {:error, :root_lock_failed} = RootLock.handshake("locked\n", "x")
   end
+
+  test "a prepared cancellation and active release reap the exact helper before reuse" do
+    root = Path.join(System.tmp_dir!(), "root-lock-" <> MedEx.Storage.Objects.nonce())
+    File.mkdir!(root)
+    File.chmod!(root, 0o700)
+    on_exit(fn -> File.rm_rf!(root) end)
+    path = Path.join(root, "lock")
+    {:ok, uid} = MedEx.Storage.EffectiveUID.resolve()
+    assert {:ok, identity} = RootLock.ensure_file(path, uid)
+
+    for operation <- [:cancel, :release] do
+      assert {:ok, guardian, monitor, port, tag} = RootLock.prepare(path)
+      assert {:os_pid, pid} = Port.info(port, :os_pid)
+      assert {_, 1} = System.cmd("flock", ["-n", path, "true"])
+      assert {:error, :root_in_use} = RootLock.prepare(path)
+
+      if operation == :release, do: assert(:ok = RootLock.activate(guardian, monitor, tag))
+      assert :ok = apply(RootLock, operation, [guardian, monitor, tag])
+      refute File.exists?("/proc/#{pid}")
+      assert {_, 0} = System.cmd("flock", ["-n", path, "true"])
+      assert {:ok, ^identity} = RootLock.file_identity(path, uid)
+    end
+  end
+
+  test "lock inode installation never adopts a symlink or replaces an existing inode" do
+    root = Path.join(System.tmp_dir!(), "root-lock-" <> MedEx.Storage.Objects.nonce())
+    File.mkdir!(root)
+    File.chmod!(root, 0o700)
+    on_exit(fn -> File.rm_rf!(root) end)
+    {:ok, uid} = MedEx.Storage.EffectiveUID.resolve()
+    target = Path.join(root, "target")
+    path = Path.join(root, "lock")
+    File.write!(target, "unchanged")
+    File.ln_s!(target, path)
+    assert {:error, :untrusted_lock_file} = RootLock.ensure_file(path, uid)
+    assert File.read!(target) == "unchanged"
+    File.rm!(path)
+    assert {:ok, identity} = RootLock.ensure_file(path, uid)
+    assert {:ok, ^identity} = RootLock.ensure_file(path, uid)
+  end
 end
