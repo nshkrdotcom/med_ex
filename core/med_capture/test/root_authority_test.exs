@@ -41,7 +41,7 @@ defmodule MedEx.RootAuthorityTest do
     assert {:ok, ^proof} = RootAuthority.request_read(f.owner, path)
     assert_receive {:authority_request, :med_ex_read_root_ownership, ^caller, ^path}
     assert :ok = RootAuthority.check(f.owner, path, proof)
-    assert_receive {:authority_request, :med_ex_root_ownership, ^caller, ^path}
+    assert_receive {:authority_request, :med_ex_read_root_ownership, ^caller, ^path}
     refute File.exists?(path)
   end
 

@@ -122,7 +122,7 @@ defmodule MedEx.Storage.File do
         chunk: 1,
         chunk_hash: hash,
         chunk_identity: nil,
-        prior_close_unknown: false,
+        unproved_close_fds: [],
         preamble_bytes: byte_size(preamble),
         identity: identity,
         ownership: opts[:ownership],
@@ -609,29 +609,42 @@ defmodule MedEx.Storage.File do
   defp install_roll(previous, next, preamble) do
     case write_preamble(next, preamble) do
       {:ok, written} ->
-        case checked_fd_close(previous.fd) do
+        case close_rollover_fd(previous) do
           :ok ->
             {:ok, written}
 
           {:error, reason} ->
             %Transfer{
-              handle: %{written | prior_close_unknown: true},
+              handle: %{written | unproved_close_fds: [previous.fd | written.unproved_close_fds]},
               result: {:error, {:unknown, {:rollover_close, reason}}}
             }
         end
 
       {:error, reason} ->
-        case checked_fd_close(next.fd) do
+        case close_rollover_fd(next) do
           :ok ->
             %Transfer{handle: previous, result: {:error, reason}}
 
           {:error, close_reason} ->
             %Transfer{
-              handle: %{previous | prior_close_unknown: true},
+              handle: %{previous | unproved_close_fds: [next.fd | previous.unproved_close_fds]},
               result: {:error, {:unknown, {:rollover_close, close_reason}}}
             }
         end
     end
+  end
+
+  # Keep the old descriptor obligation in the returned handle even if the
+  # close result is lost. A later close of the current descriptor cannot prove
+  # an earlier close; only whole-domain retirement can clear that uncertainty.
+  defp close_rollover_fd(s) do
+    with :ok <- checked_fd_close(s.fd),
+         :ok <- s.hook.(:after_rollover_close),
+         do: :ok
+  rescue
+    _ -> {:error, :close_unknown}
+  catch
+    _, _ -> {:error, :close_unknown}
   end
 
   defp append_admitted(s, envelope, view, generation, digest, metadata_bytes, growth) do
@@ -823,7 +836,7 @@ defmodule MedEx.Storage.File do
     case :atomics.compare_exchange(s.retired, 1, 0, 1) do
       :ok ->
         case checked_fd_close(s.fd) do
-          :ok when not s.prior_close_unknown ->
+          :ok when s.unproved_close_fds == [] ->
             :atomics.put(s.retired, 1, 2)
             release(s.dir)
             :ok
@@ -1030,14 +1043,23 @@ defmodule MedEx.Storage.File do
   def recover_internal(dir, opts, acquired_hook) when is_function(acquired_hook, 1) do
     if recovery_options?(opts) do
       operation = fn dir, opts ->
-        acquired_hook.(:quiescence_acquired)
-        recover_locked(dir, opts)
+        case pre_read_hook(acquired_hook) do
+          :ok -> recover_locked(dir, opts)
+          error -> error
+        end
       end
 
       bounded(Keyword.put(opts, :_mode, :read), fn -> recover_quiescent(dir, opts, operation) end)
     else
       {:error, :invalid_recovery_options}
     end
+  end
+
+  defp pre_read_hook(hook) do
+    hook.(:quiescence_acquired)
+    :ok
+  catch
+    :exit, reason -> {:error, {:unknown, reason}}
   end
 
   defp recovery_call(dir, opts, operation) when is_binary(dir) and is_list(opts) do
@@ -1073,26 +1095,53 @@ defmodule MedEx.Storage.File do
     do: with_quiescence(dir, fn -> operation.(dir, opts) end)
 
   defp bounded(opts, op) do
-    # On deadline let a blocked OS operation finish under its original lock.
-    # Discard the late result; timeout cannot establish cancellation.
+    # The result alone is not worker retirement. The caller may not return a
+    # timeout while an operation or its cleanup is still in flight.
     reply_to = :erlang.alias()
     token = make_ref()
     {worker, monitor} = spawn_monitor(fn -> send(reply_to, {token, op.()}) end)
+    cutoff = System.monotonic_time(:millisecond) + Keyword.get(opts, :timeout, 30_000)
+    retirement_cutoff = cutoff + 30_000
 
     try do
       receive do
-        {^token, result} -> result
-        {:DOWN, ^monitor, :process, ^worker, reason} -> {:error, {:unknown, reason}}
+        {^token, result} ->
+          :ok = await_bounded_retirement(worker, monitor, retirement_cutoff)
+          if System.monotonic_time(:millisecond) < cutoff, do: result, else: bounded_timeout(opts)
+
+        {:DOWN, ^monitor, :process, ^worker, _reason} ->
+          # No completion proof from the operation, regardless of exit reason.
+          System.halt(1)
       after
-        Keyword.get(opts, :timeout, 30_000) ->
-          if opts[:_mode] == :read,
-            do: {:error, {:read_failed, :timeout}},
-            else: {:error, {:unknown, :timeout}}
+        max(0, cutoff - System.monotonic_time(:millisecond)) ->
+          receive do
+            {^token, _late_result} ->
+              :ok = await_bounded_retirement(worker, monitor, retirement_cutoff)
+              bounded_timeout(opts)
+            {:DOWN, ^monitor, :process, ^worker, _reason} -> System.halt(1)
+          after
+            max(0, retirement_cutoff - System.monotonic_time(:millisecond)) -> System.halt(1)
+          end
       end
     after
       :erlang.unalias(reply_to)
       Process.demonitor(monitor, [:flush])
     end
+  end
+
+  defp await_bounded_retirement(worker, monitor, cutoff) do
+    receive do
+      {:DOWN, ^monitor, :process, ^worker, :normal} -> :ok
+      {:DOWN, ^monitor, :process, ^worker, _reason} -> System.halt(1)
+    after
+      max(0, cutoff - System.monotonic_time(:millisecond)) -> System.halt(1)
+    end
+  end
+
+  defp bounded_timeout(opts) do
+    if opts[:_mode] == :read,
+      do: {:error, {:read_failed, :timeout}},
+      else: {:error, {:unknown, :timeout}}
   end
 
   defp recover_locked(dir, opts) do
@@ -1251,7 +1300,7 @@ defmodule MedEx.Storage.File do
 
       case checked_fd_close(fd) do
         :ok -> result
-        error -> error
+        _ -> System.halt(1)
       end
     end
   end

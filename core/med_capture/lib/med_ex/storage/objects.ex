@@ -94,9 +94,6 @@ defmodule MedEx.Storage.Objects do
 
   defp finish_staged(:ok, temp, target, bytes, hook), do: publish(temp, target, bytes, hook)
 
-  defp finish_staged({:error, {:close_failed, _, _} = reason}, _temp, _target, _bytes, _hook),
-    do: {:error, {:unknown, reason}}
-
   defp finish_staged({:error, reason}, temp, _target, _bytes, _hook) do
     cleanup_temp(temp)
     {:error, {:not_committed, reason}}
@@ -209,10 +206,8 @@ defmodule MedEx.Storage.Objects do
           {:error, :file_operation_exception}
       end
 
-    case :file.close(fd) do
-      :ok -> result
-      {:error, reason} -> {:error, {:close_failed, result, reason}}
-    end
+    :ok = require_read_close(fd)
+    result
   end
 
   def verify(path, size, digest) do
@@ -261,7 +256,7 @@ defmodule MedEx.Storage.Objects do
           _ -> {:error, :invalid_regular_file}
         end
       after
-        :file.close(fd)
+        require_read_close(fd)
       end
     else
       _ -> {:error, :invalid_regular_file}
@@ -286,11 +281,22 @@ defmodule MedEx.Storage.Objects do
           _ -> {:error, :invalid_chunk_payload}
         end
       after
-        :file.close(fd)
+        require_read_close(fd)
       end
     else
       _ -> {:error, :invalid_chunk_payload}
     end
+  end
+
+  defp require_read_close(fd) do
+    case :file.close(fd) do
+      :ok -> :ok
+      _ -> System.halt(1)
+    end
+  rescue
+    _ -> System.halt(1)
+  catch
+    _, _ -> System.halt(1)
   end
 
   def regular_file_stamp(path, max_bytes)

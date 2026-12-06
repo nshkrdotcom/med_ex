@@ -21,7 +21,7 @@ defmodule MedEx.Storage.RootAuthority do
   @spec check(pid(), binary(), proof()) :: :ok | {:error, atom()}
   def check(owner, path, expected) do
     if valid_proof?(expected) do
-      case request(owner, path) do
+      case request_read(owner, path) do
         {:ok, ^expected} -> :ok
         {:ok, _} -> {:error, :root_ownership_lost}
         {:error, _} = error -> error

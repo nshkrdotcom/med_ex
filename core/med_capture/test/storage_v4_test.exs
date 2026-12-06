@@ -158,6 +158,43 @@ defmodule MedEx.StorageV4Test do
     end
   end
 
+  test "lost rollover close proof retains the previous FD and cannot be upgraded", f do
+    hook = fn
+      :after_rollover_close -> {:error, :lost_close_proof}
+      _ -> :ok
+    end
+
+    limits = %{chunk_bytes: 8192, pending_bytes: 1920, pending_frames: 1}
+
+    %MedEx.Storage.Transfer{handle: initial, result: {:ok, _}} =
+      Store.open(F.opts(f, limits: limits, _fault_hook: hook))
+
+    last =
+      Enum.reduce(0..1, initial, fn sequence, handle ->
+        frame = F.frame(sequence)
+        group = Records.stage_frame(Records.empty_group(), frame, Records.frame_metadata(frame))
+
+        assert %MedEx.Storage.Transfer{handle: current, result: {:ok, _}} =
+                 Store.commit_batch(handle, {:group, group}, F.effect().admit_by)
+
+        current
+      end)
+
+    frame = F.frame(2)
+    group = Records.stage_frame(Records.empty_group(), frame, Records.frame_metadata(frame))
+
+    assert %MedEx.Storage.Transfer{
+             handle: current,
+             result: {:error, {:unknown, {:rollover_close, :lost_close_proof}}}
+           } = Store.commit_batch(last, {:group, group}, F.effect().admit_by)
+
+    assert current.fd != last.fd
+    assert current.unproved_close_fds == [last.fd]
+    assert Store.usage(current).journal_generation == Store.usage(last).journal_generation
+    assert {:error, :close_unknown} = Store.close(current)
+    assert {:error, :close_unknown} = Store.close(current)
+  end
+
   test "synced empty roll, failed recovery retry and fresh fence retain one prefix", f do
     armed = :atomics.new(1, [])
 

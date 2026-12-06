@@ -439,18 +439,21 @@ defmodule MedEx.StorageConformanceTest do
     {:ok, predecessor} = F.recover(f)
     test = self()
 
-    Process.put({Store, :recovery_hook}, fn :quiescence_acquired ->
-      send(test, {:worker_locked, self()})
-
-      receive do
-        :release -> :ok
-      end
+    recovery = Task.async(fn ->
+      Process.put({Store, :recovery_hook}, fn :quiescence_acquired ->
+        send(test, {:worker_locked, self()})
+        receive do
+          :release -> :ok
+        end
+      end)
+      F.recover(f, timeout: 20)
     end)
 
-    assert {:error, {:read_failed, :timeout}} = F.recover(f, timeout: 20)
-    Process.delete({Store, :recovery_hook})
     assert_receive {:worker_locked, worker}
     monitor = Process.monitor(worker)
+    # The deadline passed, but neither the result nor the quiescence claim can
+    # be returned until the actual worker has completed and exited.
+    assert Task.yield(recovery, 60) == nil
     assert {:error, :writer_active} = F.recover(f)
 
     assert {:error, :writer_active} =
@@ -467,6 +470,7 @@ defmodule MedEx.StorageConformanceTest do
 
     send(worker, :release)
     assert_receive {:DOWN, ^monitor, :process, ^worker, :normal}, 2000
+    assert {:error, {:read_failed, :timeout}} = Task.await(recovery, 2000)
     assert {:ok, %{receipt: ^durable}} = F.recover(f)
     assert {:ok, next} = F.start(successor, fence: "f2", predecessor: predecessor)
     F.retire(next, "f2")

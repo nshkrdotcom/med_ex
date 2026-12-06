@@ -85,13 +85,26 @@ defmodule MedEx.Storage.Journal do
           error -> error
         end
       after
-        :file.close(fd)
+        # A failed read close is a physical custody failure, not a valid fold.
+        # No prefix may escape while the reader's retirement is unproved.
+        require_read_close(fd)
       end
     else
       false -> {:error, :invalid_chunk_file}
       {:error, _} = error -> error
       _ -> {:error, :invalid_chunk_file}
     end
+  end
+
+  defp require_read_close(fd) do
+    case :file.close(fd) do
+      :ok -> :ok
+      _ -> System.halt(1)
+    end
+  rescue
+    _ -> System.halt(1)
+  catch
+    _, _ -> System.halt(1)
   end
 
   defp fold_preamble({:torn, bytes}, _, expected, initial, _, _) do
