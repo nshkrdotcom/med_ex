@@ -3,7 +3,7 @@ defmodule MedEx.StorageV4Test do
   alias MedEx.CaptureFixture, as: F
   alias MedEx.{Receipt, Serialization, StreamWriter}
   alias MedEx.Storage.File, as: Store
-  alias MedEx.Storage.{Journal, Records}
+  alias MedEx.Storage.{Journal, Preflight, Records}
 
   setup do
     fixture = F.root()
@@ -97,6 +97,237 @@ defmodule MedEx.StorageV4Test do
     end
   end
 
+  test "sealed layout proves the terminal boundary but not interior payload bytes", f do
+    {:ok, spec} = descriptor()
+
+    for name <- ["terminal-v4", "rollover-v4"] do
+      dir = fixture(f, name)
+      opts = [stream: spec, fence: "fence-1", root_owner: f.root_owner]
+      assert {:ok, prefix} = Store.recover(dir, opts)
+      assert {:ok, index} = F.verified(prefix)
+      assert :ok = Store.inspect_sealed_layout(dir, index, prefix.receipt, f.root_owner)
+
+      segment = hd(prefix.index.segments)
+      path = Path.join(dir, Journal.chunk_name(segment.chunk))
+      bytes = File.read!(path)
+      offset = segment.payload_offset
+      <<head::binary-size(^offset), byte, tail::binary>> = bytes
+      File.write!(path, [head, <<Bitwise.bxor(byte, 1)>>, tail])
+
+      assert :ok = Store.inspect_sealed_layout(dir, index, prefix.receipt, f.root_owner)
+
+      assert {:error, _} =
+               Store.read_verified_segment(index, segment.first_sample, F.expected(prefix))
+
+      assert {:error, _} = Store.recover(dir, opts)
+      File.write!(path, bytes)
+
+      last = Path.wildcard(Path.join(dir, "*.mec4")) |> Enum.sort() |> List.last()
+      original = File.read!(last)
+      File.write!(last, <<0>>, [:append])
+      assert {:error, _} = Store.inspect_sealed_layout(dir, index, prefix.receipt, f.root_owner)
+      File.write!(last, original)
+      assert :ok = Store.inspect_sealed_layout(dir, index, prefix.receipt, f.root_owner)
+      File.rm!(last)
+      assert {:error, _} = Store.inspect_sealed_layout(dir, index, prefix.receipt, f.root_owner)
+    end
+  end
+
+  test "layout rejects malformed chunk namespace, links and anchors", f do
+    {:ok, spec} = descriptor()
+    dir = fixture(f, "rollover-v4")
+    opts = [stream: spec, fence: "fence-1", root_owner: f.root_owner]
+    assert {:ok, prefix} = Store.recover(dir, opts)
+    assert {:ok, index} = F.verified(prefix)
+    first = Path.join(dir, Journal.chunk_name(1))
+    last = Path.join(dir, Journal.chunk_name(2))
+    first_bytes = File.read!(first)
+    last_bytes = File.read!(last)
+    layout = fn -> Store.inspect_sealed_layout(dir, index, prefix.receipt, f.root_owner) end
+    assert :ok = layout.()
+
+    for {path, bytes, offset} <- [
+          {first, first_bytes, 0},
+          {first, first_bytes, 96},
+          {first, first_bytes, 128},
+          {first, first_bytes, byte_size(first_bytes) - 1},
+          {last, last_bytes, 8},
+          {last, last_bytes, byte_size(last_bytes) - 33}
+        ] do
+      <<head::binary-size(^offset), byte, tail::binary>> = bytes
+      File.write!(path, [head, <<Bitwise.bxor(byte, 1)>>, tail])
+      assert {:error, :unverified_sealed_layout} = layout.()
+      File.write!(path, bytes)
+      assert :ok = layout.()
+    end
+
+    wrong = Path.join(dir, Journal.chunk_name(3))
+    File.rename!(first, wrong)
+    assert {:error, :unverified_sealed_layout} = layout.()
+    File.rename!(wrong, first)
+
+    target = Path.join(f.root, "detached-chunk")
+    File.rename!(first, target)
+    File.ln_s!(target, first)
+    assert {:error, :unverified_sealed_layout} = layout.()
+    File.rm!(first)
+    File.rename!(target, first)
+    assert :ok = layout.()
+  end
+
+  test "adjacent identity and terminal anchors must have an exact chain", f do
+    identity = %{fence: "f1", stream_id: f.spec.stream_id, journal_id: "journal"}
+    record = Preflight.identity(f.spec, "f1", "journal", nil)
+
+    terminal = %{
+      schema: "medex.journal.v4",
+      type: "terminal",
+      status: :interrupted,
+      reason: "source_interrupted"
+    }
+
+    preamble = Journal.preamble(1, identity)
+    {first, first_digest} = Journal.envelope(1, Journal.zero(), record)
+    path = Path.join(f.root, "anchor.mec4")
+
+    for {generation, prior, valid?} <- [
+          {2, first_digest, true},
+          {2, Journal.zero(), false},
+          {3, first_digest, false}
+        ] do
+      {last, digest} = Journal.envelope(generation, prior, terminal)
+      File.write!(path, [preamble, first, last])
+      result = Journal.layout_chunk(path, 1, identity, record, {generation, digest, terminal})
+
+      if valid?,
+        do: assert({:ok, _} = result),
+        else: assert({:error, :sealed_layout_changed} = result)
+    end
+  end
+
+  test "layout rejects a terminal generation that cannot fit in the interior extent", f do
+    identity = %{fence: "f1", stream_id: f.spec.stream_id, journal_id: "journal"}
+    record = Preflight.identity(f.spec, "f1", "journal", nil)
+
+    terminal = %{
+      schema: "medex.journal.v4",
+      type: "terminal",
+      status: :interrupted,
+      reason: "source_interrupted"
+    }
+
+    preamble = Journal.preamble(1, identity)
+    {first, first_digest} = Journal.envelope(1, Journal.zero(), record)
+    {last, digest} = Journal.envelope(3, first_digest, terminal)
+    path = Path.join(f.root, "impossible-gap.mec4")
+    # The terminal and identity anchors are individually authentic, but there
+    # is not enough room for the intervening generation, even at the minimum
+    # possible MEC4 envelope size.
+    File.write!(path, [preamble, first, :binary.copy(<<0>>, 116), last])
+
+    assert {:error, :sealed_layout_changed} =
+             Journal.layout_chunk(path, 1, identity, record, {3, digest, terminal})
+  end
+
+  test "sealed layout rejects predecessor chains, failed terminals, receipt mismatches, bad extents, stray files and lost custody",
+       f do
+    {:ok, spec} = descriptor()
+
+    # Ineligible: predecessor chain (successor-v4)
+    succ_parent = fixture(f, "successor-v4")
+    succ_dir = Path.join(succ_parent, "f_next")
+
+    assert {:ok, succ_prefix} =
+             Store.recover(succ_dir, stream: spec, fence: "f_next", root_owner: f.root_owner)
+
+    assert {:ok, succ_index} = F.verified(succ_prefix)
+
+    assert {:error, :unverified_sealed_layout} =
+             Store.inspect_sealed_layout(succ_dir, succ_index, succ_prefix.receipt, f.root_owner)
+
+    # Ineligible: failed terminal (conflict-v4)
+    conflict_dir = fixture(f, "conflict-v4")
+
+    assert {:ok, conflict_prefix} =
+             Store.recover(conflict_dir,
+               stream: spec,
+               fence: "fence-1",
+               root_owner: f.root_owner
+             )
+
+    assert {:ok, conflict_index} = F.verified(conflict_prefix)
+
+    assert {:error, :unverified_sealed_layout} =
+             Store.inspect_sealed_layout(
+               conflict_dir,
+               conflict_index,
+               conflict_prefix.receipt,
+               f.root_owner
+             )
+
+    # Mismatched receipt fields, bad extents, stray files, truncated/0-byte chunk, lost custody
+    dir = fixture(f, "terminal-v4")
+    opts = [stream: spec, fence: "fence-1", root_owner: f.root_owner]
+    assert {:ok, prefix} = Store.recover(dir, opts)
+    assert {:ok, index} = F.verified(prefix)
+    assert :ok = Store.inspect_sealed_layout(dir, index, prefix.receipt, f.root_owner)
+
+    for bad_receipt <- [
+          %{prefix.receipt | journal_generation: prefix.receipt.journal_generation + 1},
+          %{prefix.receipt | durable_sequence: prefix.receipt.durable_sequence + 1},
+          %{prefix.receipt | durable_sample: prefix.receipt.durable_sample + 1},
+          %{prefix.receipt | journal_digest: :binary.copy(<<0>>, 32)}
+        ] do
+      assert {:error, :unverified_sealed_layout} =
+               Store.inspect_sealed_layout(dir, index, bad_receipt, f.root_owner)
+    end
+
+    # Bad segment extents (out-of-bounds payload, overlapping/out-of-order)
+    seg = hd(index.index.segments)
+
+    bad_extent_index =
+      put_in(index.index.segments, [%{seg | byte_size: seg.byte_size + 1_000_000}])
+
+    assert {:error, :unverified_sealed_layout} =
+             Store.inspect_sealed_layout(
+               dir,
+               %{index | index: bad_extent_index},
+               prefix.receipt,
+               f.root_owner
+             )
+
+    # Stray file in directory
+    stray = Path.join(dir, "stray.tmp")
+    File.write!(stray, "x")
+
+    assert {:error, :unverified_sealed_layout} =
+             Store.inspect_sealed_layout(dir, index, prefix.receipt, f.root_owner)
+
+    File.rm!(stray)
+    assert :ok = Store.inspect_sealed_layout(dir, index, prefix.receipt, f.root_owner)
+
+    # Truncated preamble / 0-byte chunk
+    chunk = Path.join(dir, Journal.chunk_name(1))
+    original = File.read!(chunk)
+
+    for bad_bytes <- [<<>>, binary_part(original, 0, 64)] do
+      File.write!(chunk, bad_bytes)
+
+      assert {:error, :unverified_sealed_layout} =
+               Store.inspect_sealed_layout(dir, index, prefix.receipt, f.root_owner)
+    end
+
+    File.write!(chunk, original)
+    assert :ok = Store.inspect_sealed_layout(dir, index, prefix.receipt, f.root_owner)
+
+    # Custody check: dead root owner
+    dead = spawn(fn -> :ok end)
+    ref = Process.monitor(dead)
+    assert_receive {:DOWN, ^ref, :process, ^dead, _}
+
+    assert {:error, _} = Store.inspect_sealed_layout(dir, index, prefix.receipt, dead)
+  end
+
   test "cold successor resolves exact sibling fence without historical copies", f do
     {:ok, spec} = descriptor()
     parent = fixture(f, "successor-v4")
@@ -156,6 +387,101 @@ defmodule MedEx.StorageV4Test do
 
       assert bytes == F.frame(sequence).payload
     end
+  end
+
+  test "lost rollover close proof retains the previous FD and cannot be upgraded", f do
+    assert_unretired_scope(f, fn ->
+      hook = fn
+        :after_rollover_close -> {:error, :lost_close_proof}
+        _ -> :ok
+      end
+
+      limits = %{chunk_bytes: 8192, pending_bytes: 1920, pending_frames: 1}
+
+      %MedEx.Storage.Transfer{handle: initial, result: {:ok, _}} =
+        Store.open(F.opts(f, limits: limits, _fault_hook: hook))
+
+      last =
+        Enum.reduce(0..1, initial, fn sequence, handle ->
+          frame = F.frame(sequence)
+          group = Records.stage_frame(Records.empty_group(), frame, Records.frame_metadata(frame))
+
+          assert %MedEx.Storage.Transfer{handle: current, result: {:ok, _}} =
+                   Store.commit_batch(handle, {:group, group}, F.effect().admit_by)
+
+          current
+        end)
+
+      frame = F.frame(2)
+      group = Records.stage_frame(Records.empty_group(), frame, Records.frame_metadata(frame))
+
+      assert %MedEx.Storage.Transfer{
+               handle: current,
+               result: {:error, {:unknown, {:rollover_close, :lost_close_proof}}}
+             } = Store.commit_batch(last, {:group, group}, F.effect().admit_by)
+
+      assert current.fd != last.fd
+      assert current.unproved_close_fds == [last.fd]
+      assert Store.usage(current).journal_generation == Store.usage(last).journal_generation
+      assert {:error, :close_unknown} = Store.close(current)
+      assert {:error, :close_unknown} = Store.close(current)
+    end)
+  end
+
+  test "exception after new preamble retains an unproved new descriptor", f do
+    assert_unretired_scope(f, fn ->
+      armed = :atomics.new(1, [])
+
+      hook = fn
+        :after_chunk_preamble_sync ->
+          if :atomics.get(armed, 1) == 1, do: raise("preamble fault"), else: :ok
+
+        :after_rollover_close ->
+          {:error, :lost_close_proof}
+
+        _ ->
+          :ok
+      end
+
+      limits = %{chunk_bytes: 8192, pending_bytes: 1920, pending_frames: 1}
+
+      %MedEx.Storage.Transfer{handle: initial, result: {:ok, _}} =
+        Store.open(F.opts(f, limits: limits, _fault_hook: hook))
+
+      last =
+        Enum.reduce(0..1, initial, fn sequence, handle ->
+          frame = F.frame(sequence)
+          group = Records.stage_frame(Records.empty_group(), frame, Records.frame_metadata(frame))
+
+          assert %MedEx.Storage.Transfer{handle: current, result: {:ok, _}} =
+                   Store.commit_batch(handle, {:group, group}, F.effect().admit_by)
+
+          current
+        end)
+
+      :atomics.put(armed, 1, 1)
+      frame = F.frame(2)
+      group = Records.stage_frame(Records.empty_group(), frame, Records.frame_metadata(frame))
+
+      assert %MedEx.Storage.Transfer{
+               handle: current,
+               result: {:error, {:unknown, {:rollover_close, :lost_close_proof}}}
+             } = Store.commit_batch(last, {:group, group}, F.effect().admit_by)
+
+      assert current.fd == last.fd
+      assert [new_fd] = current.unproved_close_fds
+      refute new_fd == last.fd
+      assert Store.usage(current).journal_generation == Store.usage(last).journal_generation
+      assert {:error, :close_unknown} = Store.close(current)
+      assert {:error, :close_unknown} = Store.close(current)
+    end)
+  end
+
+  defp assert_unretired_scope(f, run) do
+    owner = f.root_owner
+    monitor = Process.monitor(owner)
+    run |> Task.async() |> Task.await()
+    assert_receive {:DOWN, ^monitor, :process, ^owner, {:unretired_scope, :normal}}, 2_000
   end
 
   test "synced empty roll, failed recovery retry and fresh fence retain one prefix", f do
@@ -349,23 +675,154 @@ defmodule MedEx.StorageV4Test do
     end
   end
 
-  test "an incorrect physical append extent is detected before issuing a receipt", f do
+  test "displaced descriptor refuses before writing", f do
     %MedEx.Storage.Transfer{handle: handle, result: {:ok, before}} = Store.open(F.opts(f))
+    path = Path.join(f.dir, "00000001.mec4")
+    original = File.read!(path)
+    frame = F.frame(0)
+    group = Records.stage_frame(Records.empty_group(), frame, Records.frame_metadata(frame))
+    {:ok, _} = :file.position(handle.fd, handle.offset + 1)
+
+    assert %MedEx.Storage.Transfer{result: {:error, {:not_committed, :chunk_changed}}} =
+             Store.commit_batch(handle, {:group, group}, F.effect().admit_by)
+
+    assert File.read!(path) == original
+    assert Store.usage(handle).journal_generation == before.journal_generation
+    assert :ok = Store.close(handle)
+    assert {:ok, _} = F.recover(f, known_receipt: before)
+  end
+
+  test "an incorrect physical append extent is detected before issuing a receipt", f do
+    key = make_ref()
+
+    hook = fn
+      :before_journal_append ->
+        case Process.get(key) do
+          nil ->
+            :ok
+
+          {fd, offset} ->
+            {:ok, _} = :file.position(fd, offset + 1)
+            :ok
+        end
+
+      _ ->
+        :ok
+    end
+
+    %MedEx.Storage.Transfer{handle: handle, result: {:ok, before}} =
+      Store.open(F.opts(f, _fault_hook: hook))
+
     original = File.read!(Path.join(f.dir, "00000001.mec4"))
     frame = F.frame(0)
     group = Records.stage_frame(Records.empty_group(), frame, Records.frame_metadata(frame))
-    # Exercise the post-write short-extent guard with a displaced raw descriptor.
-    # A complete API write alone does not prove the expected record boundary.
-    {:ok, _} = :file.position(handle.fd, handle.offset + 1)
+    Process.put(key, {handle.fd, handle.offset})
 
-    assert %MedEx.Storage.Transfer{handle: current, result: {:error, {:unknown, :short_write}}} =
-             Store.commit_batch(handle, {:group, group}, F.effect().admit_by)
+    try do
+      assert %MedEx.Storage.Transfer{handle: current, result: {:error, {:unknown, :short_write}}} =
+               Store.commit_batch(handle, {:group, group}, F.effect().admit_by)
 
-    assert Store.usage(current).journal_generation == before.journal_generation
-    assert :ok = Store.close(current)
-    actual = File.read!(Path.join(f.dir, "00000001.mec4"))
-    assert binary_part(actual, 0, byte_size(original)) == original
-    assert {:error, :journal_header} = F.recover(f, known_receipt: before)
+      assert Store.usage(current).journal_generation == before.journal_generation
+      assert :ok = Store.close(current)
+      actual = File.read!(Path.join(f.dir, "00000001.mec4"))
+      assert binary_part(actual, 0, byte_size(original)) == original
+      assert {:error, :journal_header} = F.recover(f, known_receipt: before)
+    after
+      Process.delete(key)
+    end
+  end
+
+  test "same-size mutation before an intermediate checkpoint fails at rollover without creating a successor chunk",
+       f do
+    limits = %{chunk_bytes: 8192, pending_bytes: 1920, pending_frames: 1}
+    {:ok, writer} = F.start(f, limits: limits)
+    {:ok, _} = StreamWriter.push(writer, "f1", F.frame(0), 1_000)
+    {:ok, first} = StreamWriter.checkpoint(writer, "f1", F.effect())
+    path = Path.join(f.dir, "00000001.mec4")
+    stat_before = File.stat!(path, time: :posix)
+    bytes = File.read!(path)
+    pos = byte_size(bytes) - 33
+    <<head::binary-size(^pos), byte, tail::binary>> = bytes
+    File.write!(path, <<head::binary, Bitwise.bxor(byte, 1), tail::binary>>)
+    File.touch!(path, stat_before.mtime)
+
+    # H1: intermediate checkpoint does not rehash the full active chunk; rollover catches it
+    # and refuses to create chunk 2.
+    result =
+      Enum.reduce_while(1..12, :ok, fn idx, _ ->
+        {:ok, _} = StreamWriter.push(writer, "f1", F.frame(idx), 1_000 + idx)
+
+        case StreamWriter.checkpoint(writer, "f1", F.effect()) do
+          {:ok, _} -> {:cont, :ok}
+          error -> {:halt, error}
+        end
+      end)
+
+    assert {:error, {:not_committed, :chunk_changed}} = result
+    refute File.exists?(Path.join(f.dir, "00000002.mec4"))
+    monitor = Process.monitor(writer)
+    assert {:error, :chunk_changed} = StreamWriter.retire_with_prefix(writer, "f1", 2_000)
+    assert_receive {:DOWN, ^monitor, :process, ^writer, :normal}, 2_000
+    assert {:error, :journal_digest} = F.recover(f, known_receipt: first)
+  end
+
+  test "rolling active chunk hash matches exact file SHA-256 across multiple checkpoints and rollover",
+       f do
+    limits = %{chunk_bytes: 8192, pending_bytes: 1920, pending_frames: 1}
+    {:ok, writer} = F.start(f, limits: limits)
+
+    for seq <- 0..5 do
+      assert {:ok, _} = StreamWriter.push(writer, "f1", F.frame(seq), 1_000 + seq)
+      assert {:ok, _} = StreamWriter.checkpoint(writer, "f1", F.effect())
+    end
+
+    terminal = F.finish_and_verify(writer, f)
+    assert terminal.receipt.journal_generation == 8
+
+    for chunk <- Path.wildcard(Path.join(f.dir, "*.mec4")) do
+      assert File.stat!(chunk).size <= 8192
+    end
+
+    assert {:ok, index} = F.verified(terminal.recovered)
+    assert :ok = Store.inspect_sealed_layout(f.dir, index, terminal.receipt, f.root_owner)
+  end
+
+  test "post-sync chunk replacement is detected before issuing a receipt", f do
+    key = make_ref()
+    path = Path.join(f.dir, "00000001.mec4")
+
+    hook = fn
+      :after_journal_sync ->
+        if Process.get(key) do
+          replacement = Path.join(f.dir, "00000001.mec4.replaced")
+          File.write!(replacement, File.read!(path))
+          File.rename!(replacement, path)
+        end
+
+        :ok
+
+      _ ->
+        :ok
+    end
+
+    %MedEx.Storage.Transfer{handle: handle, result: {:ok, before}} =
+      Store.open(F.opts(f, _fault_hook: hook))
+
+    frame = F.frame(0)
+    group = Records.stage_frame(Records.empty_group(), frame, Records.frame_metadata(frame))
+    Process.put(key, true)
+
+    try do
+      assert %MedEx.Storage.Transfer{
+               handle: current,
+               result: {:error, {:unknown, :chunk_changed}}
+             } = Store.commit_batch(handle, {:group, group}, F.effect().admit_by)
+
+      assert Store.usage(current).journal_generation == before.journal_generation
+      assert :ok = Store.close(current)
+    after
+      Process.delete(key)
+    end
   end
 
   test "same-size damage before retirement cannot be promoted into a hot view", f do

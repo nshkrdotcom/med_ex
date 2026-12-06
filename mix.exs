@@ -4,7 +4,7 @@ defmodule MedEx.MixProject do
   def project do
     [
       app: :med_ex,
-      version: "0.6.0",
+      version: "0.7.0",
       elixir: "~> 1.20",
       start_permanent: Mix.env() == :prod,
       elixirc_paths: elixirc_paths(Mix.env()),
@@ -68,6 +68,7 @@ defmodule MedEx.MixProject do
         "components/core/med_capture/lib/med_ex/storage/preflight.ex",
         "components/core/med_capture/lib/med_ex/storage/records.ex",
         "components/core/med_capture/lib/med_ex/storage/root_authority.ex",
+        "components/core/med_capture/lib/med_ex/storage/root_lock.ex",
         "components/core/med_capture/lib/med_ex/stream_writer.ex",
         "components/core/med_core/lib/med_ex/canonical_json.ex",
         "components/core/med_core/lib/med_ex/checkpoint_schedule.ex",
@@ -143,7 +144,7 @@ defmodule MedEx.MixProject do
             {"Release", ["CHANGELOG.md", "LICENSE"]}
           ],
           assets: %{"assets" => "assets"},
-          source_ref: "med_ex-v0.6.0",
+          source_ref: "med_ex-v0.7.0",
           source_url: "https://github.com/nshkrdotcom/med_ex",
           logo: "assets/med_ex.svg",
           main: "readme",

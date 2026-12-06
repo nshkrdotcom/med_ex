@@ -31,7 +31,7 @@ defmodule MedEx.Receipt do
   end
 
   def parse(bytes) when is_binary(bytes) do
-    case MedEx.CanonicalJSON.decode(bytes) do
+    case MedEx.CanonicalJSON.decode(bytes, MedEx.CanonicalJSON.limits(8192, 19)) do
       {:ok, map} -> parse(map)
       _ -> {:error, :invalid_receipt}
     end

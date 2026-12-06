@@ -61,24 +61,70 @@ defmodule StandaloneOwner do
     ]
 
     with {:ok, _} <- MedEx.RecordingPlan.preflight(writer_opts),
-         {:ok, schedule} <- CheckpointSchedule.new(interval),
-         {:ok, writer} <- StreamWriter.start_link(writer_opts ++ Map.to_list(effect())),
-         {:ok, receipt} <- StreamWriter.receipt(writer, fence, 1000) do
-      {:ok,
-       %{
-         writer: writer,
-         fence: fence,
-         dir: dir,
-         root_owner: root_owner,
-         stream: stream,
-         schedule: schedule,
-         timer: nil,
-         receipt: receipt
-       }}
-    else
-      error ->
-        StandaloneOwner.RootOwner.uncertain(root_owner)
+         {:ok, schedule} <- CheckpointSchedule.new(interval) do
+      open_writer(writer_opts, schedule, dir, root_owner, stream, fence)
+    end
+  end
+
+  defp open_writer(writer_opts, schedule, dir, root_owner, stream, fence) do
+    case StreamWriter.start_link(writer_opts ++ Map.to_list(effect())) do
+      {:ok, writer} ->
+        case StreamWriter.receipt(writer, fence, 1000) do
+          {:ok, receipt} ->
+            {:ok,
+             %{
+               writer: writer,
+               fence: fence,
+               dir: dir,
+               root_owner: root_owner,
+               stream: stream,
+               schedule: schedule,
+               timer: nil,
+               receipt: receipt
+             }}
+
+          error ->
+            :ok = retire_writer(writer, fence)
+            error
+        end
+
+      {:error, {:unknown, {:open, writer, _}}} = error ->
+        :ok = retire_writer(writer, fence)
         error
+
+      error ->
+        error
+    end
+  end
+
+  @doc "Cold recovery proves the old prefix before preparing an empty successor."
+  def open_successor(dir, root_owner, previous_dir, previous_fence, known_receipt, opts) do
+    {:ok, stream} = descriptor()
+    fence = Keyword.fetch!(opts, :fence)
+
+    with {:ok, recovered} <-
+           Store.recover(previous_dir,
+             stream: stream,
+             fence: previous_fence,
+             root_owner: root_owner,
+             known_receipt: known_receipt
+           ),
+         {:ok, confirmed} <-
+           Store.confirm_prefix(previous_dir,
+             stream: stream,
+             fence: previous_fence,
+             root_owner: root_owner,
+             known_receipt: recovered.receipt,
+             verified_prefix: recovered
+           ),
+         {:ok, prepared} <-
+           Store.prepare_successor(dir,
+             stream: stream,
+             fence: fence,
+             root_owner: root_owner,
+             predecessor: confirmed
+           ) do
+      open(dir, root_owner, Keyword.put(opts, :predecessor, prepared))
     end
   end
 
@@ -192,27 +238,30 @@ defmodule StandaloneOwner do
 
   def stop(state) do
     cancel(state.timer)
-    monitor = Process.monitor(state.writer)
+    retire_writer(state.writer, state.fence)
+  end
 
-    result =
-      if Process.alive?(state.writer),
-        do: StreamWriter.retire(state.writer, state.fence, 5000),
-        else: :ok
+  defp retire_writer(writer, fence) do
+    monitor = Process.monitor(writer)
 
-    outcome =
-      receive do
-        {:DOWN, ^monitor, :process, _, _} -> result
-      after
-        5000 -> {:error, {:unknown, :retirement_pending}}
-      end
+    # A dead writer has no remaining SDK scope only if the root has observed
+    # checked retirement. The root itself fail-stops on any unproved DOWN.
+    result = if Process.alive?(writer), do: StreamWriter.retire(writer, fence, 5000), else: :ok
 
-    if outcome != :ok, do: StandaloneOwner.RootOwner.uncertain(state.root_owner)
-    outcome
+    receive do
+      {:DOWN, ^monitor, :process, ^writer, _} ->
+        case result do
+          :ok -> :ok
+          {:error, :chunk_changed} -> :ok
+          _ -> System.halt(1)
+        end
+    after
+      5000 -> System.halt(1)
+    end
   end
 
   defp retire_failure(state, error) do
-    StandaloneOwner.RootOwner.uncertain(state.root_owner)
-    stop(state)
+    :ok = stop(state)
     error
   end
 

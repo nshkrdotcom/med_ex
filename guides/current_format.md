@@ -1,6 +1,6 @@
 # Current byte and typed formats
 
-This specification defines the current MedEx 0.6.0 binary and typed formats for
+This specification defines the current MedEx 0.7.0 binary and typed formats for
 implementers of independent read-only verifiers. API revision 3, journal identity
 `medex.journal.v4` and `StreamIndex` schema `4` are distinct from the unchanged
 MEX1 wire version. Reject unsupported schemas; there is no compatibility decoder,

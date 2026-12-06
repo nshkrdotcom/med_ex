@@ -6,7 +6,7 @@ defmodule StandaloneOwner.MixProject do
       app: :standalone_owner,
       version: "0.1.0",
       elixir: "~> 1.20",
-      deps: [{:med_ex, "~> 0.6.0"}]
+      deps: [{:med_ex, "~> 0.7.0"}]
     ]
 
   def application, do: [extra_applications: [:logger, :crypto]]

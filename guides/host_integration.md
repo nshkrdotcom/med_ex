@@ -23,27 +23,32 @@ for an uncommitted tail.
 The root guard holds actual `flock` and responds:
 
 ```elixir
-# Writable effects/recovery enlist the actual caller as a physical consumer.
+# Proof-only. Returns {:ok, %{root: absolute_service_root, token: epoch}}.
 GenServer.call(root_owner, {:med_ex_root_ownership, absolute_attempt_dir}, 1_000)
-# Immutable index/segment reads check the same authority without write tracking.
-GenServer.call(root_owner, {:med_ex_read_root_ownership, absolute_attempt_dir}, 1_000)
-# Both return {:ok, %{root: absolute_service_root, token: stable_reference}}
+# Actual worker registers before opening a handle, not the requesting process.
+GenServer.call(root_owner, {:med_ex_begin_consumer, absolute_attempt_dir,
+                            {epoch, scope}, mode, parent}, 1_000)
+# Only that worker can finish, after all physical handles have retired.
+GenServer.call(root_owner, {:med_ex_finish_consumer, {epoch, scope}, outcome}, 1_000)
+# Exact caller/epoch readback for a lost reply.
+GenServer.call(root_owner, {:med_ex_consumer_status, {epoch, scope}}, 1_000)
 ```
 
-It answers both messages only while the lock lives and the requested canonical
-absolute path is under its trusted root. `MedEx.Storage.RootAuthority.request/2`
-is the checked writable client; `check/3` rechecks an exact prior root/token proof.
-It rejects noncanonical spelling, malformed proofs, sibling paths and untrusted
-ancestors, and resolves fresh effective identity with
-`MedEx.Storage.EffectiveUID.resolve/0`. The immutable SDK readers hardwire the
-read request; hosts must implement it without a tracked-request fallback.
-A read does not remove any existing writable obligation of that same process.
+`RootAuthority.request/2` and `check/3` are proof-only. They reject noncanonical
+paths, malformed proofs and untrusted ancestors. `begin_consumer/4` explicitly
+registers physical reads or writes; `finish_consumer/3` accepts only the exact
+scope with a checked retirement outcome (`:not_started`, `:completed` or
+`:retired_unknown`). A maintenance host may delegate its exact exclusive claim
+using `{:read, claim}` to a bounded read worker; ordinary reads cannot bypass
+an exclusive maintenance claim. A lost admission reply uses one exact status
+readback (`:active` or `:absent`); a lost completion reply requires
+`{:retired, outcome}`, never mere absence. Retain the latest completion receipt
+per live owner, clear on DOWN, and fail stop when readback cannot prove the exact
+status.
+A monitor exit, including normal exit, is not a physical retirement receipt.
 
-The standalone owner's `stop/1` returns `{:error, :root_busy}` while tracked
-consumers remain and `{:error, :root_quiescence_unknown}` after uncertain cleanup.
-Its serialized creator retries only after known retirement. A live immutable
-reader does not prevent standalone stop; hosts that must drain live responses
-own their separate request lifetime and quotas.
+The standalone owner refuses stop while any physical scope remains. Root
+release must wait for actual readers, writers and helpers to retire.
 
 Root loss fences surviving writers; no transparent reacquisition around
 surviving OS work. A supervisor may start a temporary writer for a distinct local

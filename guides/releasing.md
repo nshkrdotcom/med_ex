@@ -8,7 +8,7 @@ covers the SDK-owned procedures.
 
 | Package | Version | Build | Direct ecosystem requirements |
 |---|---|---|---|
-| med_ex | 0.6.0 | Weld: MedCore + MedCapture | None |
+| med_ex | 0.7.0 | Weld: MedCore + MedCapture | None |
 | med_ex_opus | 0.4.0, unchanged production behavior | Direct Mix | None |
 | med_ex_rtc | 0.3.2 | Direct Mix | None |
 

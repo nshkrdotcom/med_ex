@@ -2,6 +2,8 @@
   <img src="https://raw.githubusercontent.com/nshkrdotcom/med_ex/main/assets/med_ex.svg" alt="MedEx logo" width="200" />
 </p>
 
+> **Reliability candidate status:** partial source implementation only. Release is blocked; compilation and qualification are not established. See the paired Fabric engineering handoff and reliability ledger. Historical assessments below are not evidence for this candidate.
+
 # MedEx
 
 <p align="center">
@@ -28,7 +30,7 @@ clinical acquisition, review and observation delivery. The same primitives
 apply to industrial monitoring, scientific instrumentation, robotics, energy
 systems and other connected-device applications.
 
-> **Release stability.** The 0.6.0 candidate combines revision-4 append storage with the
+> **Release stability.** The 0.7.0 candidate combines revision-4 append storage with the
 > revision-3 SDK receipt, wire, and ownership contracts into a stable architecture. Major
 > breaking changes to these core interfaces are expected to be significantly
 > less frequent going forward.
@@ -39,7 +41,7 @@ The table describes the current source targets; Hex badges reflect registry vers
 
 | Package | Target version | Build | Runtime purpose |
 |---|---|---|---|
-| [med_ex](https://hex.pm/packages/med_ex) | 0.6.0 | Weld package projection | Technical contracts and durable streams |
+| [med_ex](https://hex.pm/packages/med_ex) | 0.7.0 | Weld package projection | Technical contracts and durable streams |
 | [med_ex_opus](https://hex.pm/packages/med_ex_opus) | 0.4.0 | Direct Mix | Owner-bound Opus encoder |
 | [med_ex_rtc](https://hex.pm/packages/med_ex_rtc) | 0.3.2 | Direct Mix | Owner-bound WebRTC/RTP peer |
 
@@ -47,7 +49,7 @@ The optional providers have no dependency on this base package or on each other.
 The base starts no recording or media service and contains no browser assets.
 
 ```elixir
-def deps, do: [{:med_ex, "~> 0.6.0"}]
+def deps, do: [{:med_ex, "~> 0.7.0"}]
 ```
 
 Use Elixir `~> 1.20`. The source toolchain pins Elixir 1.20.5-otp-29, OTP 29.1.2 and Node 24.19.0

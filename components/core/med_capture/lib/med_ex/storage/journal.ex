@@ -7,6 +7,8 @@ defmodule MedEx.Storage.Journal do
   @max_payload RecordingLimits.maximum().pending_bytes
   @max_generations RecordingLimits.maximum().generations
   @max_chunk 16_777_216
+  # Every MEC4 record has 116 envelope bytes and at least one metadata byte.
+  @min_record_bytes 117
   @zero String.duplicate("0", 64)
   def zero, do: @zero
 
@@ -85,13 +87,26 @@ defmodule MedEx.Storage.Journal do
           error -> error
         end
       after
-        :file.close(fd)
+        # A failed read close is a physical custody failure, not a valid fold.
+        # No prefix may escape while the reader's retirement is unproved.
+        require_read_close(fd)
       end
     else
       false -> {:error, :invalid_chunk_file}
       {:error, _} = error -> error
       _ -> {:error, :invalid_chunk_file}
     end
+  end
+
+  defp require_read_close(fd) do
+    case :file.close(fd) do
+      :ok -> :ok
+      _ -> System.halt(1)
+    end
+  rescue
+    _ -> System.halt(1)
+  catch
+    _, _ -> System.halt(1)
   end
 
   defp fold_preamble({:torn, bytes}, _, expected, initial, _, _) do
@@ -139,29 +154,169 @@ defmodule MedEx.Storage.Journal do
     end
   end
 
-  defp decode_preamble(
-         fd,
-         <<"MEH4", ordinal::32, previous_ordinal::32, previous_size::64, generation::64,
-           length::32, sha::binary-size(32), digest::binary-size(32)>> = header,
-         check,
-         expected,
-         limit
-       ) do
-    previous = expected.previous || origin()
-
-    with true <- :crypto.hash(:sha256, ["medex.chunk.preamble.v4", 0, header]) == check,
-         true <- length in 1..@max_meta and ordinal == expected.ordinal,
+  defp decode_preamble(fd, header, check, expected, limit) do
+    with {:ok, ordinal, previous, length} <- preamble_header(header, check),
          true <-
-           {previous_ordinal, previous_size, generation, hex(sha), hex(digest)} ==
-             {previous.ordinal, previous.size, previous.generation, previous.sha256,
-              previous.digest} do
+           ordinal == expected.ordinal and
+             previous ==
+               Map.take(expected.previous || origin(), [
+                 :ordinal,
+                 :size,
+                 :generation,
+                 :sha256,
+                 :digest
+               ]) do
       read_preamble_body(fd, header, check, expected.identity, length, limit)
     else
       _ -> {:error, :corrupt_chunk_preamble}
     end
   end
 
-  defp decode_preamble(_, _, _, _, _), do: {:error, :corrupt_chunk_preamble}
+  # Shared header parser. Only fold/4 compares the declared hash against an
+  # actually computed earlier chunk hash. Layout proof checks declaration and
+  # observed extents/trailers, not the bytes of the preceding chunk.
+  defp preamble_header(
+         <<"MEH4", ordinal::32, previous_ordinal::32, previous_size::64, generation::64,
+           length::32, sha::binary-size(32), digest::binary-size(32)>> = header,
+         check
+       ) do
+    if :crypto.hash(:sha256, ["medex.chunk.preamble.v4", 0, header]) == check and
+         length in 1..@max_meta do
+      {:ok, ordinal,
+       %{
+         ordinal: previous_ordinal,
+         size: previous_size,
+         generation: generation,
+         sha256: hex(sha),
+         digest: hex(digest)
+       }, length}
+    else
+      {:error, :corrupt_chunk_preamble}
+    end
+  end
+
+  defp preamble_header(_, _), do: {:error, :corrupt_chunk_preamble}
+
+  # Narrow sealed-readiness reader: preamble, optional first identity and final
+  # terminal anchor, and last trailer. It never replays or returns a receipt.
+  def layout_chunk(path, ordinal, identity, first_record, terminal) do
+    with {:ok, %{type: :regular, size: size} = stat} <- File.lstat(path, time: :posix),
+         true <- size in 1..@max_chunk,
+         {:ok, fd} <- :file.open(path, [:raw, :binary, :read]) do
+      try do
+        stamp = Objects.file_stamp(stat)
+
+        with {:ok, record} <- :file.read_file_info(fd, time: :posix),
+             true <- Objects.file_stamp(File.Stat.from_record(record)) == stamp,
+             {:ok, <<header::binary-size(96), check::binary-size(32)>>} <- :file.read(fd, 128),
+             {:ok, ^ordinal, previous, length} <- preamble_header(header, check),
+             {:ok, _, bytes} <- read_preamble_body(fd, header, check, identity, length, size),
+             preamble_size = byte_size(bytes),
+             true <- size >= preamble_size + @min_record_bytes,
+             {:ok, identity_end, identity_digest} <-
+               layout_identity(fd, first_record, preamble_size, size),
+             {:ok, terminal_start} <-
+               layout_terminal(
+                 fd,
+                 terminal,
+                 previous,
+                 preamble_size,
+                 identity_end,
+                 identity_digest,
+                 size
+               ),
+             {:ok, <<trailer::binary-size(32)>>} <- :file.pread(fd, size - 32, 32),
+             {:ok, after_record} <- :file.read_file_info(fd, time: :posix),
+             true <- Objects.file_stamp(File.Stat.from_record(after_record)) == stamp,
+             {:ok, after_stat} <- File.lstat(path, time: :posix),
+             true <- Objects.file_stamp(after_stat) == stamp do
+          {:ok,
+           %{
+             ordinal: ordinal,
+             size: size,
+             previous: previous,
+             trailer: hex(trailer),
+             first_record_end: identity_end,
+             record_end: terminal_start
+           }}
+        else
+          _ -> {:error, :sealed_layout_changed}
+        end
+      after
+        require_read_close(fd)
+      end
+    else
+      _ -> {:error, :sealed_layout_changed}
+    end
+  end
+
+  defp layout_identity(_fd, nil, start, _size), do: {:ok, start, nil}
+
+  defp layout_identity(fd, metadata, start, size) do
+    length = 116 + byte_size(Serialization.bytes(metadata))
+
+    with true <- start + length <= size,
+         {:ok, previous, digest} <- layout_anchor(fd, start, 1, metadata),
+         true <- previous == @zero do
+      {:ok, start + length, digest}
+    else
+      _ -> {:error, :sealed_layout_changed}
+    end
+  end
+
+  defp layout_terminal(_fd, nil, _previous, _preamble, _identity_end, _digest, size),
+    do: {:ok, size}
+
+  defp layout_terminal(
+         fd,
+         {generation, digest, metadata},
+         previous,
+         preamble,
+         identity_end,
+         identity_digest,
+         size
+       ) do
+    start = size - 116 - byte_size(Serialization.bytes(metadata))
+
+    # Both anchors are authenticated. When they are adjacent, the intervening
+    # chain is known exactly; do not accept a claimed generation gap or an
+    # unrelated digest. Otherwise this is deliberately only a layout proof.
+    {prior_end, prior_generation, expected_digest} =
+      if is_nil(identity_digest),
+        do: {preamble, previous.generation, previous.digest},
+        else: {identity_end, 1, identity_digest}
+
+    with true <- start >= prior_end,
+         {:ok, prior_digest, ^digest} <- layout_anchor(fd, start, generation, metadata),
+         true <-
+           if(start == prior_end,
+             do: generation == prior_generation + 1 and prior_digest == expected_digest,
+             else:
+               generation > prior_generation + 1 and
+                 generation - prior_generation - 1 <=
+                   div(start - prior_end, @min_record_bytes)
+           ) do
+      {:ok, start}
+    else
+      _ -> {:error, :sealed_layout_changed}
+    end
+  end
+
+  defp layout_anchor(fd, offset, generation, record) do
+    metadata = Serialization.bytes(record)
+    length = byte_size(metadata)
+
+    with {:ok,
+          <<"MEC4", ^length::32, 0::32, ^generation::64, raw_previous::binary-size(32),
+            _::binary>> = actual} <- :file.pread(fd, offset, 116 + length),
+         previous = hex(raw_previous),
+         {envelope, digest} = envelope(generation, previous, record),
+         true <- actual == IO.iodata_to_binary(envelope) do
+      {:ok, previous, digest}
+    else
+      _ -> {:error, :sealed_layout_changed}
+    end
+  end
 
   defp read_preamble_body(fd, header, check, expected, length, limit) do
     case read(fd, length + 32, limit - 128) do
@@ -183,7 +338,7 @@ defmodule MedEx.Storage.Journal do
     with true <-
            :crypto.hash(:sha256, ["medex.chunk.preamble_body.v4", 0, header, check, metadata]) ==
              checksum,
-         {:ok, identity} <- CanonicalJSON.decode(metadata),
+         {:ok, identity} <- CanonicalJSON.decode(metadata, CanonicalJSON.limits(@max_meta, 7)),
          true <- valid_identity?(identity) and identity_matches?(identity, expected) do
       {:ok, identity, <<header::binary, check::binary, metadata::binary, checksum::binary>>}
     else
@@ -295,7 +450,7 @@ defmodule MedEx.Storage.Journal do
 
   defp authenticate_record([_, _, metadata, payload] = parts, digest) do
     with true <- :crypto.hash(:sha256, ["medex.chunk.record.v4", 0, parts]) == digest,
-         {:ok, record} <- CanonicalJSON.decode(metadata),
+         {:ok, record} <- CanonicalJSON.decode(metadata, CanonicalJSON.limits(@max_meta, 32_712)),
          true <- record["type"] == "group" == (payload != <<>>) do
       {:ok, record}
     else

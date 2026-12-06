@@ -20,10 +20,13 @@ defmodule MedEx.SemanticVectorsTest do
     assert FrameFingerprint.of(struct!(SampleFrame, attrs)) == v["semantic_fingerprint"]["sha256"]
     metadata = File.read!(Path.join(@dir, v["mej1"]["file"]))
     assert CanonicalJSON.encode(v["mej1"]["input"]) == metadata
-    assert CanonicalJSON.decode(metadata) == {:ok, v["mej1"]["input"]}
+
+    assert CanonicalJSON.decode(metadata, CanonicalJSON.limits(65_536, 32_768)) ==
+             {:ok, v["mej1"]["input"]}
 
     for bad <- [~s({"a":"1","a":"1"}), ~s({"a":1}), ~s({ "a":"1"}), ~s({"a":"\\u0061"})] do
-      assert {:error, :invalid_mej1} = CanonicalJSON.decode(bad)
+      assert {:error, :invalid_mej1} =
+               CanonicalJSON.decode(bad, CanonicalJSON.limits(65_536, 32_768))
     end
   end
 

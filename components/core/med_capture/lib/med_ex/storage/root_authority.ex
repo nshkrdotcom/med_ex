@@ -4,18 +4,78 @@ defmodule MedEx.Storage.RootAuthority do
   process, lock or permission. The actual caller asks the host for a fresh proof
   and validates its canonical root and trusted path against the effective UID.
 
-  Writable consumers use `request/2`. Immutable SDK readers use the separate
-  read request so a read cannot enlist a caller in writable fail-stop tracking.
-  Hosts must implement both messages; neither request falls back to the other.
+  `request/2` and `check/3` are proof-only. Physical owners explicitly enroll
+  before opening any handle and finish their own scope only after checked
+  retirement. A process exit is never a retirement receipt.
   """
   alias MedEx.Storage.EffectiveUID
 
   @type proof :: %{root: binary(), token: reference()}
   @spec request(pid(), binary()) :: {:ok, proof()} | {:error, atom()}
-  def request(owner, path), do: request(owner, path, :med_ex_root_ownership)
+  def request(owner, path), do: request_proof(owner, path)
 
-  @doc false
-  def request_read(owner, path), do: request(owner, path, :med_ex_read_root_ownership)
+  @doc "Enroll the actual physical owner against an exact current root proof."
+  @spec begin_consumer(pid(), binary(), proof(), :read | :write | {:read, reference()}) ::
+          {:ok, {reference(), reference()}} | {:error, atom()}
+  def begin_consumer(owner, path, proof, mode)
+      when mode in [:read, :write] or
+             (is_tuple(mode) and tuple_size(mode) == 2 and elem(mode, 0) == :read and
+                is_reference(elem(mode, 1))) do
+    with :ok <- check(owner, path, proof) do
+      scope = {proof.token, make_ref()}
+
+      admit_consumer(owner, path, scope, mode)
+    end
+  end
+
+  defp admit_consumer(owner, path, scope, mode) do
+    parent = Process.get(:med_ex_scope_parent)
+
+    case rpc(owner, {:med_ex_begin_consumer, path, scope, mode, parent}) do
+      :ok -> {:ok, scope}
+      :unanswered -> consumer_admission_status(owner, scope)
+      {:error, _} = error -> error
+      _ -> System.halt(1)
+    end
+  end
+
+  defp consumer_admission_status(owner, scope) do
+    case rpc(owner, {:med_ex_consumer_status, scope}) do
+      :active -> {:ok, scope}
+      :absent -> {:error, :root_scope_unavailable}
+      _ -> System.halt(1)
+    end
+  end
+
+  @doc "Release only the exact owner's scope after all handles and helpers have retired."
+  @spec finish_consumer(
+          pid(),
+          {reference(), reference()},
+          :not_started | :completed | :retired_unknown
+        ) :: :ok
+  def finish_consumer(owner, scope, outcome)
+      when outcome in [:not_started, :completed, :retired_unknown] do
+    case rpc(owner, {:med_ex_finish_consumer, scope, outcome}) do
+      :ok ->
+        :ok
+
+      :unanswered ->
+        # Exact accepted outcome, not mere absence of a live scope.
+        case rpc(owner, {:med_ex_consumer_status, scope}) do
+          {:retired, ^outcome} -> :ok
+          _ -> System.halt(1)
+        end
+
+      _ ->
+        System.halt(1)
+    end
+  end
+
+  defp rpc(owner, message) do
+    GenServer.call(owner, message, 1_000)
+  catch
+    :exit, _ -> :unanswered
+  end
 
   @doc "Recheck an exact prior proof in the current caller; never mint or normalize one."
   @spec check(pid(), binary(), proof()) :: :ok | {:error, atom()}
@@ -31,9 +91,9 @@ defmodule MedEx.Storage.RootAuthority do
     end
   end
 
-  defp request(owner, path, operation) when is_pid(owner) and is_binary(path) do
+  defp request_proof(owner, path) when is_pid(owner) and is_binary(path) do
     with true <- node(owner) == node() and Process.alive?(owner) and canonical?(path),
-         {:ok, proof} <- GenServer.call(owner, {operation, path}, 1_000),
+         {:ok, proof} <- GenServer.call(owner, {:med_ex_root_ownership, path}, 1_000),
          true <- valid_proof?(proof),
          true <- within_root?(path, proof.root),
          {:ok, uid} <- EffectiveUID.resolve(),
@@ -49,7 +109,7 @@ defmodule MedEx.Storage.RootAuthority do
       {:error, :root_owner_unavailable}
   end
 
-  defp request(_, _, _), do: {:error, :root_owner_required}
+  defp request_proof(_, _), do: {:error, :root_owner_required}
 
   defp valid_proof?(%{root: root, token: token} = proof) when map_size(proof) == 2,
     do: is_reference(token) and canonical?(root)

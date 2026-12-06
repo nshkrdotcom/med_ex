@@ -28,7 +28,7 @@ defmodule MedEx.CurrentFormatGoldenTest do
     end
 
     metadata = File.read!(Path.join([@dir, "golden", "canonical.mej1"]))
-    assert {:ok, map} = CanonicalJSON.decode(metadata)
+    assert {:ok, map} = CanonicalJSON.decode(metadata, CanonicalJSON.limits(65_536, 32_768))
     assert CanonicalJSON.encode(map) == metadata
     mex = File.read!(Path.join([@dir, "golden", "mex1-u64.bin"]))
     assert {:ok, frame} = FrameV1.decode(mex)
@@ -86,6 +86,8 @@ defmodule MedEx.CurrentFormatGoldenTest do
 
   test "decode refuses 17 containers before JSON allocation" do
     bytes = String.duplicate("[", 17) <> "null" <> String.duplicate("]", 17)
-    assert {:error, :invalid_mej1} = CanonicalJSON.decode(bytes)
+
+    assert {:error, :invalid_mej1} =
+             CanonicalJSON.decode(bytes, CanonicalJSON.limits(268_435_456, 64_000_000))
   end
 end

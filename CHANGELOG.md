@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.7.0] - 2026-12-05
+
+- Require explicit canonical JSON resource limits (`CanonicalJSON.decode/2`) and
+  validate bounds before decoding.
+- Add shared checked immutable publication (`Storage.File.install_immutable/4`),
+  checked descriptor close/retirement (`Storage.File.close/1`,
+  `StreamWriter.retire/3`), and tracked physical scope custody
+  (`RootAuthority.begin_consumer/4`, `finish_consumer/3`).
+- Add shared Linux `flock` custody (`MedEx.Storage.RootLock`) with atomic `0600`
+  temp+hardlink inode creation, fragmented handshake parsing, and checked helper
+  reaping.
+- Replace hot-path GNU `stat` calls with native identity/offset checks and
+  boundary-only bounded chunk hashing (H1), plus pre-write offset and post-sync
+  replacement guards.
+- Add `Storage.File.inspect_sealed_layout/4` and `Journal.layout_chunk/5` for S1
+  eligible single-fence sealed layout verification with physical extent and
+  anchor chain checks.
+
 ## [0.6.0] - 2026-12-03
 
 - Replace storage schema 3 with bounded revision-4 MEH4/MEC4 append chunks.

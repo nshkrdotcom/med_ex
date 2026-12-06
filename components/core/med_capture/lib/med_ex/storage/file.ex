@@ -62,14 +62,31 @@ defmodule MedEx.Storage.File do
   end
 
   defp open_acquired(dir, opts) do
-    case open_locked(opts) do
-      {:ok, handle, receipt} ->
-        %Transfer{handle: handle, result: {:ok, receipt}}
+    owner = opts[:root_owner]
+    proof = Map.take(opts[:ownership], [:root, :token])
 
-      error ->
+    case RootAuthority.begin_consumer(owner, dir, proof, :write) do
+      {:ok, scope} ->
+        case open_locked(opts) do
+          {:ok, handle, receipt} ->
+            %Transfer{handle: Map.put(handle, :scope, scope), result: {:ok, receipt}}
+
+          error ->
+            release(dir)
+            :ok = RootAuthority.finish_consumer(owner, scope, :retired_unknown)
+            error
+        end
+
+      {:error, reason} ->
         release(dir)
-        error
+        {:error, {:not_committed, reason}}
     end
+  rescue
+    # An exception after an FD was acquired but before its handle escaped is
+    # not proof of physical retirement.
+    _ -> System.halt(1)
+  catch
+    _, _ -> System.halt(1)
   end
 
   # This lock coordinates peers of this SDK on one BEAM only. Cross-VM
@@ -121,7 +138,8 @@ defmodule MedEx.Storage.File do
         offset: 0,
         chunk: 1,
         chunk_hash: hash,
-        chunk_stamp: nil,
+        chunk_identity: nil,
+        unproved_close_fds: [],
         preamble_bytes: byte_size(preamble),
         identity: identity,
         ownership: opts[:ownership],
@@ -157,11 +175,11 @@ defmodule MedEx.Storage.File do
         result
 
       %Transfer{handle: current, result: error} ->
-        close(current)
+        :ok = checked_open_cleanup(current)
         error
 
       error ->
-        close(state)
+        :ok = checked_open_cleanup(state)
         error
     end
   end
@@ -175,7 +193,7 @@ defmodule MedEx.Storage.File do
          :ok <- state.hook.(:before_chunk_directory_sync),
          :ok <- Objects.sync_directory(state.dir),
          :ok <- state.hook.(:after_chunk_directory_sync),
-         {:ok, stamp} <- physical_chunk_stamp(state, byte_size(bytes)) do
+         {:ok, stamp} <- native_chunk_stamp(state, byte_size(bytes)) do
       view = %{
         state.view
         | aggregate_journal_bytes: state.view.aggregate_journal_bytes + byte_size(bytes)
@@ -186,7 +204,7 @@ defmodule MedEx.Storage.File do
          state
          | offset: byte_size(bytes),
            view: view,
-           chunk_stamp: stamp,
+           chunk_identity: chunk_identity(stamp),
            chunk_hash: :crypto.hash_update(:crypto.hash_init(:sha256), bytes)
        }}
     else
@@ -277,9 +295,15 @@ defmodule MedEx.Storage.File do
   defp prepare_before_deadline(dir, opts, timeout, deadline) do
     with :ok <- before_preparation_deadline(deadline) do
       bounded([timeout: timeout, _mode: :effect], fn ->
-        prepare_successor_quiescent(dir, opts, deadline)
+        prepare_under_scope(dir, opts, deadline)
       end)
     end
+  end
+
+  defp prepare_under_scope(dir, opts, deadline) do
+    with_physical_scope(dir, opts[:root_owner], :write, fn ->
+      prepare_successor_quiescent(dir, opts, deadline)
+    end)
   end
 
   defp before_preparation_deadline(deadline) do
@@ -579,39 +603,83 @@ defmodule MedEx.Storage.File do
   defp maybe_roll(s, false), do: {:ok, s}
 
   defp maybe_roll(s, true) do
-    sealed = chunk_info(s)
-    preamble = Journal.preamble(s.chunk + 1, s.identity, sealed)
-    path = Path.join(s.dir, Journal.chunk_name(s.chunk + 1))
+    case boundary_chunk_info(s) do
+      {:ok, sealed} ->
+        preamble = Journal.preamble(s.chunk + 1, s.identity, sealed)
+        path = Path.join(s.dir, Journal.chunk_name(s.chunk + 1))
 
-    with :ok <- s.hook.(:before_chunk_create),
-         {:ok, fd} <- :file.open(path, [:raw, :binary, :write, :exclusive]) do
-      next = %{
-        s
-        | fd: fd,
-          chunk: s.chunk + 1,
-          offset: 0,
-          chunk_stamp: nil,
-          view: %{s.view | chunks: Map.put(s.view.chunks, {s.view.fence, s.chunk}, sealed)}
-      }
+        with :ok <- s.hook.(:before_chunk_create),
+             {:ok, fd} <- :file.open(path, [:raw, :binary, :write, :exclusive]) do
+          next = %{
+            s
+            | fd: fd,
+              chunk: s.chunk + 1,
+              offset: 0,
+              chunk_identity: nil,
+              view: %{s.view | chunks: Map.put(s.view.chunks, {s.view.fence, s.chunk}, sealed)}
+          }
 
-      install_roll(s, next, preamble)
-    else
-      {:error, reason} -> %Transfer{handle: s, result: {:error, {:unknown, reason}}}
+          install_roll(s, next, preamble)
+        else
+          {:error, reason} -> %Transfer{handle: s, result: {:error, {:unknown, reason}}}
+        end
+
+      {:error, :chunk_changed} ->
+        %Transfer{handle: s, result: {:error, {:not_committed, :chunk_changed}}}
     end
   end
 
   defp install_roll(previous, next, preamble) do
-    case write_preamble(next, preamble) do
+    # Once the new descriptor exists, all exits must retain or retire it.
+    # An outer rescue only knows the previous handle.
+    case rollover_preamble(next, preamble) do
       {:ok, written} ->
-        case :file.close(previous.fd) do
-          :ok -> {:ok, written}
-          {:error, reason} -> %Transfer{handle: written, result: {:error, {:unknown, reason}}}
+        case close_rollover_fd(previous) do
+          :ok ->
+            {:ok, written}
+
+          {:error, reason} ->
+            %Transfer{
+              handle: %{written | unproved_close_fds: [previous.fd | written.unproved_close_fds]},
+              result: {:error, {:unknown, {:rollover_close, reason}}}
+            }
         end
 
       {:error, reason} ->
-        :file.close(next.fd)
-        %Transfer{handle: previous, result: {:error, reason}}
+        case close_rollover_fd(next) do
+          :ok ->
+            %Transfer{handle: previous, result: {:error, reason}}
+
+          {:error, close_reason} ->
+            %Transfer{
+              handle: %{previous | unproved_close_fds: [next.fd | previous.unproved_close_fds]},
+              result: {:error, {:unknown, {:rollover_close, close_reason}}}
+            }
+        end
     end
+  end
+
+  defp rollover_preamble(next, preamble) do
+    write_preamble(next, preamble)
+  rescue
+    error ->
+      MedEx.Storage.report_failure(:error, error, __STACKTRACE__)
+      {:error, {:unknown, :storage_exception}}
+  catch
+    kind, reason ->
+      MedEx.Storage.report_failure(kind, reason, __STACKTRACE__)
+      {:error, {:unknown, :storage_exception}}
+  end
+
+  # Keep the old descriptor obligation in the returned handle even if the
+  # close result is lost. A later close of the current descriptor cannot prove
+  # an earlier close; only whole-domain retirement can clear that uncertainty.
+  defp close_rollover_fd(s) do
+    with :ok <- checked_fd_close(s.fd), do: s.hook.(:after_rollover_close)
+  rescue
+    _ -> {:error, :close_unknown}
+  catch
+    _, _ -> {:error, :close_unknown}
   end
 
   defp append_admitted(s, envelope, view, generation, digest, metadata_bytes, growth) do
@@ -624,7 +692,7 @@ defmodule MedEx.Storage.File do
          :ok <- s.hook.(:before_journal_sync),
          :ok <- :file.sync(s.fd),
          :ok <- s.hook.(:after_journal_sync),
-         {:ok, stamp} <- physical_chunk_stamp(s, end_offset) do
+         {:ok, _stamp} <- native_chunk_stamp(s, end_offset) do
       view = %{
         view
         | generation: generation,
@@ -644,7 +712,6 @@ defmodule MedEx.Storage.File do
          s
          | view: view,
            offset: end_offset,
-           chunk_stamp: stamp,
            chunk_hash: :crypto.hash_update(s.chunk_hash, envelope)
        }, Records.receipt(view)}
     else
@@ -669,39 +736,106 @@ defmodule MedEx.Storage.File do
     %{view | boundaries: Map.put(view.boundaries, view.generation, boundary)}
   end
 
-  defp chunk_info(s) do
-    {stamp, change_stamp} = s.chunk_stamp
-
-    %{
-      ordinal: s.chunk,
-      size: s.offset,
-      generation: s.view.generation,
-      digest: s.view.digest,
-      sha256: Base.encode16(:crypto.hash_final(s.chunk_hash), case: :lower),
-      stamp: stamp,
-      change_stamp: change_stamp,
-      preamble_bytes: s.preamble_bytes
-    }
-  end
-
-  defp physical_chunk_stamp(s, expected_size) do
+  # Per-checkpoint checks are native only. Same-size payload mutation is
+  # detected at the next checked boundary, not by filesystem timestamps.
+  defp native_chunk_stamp(s, expected_size) do
     path = Path.join(s.dir, Journal.chunk_name(s.chunk))
 
     with {:ok, %{type: :regular, size: ^expected_size} = stat} <-
            File.lstat(path, time: :posix),
          {:ok, record} <- :file.read_file_info(s.fd, time: :posix),
-         true <- Objects.file_stamp(File.Stat.from_record(record)) == Objects.file_stamp(stat),
-         {:ok, change} <- Objects.change_stamp(path) do
-      {:ok, {Objects.file_stamp(stat), change}}
+         stamp = Objects.file_stamp(stat),
+         true <- Objects.file_stamp(File.Stat.from_record(record)) == stamp,
+         true <- is_nil(s.chunk_identity) or chunk_identity(stamp) == s.chunk_identity do
+      {:ok, stamp}
     else
       _ -> {:error, :chunk_changed}
     end
   end
 
+  defp chunk_identity(stamp),
+    do: Map.take(stamp, [:type, :major_device, :minor_device, :inode, :uid, :mode])
+
   defp unchanged_current_chunk(s) do
-    case physical_chunk_stamp(s, s.offset) do
-      {:ok, stamp} when stamp == s.chunk_stamp -> :ok
+    case native_chunk_stamp(s, s.offset) do
+      {:ok, _} -> :ok
       _ -> {:error, :chunk_changed}
+    end
+  end
+
+  defp boundary_chunk_info(s) do
+    path = Path.join(s.dir, Journal.chunk_name(s.chunk))
+    expected = :crypto.hash_final(s.chunk_hash)
+
+    with true <- s.offset in 1..16_777_216,
+         {:ok, ownership} <- root_ownership(s.dir, s.ownership.owner),
+         true <- ownership == s.ownership,
+         :ok <- current_offset(s),
+         {:ok, stamp} <- native_chunk_stamp(s, s.offset),
+         :ok <- verify_boundary_bytes(path, stamp, expected),
+         {:ok, ^stamp} <- native_chunk_stamp(s, s.offset),
+         {:ok, change_stamp} <- Objects.change_stamp(path),
+         {:ok, ^stamp} <- native_chunk_stamp(s, s.offset) do
+      {:ok,
+       %{
+         ordinal: s.chunk,
+         size: s.offset,
+         generation: s.view.generation,
+         digest: s.view.digest,
+         sha256: Base.encode16(expected, case: :lower),
+         stamp: stamp,
+         change_stamp: change_stamp,
+         preamble_bytes: s.preamble_bytes
+       }}
+    else
+      _ -> {:error, :chunk_changed}
+    end
+  end
+
+  defp verify_boundary_bytes(path, stamp, expected) do
+    with {:ok, fd} <- :file.open(path, [:raw, :binary, :read]) do
+      result =
+        try do
+          with {:ok, record} <- :file.read_file_info(fd, time: :posix),
+               true <- Objects.file_stamp(File.Stat.from_record(record)) == stamp,
+               {:ok, ^expected} <- hash_exact(fd, stamp.size, :crypto.hash_init(:sha256)),
+               {:ok, after_record} <- :file.read_file_info(fd, time: :posix),
+               true <- Objects.file_stamp(File.Stat.from_record(after_record)) == stamp do
+            :ok
+          else
+            _ -> {:error, :chunk_changed}
+          end
+        rescue
+          _ -> {:error, :chunk_changed}
+        catch
+          _, _ -> {:error, :chunk_changed}
+        end
+
+      case checked_fd_close(fd) do
+        :ok -> result
+        # A read FD is also an actual physical obligation; do not return
+        # a successful retirement while its close remains unproved.
+        {:error, _} -> System.halt(1)
+      end
+    end
+  end
+
+  defp hash_exact(fd, 0, hash) do
+    case :file.read(fd, 1) do
+      :eof -> {:ok, :crypto.hash_final(hash)}
+      _ -> {:error, :chunk_changed}
+    end
+  end
+
+  defp hash_exact(fd, remaining, hash) do
+    size = min(remaining, 65_536)
+
+    case :file.read(fd, size) do
+      {:ok, bytes} when byte_size(bytes) == size ->
+        hash_exact(fd, remaining - size, :crypto.hash_update(hash, bytes))
+
+      _ ->
+        {:error, :chunk_changed}
     end
   end
 
@@ -731,15 +865,71 @@ defmodule MedEx.Storage.File do
   end
 
   @impl true
-  def close(s) do
-    if :atomics.compare_exchange(s.retired, 1, 0, 1) == :ok do
-      try do
-        :file.close(s.fd)
-      after
+  def close(s), do: close(s, :retired_unknown)
+
+  defp close(s, outcome) do
+    # 0=open, 1=closing, 2=closed, 3=close_unknown. Repeated calls must
+    # never turn an earlier ambiguous close into a successful retirement.
+    case :atomics.compare_exchange(s.retired, 1, 0, 1) do
+      :ok ->
+        retire_descriptor(s, outcome)
+
+      2 ->
+        :ok
+
+      _ ->
+        {:error, :close_unknown}
+    end
+  end
+
+  defp retire_descriptor(s, outcome) do
+    case checked_fd_close(s.fd) do
+      :ok when s.unproved_close_fds == [] ->
         release(s.dir)
-      end
-    else
-      :ok
+
+        # During opening cleanup the scope is still owned by open_acquired/2.
+        if Map.has_key?(s, :scope),
+          do: RootAuthority.finish_consumer(s.ownership.owner, s.scope, outcome)
+
+        :atomics.put(s.retired, 1, 2)
+        :ok
+
+      _ ->
+        :atomics.put(s.retired, 1, 3)
+        {:error, :close_unknown}
+    end
+  end
+
+  defp checked_fd_close(fd) do
+    :file.close(fd)
+  rescue
+    _ -> {:error, :close_unknown}
+  catch
+    _, _ -> {:error, :close_unknown}
+  end
+
+  defp checked_open_cleanup(s) do
+    case close(s) do
+      :ok -> :ok
+      {:error, _} -> System.halt(1)
+    end
+  end
+
+  @doc false
+  def retire(s) do
+    proof = boundary_chunk_info(s)
+
+    outcome = if match?({:ok, _}, proof), do: :completed, else: :retired_unknown
+
+    case close(s, outcome) do
+      :ok ->
+        case proof do
+          {:ok, _} -> :ok
+          error -> error
+        end
+
+      error ->
+        error
     end
   end
 
@@ -827,7 +1017,12 @@ defmodule MedEx.Storage.File do
   defp install_index(dir, index, hook) do
     bytes = Serialization.bytes(index)
     digest = Serialization.sha256(bytes)
-    Objects.install(dir, digest <> ".index.mej1", bytes, hook, digest)
+
+    install_immutable(dir, digest <> ".index.mej1", bytes,
+      namespace: :index,
+      max_bytes: @maximum_index_bytes,
+      hook: hook
+    )
   end
 
   @doc """
@@ -879,15 +1074,17 @@ defmodule MedEx.Storage.File do
 
   @doc false
   def retire_with_prefix(s) do
-    with :ok <- ensure_current(s),
-         info = chunk_info(s),
-         true <- info.stamp.size == s.offset,
-         view = %{s.view | chunks: Map.put(s.view.chunks, {s.view.fence, s.chunk}, info)},
-         :ok <- close(s),
-         {:ok, prefix} <- recovered_value(s.dir, view, s.ownership, false, :confirmed) do
-      {:ok, prefix}
-    else
-      false -> {:error, {:unknown, :chunk_changed}}
+    proof =
+      with :ok <- ensure_current(s),
+           {:ok, info} <- boundary_chunk_info(s) do
+        view = %{s.view | chunks: Map.put(s.view.chunks, {s.view.fence, s.chunk}, info)}
+        recovered_value(s.dir, view, s.ownership, false, :confirmed)
+      end
+
+    outcome = if match?({:ok, _}, proof), do: :completed, else: :retired_unknown
+
+    case close(s, outcome) do
+      :ok -> proof
       error -> error
     end
   end
@@ -895,21 +1092,34 @@ defmodule MedEx.Storage.File do
   @doc false
   def recover_internal(dir, opts, acquired_hook) when is_function(acquired_hook, 1) do
     if recovery_options?(opts) do
-      operation = fn dir, opts ->
-        acquired_hook.(:quiescence_acquired)
-        recover_locked(dir, opts)
-      end
+      operation = &recover_after_hook(&1, &2, acquired_hook)
 
-      bounded(Keyword.put(opts, :_mode, :read), fn -> recover_quiescent(dir, opts, operation) end)
+      bounded(Keyword.put(opts, :_mode, :read), fn ->
+        recover_under_scope(dir, opts, operation, :read)
+      end)
     else
       {:error, :invalid_recovery_options}
     end
   end
 
+  defp recover_after_hook(dir, opts, hook) do
+    with :ok <- pre_read_hook(hook), do: recover_locked(dir, opts)
+  end
+
+  defp pre_read_hook(hook) do
+    hook.(:quiescence_acquired)
+    :ok
+  catch
+    :exit, reason -> {:error, {:unknown, reason}}
+  end
+
   defp recovery_call(dir, opts, operation) when is_binary(dir) and is_list(opts) do
     if recovery_options?(opts) do
       mode = if operation == (&recover_locked/2), do: :read, else: :effect
-      bounded(Keyword.put(opts, :_mode, mode), fn -> recover_quiescent(dir, opts, operation) end)
+
+      bounded(Keyword.put(opts, :_mode, mode), fn ->
+        recover_under_scope(dir, opts, operation, scope_mode(mode, opts))
+      end)
     else
       {:error, :invalid_recovery_options}
     end
@@ -917,16 +1127,33 @@ defmodule MedEx.Storage.File do
 
   defp recovery_call(_, _, _), do: {:error, :invalid_recovery_options}
 
+  defp recover_under_scope(dir, opts, operation, mode) do
+    with_physical_scope(dir, opts[:root_owner], mode, fn ->
+      recover_quiescent(dir, opts, operation)
+    end)
+  end
+
   defp recovery_options?(opts) do
     Keyword.keyword?(opts) and recovery_keys?(opts) and
       is_integer(Keyword.get(opts, :timeout, 30_000)) and
-      Keyword.get(opts, :timeout, 30_000) in 1..300_000 and required_recovery_keys?(opts)
+      Keyword.get(opts, :timeout, 30_000) in 1..300_000 and
+      (is_nil(opts[:maintenance_claim]) or is_reference(opts[:maintenance_claim])) and
+      required_recovery_keys?(opts)
   end
 
   defp recovery_keys?(opts) do
     keys = Keyword.keys(opts)
 
-    allowed = [:stream, :fence, :root_owner, :known_receipt, :timeout, :verified_prefix]
+    allowed = [
+      :stream,
+      :fence,
+      :root_owner,
+      :known_receipt,
+      :timeout,
+      :verified_prefix,
+      :maintenance_claim
+    ]
+
     Enum.all?(keys, &(&1 in allowed)) and length(keys) == length(Enum.uniq(keys))
   end
 
@@ -938,27 +1165,95 @@ defmodule MedEx.Storage.File do
   defp recover_quiescent(dir, opts, operation),
     do: with_quiescence(dir, fn -> operation.(dir, opts) end)
 
+  # An exclusive host maintenance owner can delegate only its read scope to the
+  # bounded worker. It cannot use a claim to authorize writes.
+  defp scope_mode(:read, opts) do
+    case opts[:maintenance_claim] do
+      nil -> :read
+      claim when is_reference(claim) -> {:read, claim}
+    end
+  end
+
+  defp scope_mode(:effect, _opts), do: :write
+
+  # The operation itself must check every close. Do not finish in an `after`
+  # clause: an exception escaping an operation is not positive retirement proof.
+  defp with_physical_scope(dir, owner, mode, op) do
+    with {:ok, proof} <- RootAuthority.request(owner, dir),
+         {:ok, scope} <- RootAuthority.begin_consumer(owner, dir, proof, mode) do
+      result = op.()
+
+      outcome =
+        if mode == :read or match?({:read, _}, mode) or match?({:ok, _}, result),
+          do: :completed,
+          else: :retired_unknown
+
+      :ok = RootAuthority.finish_consumer(owner, scope, outcome)
+      result
+    end
+  rescue
+    _ -> System.halt(1)
+  catch
+    _, _ -> System.halt(1)
+  end
+
   defp bounded(opts, op) do
-    # On deadline let a blocked OS operation finish under its original lock.
-    # Discard the late result; timeout cannot establish cancellation.
+    # The result alone is not worker retirement. The caller may not return a
+    # timeout while an operation or its cleanup is still in flight.
     reply_to = :erlang.alias()
     token = make_ref()
-    {worker, monitor} = spawn_monitor(fn -> send(reply_to, {token, op.()}) end)
+    parent = self()
+
+    {worker, monitor} =
+      spawn_monitor(fn ->
+        Process.put(:med_ex_scope_parent, parent)
+        send(reply_to, {token, op.()})
+      end)
+
+    cutoff = System.monotonic_time(:millisecond) + Keyword.get(opts, :timeout, 30_000)
+    retirement_cutoff = cutoff + 30_000
 
     try do
       receive do
-        {^token, result} -> result
-        {:DOWN, ^monitor, :process, ^worker, reason} -> {:error, {:unknown, reason}}
+        {^token, result} ->
+          :ok = await_bounded_retirement(worker, monitor, retirement_cutoff)
+          if System.monotonic_time(:millisecond) < cutoff, do: result, else: bounded_timeout(opts)
+
+        {:DOWN, ^monitor, :process, ^worker, _reason} ->
+          # No completion proof from the operation, regardless of exit reason.
+          System.halt(1)
       after
-        Keyword.get(opts, :timeout, 30_000) ->
-          if opts[:_mode] == :read,
-            do: {:error, {:read_failed, :timeout}},
-            else: {:error, {:unknown, :timeout}}
+        max(0, cutoff - System.monotonic_time(:millisecond)) ->
+          receive do
+            {^token, _late_result} ->
+              :ok = await_bounded_retirement(worker, monitor, retirement_cutoff)
+              bounded_timeout(opts)
+
+            {:DOWN, ^monitor, :process, ^worker, _reason} ->
+              System.halt(1)
+          after
+            max(0, retirement_cutoff - System.monotonic_time(:millisecond)) -> System.halt(1)
+          end
       end
     after
       :erlang.unalias(reply_to)
       Process.demonitor(monitor, [:flush])
     end
+  end
+
+  defp await_bounded_retirement(worker, monitor, cutoff) do
+    receive do
+      {:DOWN, ^monitor, :process, ^worker, :normal} -> :ok
+      {:DOWN, ^monitor, :process, ^worker, _reason} -> System.halt(1)
+    after
+      max(0, cutoff - System.monotonic_time(:millisecond)) -> System.halt(1)
+    end
+  end
+
+  defp bounded_timeout(opts) do
+    if opts[:_mode] == :read,
+      do: {:error, {:read_failed, :timeout}},
+      else: {:error, {:unknown, :timeout}}
   end
 
   defp recover_locked(dir, opts) do
@@ -1108,10 +1403,16 @@ defmodule MedEx.Storage.File do
   defp sync_recovered(path) do
     with {:ok, %{type: :regular}} <- File.lstat(path),
          {:ok, fd} <- :file.open(path, [:raw, :read]) do
-      try do
-        :file.sync(fd)
-      after
-        :file.close(fd)
+      result =
+        try do
+          :file.sync(fd)
+        catch
+          _, _ -> {:error, :sync_unknown}
+        end
+
+      case checked_fd_close(fd) do
+        :ok -> result
+        _ -> System.halt(1)
       end
     end
   end
@@ -1438,13 +1739,21 @@ defmodule MedEx.Storage.File do
   def read_verified_index(dir, digest, expected, max_bytes)
       when is_map(expected) and map_size(expected) == 7 and is_integer(max_bytes) and
              max_bytes in 1..@maximum_index_bytes do
+    with_physical_scope(dir, expected[:root_owner], :read, fn ->
+      read_index_scoped(dir, digest, expected, max_bytes)
+    end)
+  end
+
+  def read_verified_index(_, _, _, _), do: {:error, :unverified_index}
+
+  defp read_index_scoped(dir, digest, expected, max_bytes) do
     with true <-
            ContractRules.digest?(digest) and expected[:index_digest] == digest,
          {:ok, ownership} <- read_root_ownership(dir, expected[:root_owner]),
          path = Path.join(dir, digest <> ".index.mej1"),
          {:ok, bytes, stamp} <- read_index_bytes(path, max_bytes),
          true <- Serialization.sha256(bytes) == digest,
-         {:ok, map} <- CanonicalJSON.decode(bytes),
+         {:ok, map} <- CanonicalJSON.decode(bytes, CanonicalJSON.limits(max_bytes, 64_000_000)),
          {:ok, index} <- Serialization.stream_index(map),
          true <- Serialization.bytes(index) == bytes,
          :ok <- index_identity(index, expected) do
@@ -1468,19 +1777,211 @@ defmodule MedEx.Storage.File do
     end
   end
 
-  def read_verified_index(_, _, _, _), do: {:error, :unverified_index}
+  @doc """
+  Verify the sealed single-fence chunk layout, not its interior records or
+  payloads. The host must establish eligibility from the promoted manifest and
+  all retained SQL attempts. Returns no receipt, prefix, or reclamation proof.
+  """
+  def inspect_sealed_layout(dir, %VerifiedIndex{} = verified, raw_receipt, owner) do
+    with {:ok, receipt} <- Receipt.parse(raw_receipt),
+         :ok <- StreamIndex.validate(verified.index),
+         true <-
+           verified.artifact_dir == dir and verified.index.predecessor == nil and
+             verified.index.terminal in [:finished, :interrupted],
+         :ok <-
+           Receipt.validate_identity(receipt, %{
+             stream_id: verified.index.stream.stream_id,
+             source_epoch: verified.index.stream.source_epoch,
+             descriptor_ref: verified.index.stream.descriptor_ref,
+             fence: verified.index.fence,
+             journal_id: verified.index.journal_id
+           }),
+         true <-
+           {receipt.journal_generation, receipt.journal_digest, receipt.durable_sequence,
+            receipt.durable_sample} ==
+             {verified.index.journal_generation, verified.index.journal_digest,
+              verified.index.next_sequence, verified.index.next_sample},
+         true <- verified.index_digest == Serialization.digest(verified.index) do
+      sealed_layout_under_scope(dir, verified, receipt, owner)
+    else
+      _ -> {:error, :unverified_sealed_layout}
+    end
+  end
+
+  def inspect_sealed_layout(_, _, _, _), do: {:error, :unverified_sealed_layout}
+
+  defp sealed_layout_under_scope(dir, verified, receipt, owner) do
+    with_physical_scope(dir, owner, :read, fn ->
+      with_quiescence(dir, fn -> sealed_layout(dir, verified, receipt, owner) end)
+    end)
+  end
+
+  defp sealed_layout(dir, verified, receipt, owner) do
+    index = verified.index
+    provenance = verified.provenance
+
+    expected = %{
+      fence: index.fence,
+      stream_id: index.stream.stream_id,
+      journal_id: index.journal_id
+    }
+
+    first = Preflight.identity(index.stream, index.fence, index.journal_id, nil)
+
+    terminal = %{
+      schema: "medex.journal.v4",
+      type: "terminal",
+      status: index.terminal,
+      reason: index.terminal_reason
+    }
+
+    with {:ok, ownership} <- root_ownership(dir, owner),
+         true <-
+           provenance.scope == :immutable_index and provenance.root == ownership.root and
+             provenance.root_owner == owner and provenance.root_token == ownership.token,
+         {:ok, names} <- chunk_names(dir),
+         :ok <- sealed_index_namespace(dir, verified),
+         {:ok, chunks} <-
+           layout_chunks(
+             dir,
+             names,
+             expected,
+             first,
+             {receipt.journal_generation, receipt.journal_digest, terminal}
+           ),
+         :ok <- layout_extents(index, chunks),
+         {:ok, ^names} <- chunk_names(dir),
+         :ok <- sealed_index_namespace(dir, verified),
+         {:ok, ^ownership} <- root_ownership(dir, owner) do
+      :ok
+    else
+      _ -> {:error, :unverified_sealed_layout}
+    end
+  end
+
+  defp sealed_index_namespace(dir, verified) do
+    name = verified.index_digest <> ".index.mej1"
+
+    with {:ok, names} <- File.ls(dir),
+         true <- Enum.all?(names, &sealed_entry?(dir, &1, name)),
+         {:ok, stamp} <- index_stamp(Path.join(dir, name), @maximum_index_bytes),
+         true <- stamp == verified.provenance.index_stamp do
+      :ok
+    else
+      _ -> {:error, :unverified_sealed_layout}
+    end
+  end
+
+  defp sealed_entry?(dir, entry, name) do
+    case File.lstat(Path.join(dir, entry)) do
+      {:ok, %{type: :regular, size: size}} ->
+        cond do
+          String.ends_with?(entry, ".mec4") -> size in 1..16_777_216
+          entry == name -> size in 1..@maximum_index_bytes
+          Regex.match?(~r/\A\.[A-Za-z0-9_-]+\.part\z/, entry) -> size <= @maximum_index_bytes
+          true -> false
+        end
+
+      _ ->
+        false
+    end
+  end
+
+  defp layout_chunks(dir, names, identity, first, terminal) do
+    count = length(names)
+    {generation, _, _} = terminal
+
+    result =
+      Enum.reduce_while(Enum.with_index(names, 1), {:ok, %{}, nil, 0}, fn {name, ordinal},
+                                                                          {:ok, chunks, prior,
+                                                                           prior_generation} ->
+        first_record = if ordinal == 1, do: first, else: nil
+        final_record = if ordinal == count, do: terminal, else: nil
+
+        with {:ok, chunk} <-
+               Journal.layout_chunk(
+                 Path.join(dir, name),
+                 ordinal,
+                 identity,
+                 first_record,
+                 final_record
+               ),
+             true <- layout_link?(chunk.previous, prior, prior_generation, generation) do
+          {:cont, {:ok, Map.put(chunks, ordinal, chunk), chunk, chunk.previous.generation}}
+        else
+          _ -> {:halt, {:error, :unverified_sealed_layout}}
+        end
+      end)
+
+    case result do
+      {:ok, chunks, _, _} -> {:ok, chunks}
+      error -> error
+    end
+  end
+
+  defp layout_link?(previous, nil, _, _), do: previous == Journal.origin()
+
+  defp layout_link?(previous, prior, prior_generation, terminal_generation) do
+    previous.ordinal == prior.ordinal and previous.size == prior.size and
+      previous.digest == prior.trailer and previous.generation > prior_generation and
+      previous.generation < terminal_generation and ContractRules.digest?(previous.sha256) and
+      layout_generation_fits?(previous.generation, prior, prior_generation)
+  end
+
+  # The prior SHA and generation are declarations, not full replay evidence.
+  # Even a checksummed declaration cannot fit more records than the actual
+  # previous chunk permits. Account for the authenticated identity separately.
+  defp layout_generation_fits?(generation, prior, prior_generation) do
+    identity_count = if prior.ordinal == 1, do: 1, else: 0
+    unknown_count = generation - prior_generation - identity_count
+    available = prior.size - prior.first_record_end
+
+    unknown_count >= 0 and
+      (unknown_count > 0 or available == 0) and
+      unknown_count <= div(available, 117)
+  end
+
+  defp layout_extents(index, chunks) do
+    result =
+      Enum.reduce_while(index.segments, {0, 0}, fn segment, {prior_chunk, prior_end} ->
+        chunk = Map.get(chunks, segment.chunk)
+        ending = segment.payload_offset + segment.byte_size + 32
+
+        if valid_extent?(chunk, index, segment, ending, prior_chunk, prior_end) do
+          {:cont, {segment.chunk, ending}}
+        else
+          {:halt, {:error, :unverified_sealed_layout}}
+        end
+      end)
+
+    case result do
+      {:error, _} = error -> error
+      _ -> :ok
+    end
+  end
+
+  defp valid_extent?(chunk, index, segment, ending, prior_chunk, prior_end) do
+    not is_nil(chunk) and SegmentRef.validate(segment) == :ok and segment.fence == index.fence and
+      segment.descriptor_ref == index.stream.descriptor_ref and
+      segment.record_offset >= chunk.first_record_end and ending <= chunk.record_end and
+      (segment.chunk > prior_chunk or
+         (segment.chunk == prior_chunk and segment.record_offset >= prior_end))
+  end
 
   @doc "Read and verify the requested indexed native bytes without replaying the journal."
   def read_verified_segment(%VerifiedIndex{} = verified, first_sample, expected)
       when map_size(verified) == 6 and is_map(verified.provenance) and
              is_map(verified.segments) and is_struct(verified.index, StreamIndex) and
-             is_integer(first_sample) and first_sample >= 0 and
-             first_sample <= 0xFFFFFFFFFFFFFFFF and is_map(expected) and
-             map_size(expected) == 7 do
-    verified_segment(verified, first_sample, expected)
-  rescue
-    _ in [ArgumentError, FunctionClauseError, KeyError, BadMapError] ->
-      {:error, :unverified_segment}
+             is_integer(first_sample) and first_sample in 0..0xFFFFFFFFFFFFFFFF and
+             is_map(expected) and map_size(expected) == 7 do
+    with_physical_scope(verified.artifact_dir, expected[:root_owner], :read, fn ->
+      try do
+        verified_segment(verified, first_sample, expected)
+      rescue
+        _ in [ArgumentError, FunctionClauseError, KeyError, BadMapError] ->
+          {:error, :unverified_segment}
+      end
+    end)
   end
 
   def read_verified_segment(_, _, _), do: {:error, :unverified_segment}
@@ -1534,6 +2035,16 @@ defmodule MedEx.Storage.File do
       else: {:error, :index_identity}
   end
 
+  @doc """
+  Publish exact immutable bytes in an already trusted, exclusively owned directory.
+  The caller supplies the format-specific byte bound and staging namespace.
+  Success includes a checked file close and the final directory barrier. A
+  conflicting existing object is never replaced. Unknown outcomes require
+  reconciliation under the existing root custody policy.
+  """
+  @spec install_immutable(binary(), binary(), binary(), keyword()) :: :ok | {:error, term()}
+  def install_immutable(dir, name, bytes, opts), do: Objects.install(dir, name, bytes, opts)
+
   @doc "Sync a local directory entry table after atomic file installation."
   @spec sync_directory(binary()) :: :ok | {:error, term()}
   def sync_directory(dir) when is_binary(dir), do: Objects.sync_directory(dir)
@@ -1585,11 +2096,19 @@ defmodule MedEx.Storage.File do
          {:ok, current} <- root_ownership(s.dir, s.ownership.owner),
          true <- current == s.ownership,
          true <- is_nil(s.view.terminal),
-         :ok <- unchanged_current_chunk(s) do
+         :ok <- unchanged_current_chunk(s),
+         :ok <- current_offset(s) do
       :ok
     else
       {:error, :chunk_changed} = error -> error
       _ -> {:error, :ownership_lost_or_sealed}
+    end
+  end
+
+  defp current_offset(s) do
+    case :file.position(s.fd, :cur) do
+      {:ok, offset} when offset == s.offset -> :ok
+      _ -> {:error, :chunk_changed}
     end
   end
 
@@ -1598,8 +2117,5 @@ defmodule MedEx.Storage.File do
          do: {:ok, Map.put(proof, :owner, owner)}
   end
 
-  defp read_root_ownership(dir, owner) do
-    with {:ok, proof} <- RootAuthority.request_read(owner, dir),
-         do: {:ok, Map.put(proof, :owner, owner)}
-  end
+  defp read_root_ownership(dir, owner), do: root_ownership(dir, owner)
 end

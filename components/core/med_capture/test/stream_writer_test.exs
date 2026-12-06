@@ -217,7 +217,7 @@ defmodule MedEx.StreamWriterTest do
     monitor = Process.monitor(writer)
 
     assert {:error, {:unknown, :writer_call_failed}} =
-             StreamWriter.checkpoint(writer, "f1", F.effect(20))
+             StreamWriter.checkpoint(writer, "f1", F.effect(500))
 
     assert_receive {:admitted, ^writer}
     assert Process.alive?(writer)
