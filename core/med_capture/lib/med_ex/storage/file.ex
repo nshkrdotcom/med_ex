@@ -638,9 +638,7 @@ defmodule MedEx.Storage.File do
   # close result is lost. A later close of the current descriptor cannot prove
   # an earlier close; only whole-domain retirement can clear that uncertainty.
   defp close_rollover_fd(s) do
-    with :ok <- checked_fd_close(s.fd),
-         :ok <- s.hook.(:after_rollover_close),
-         do: :ok
+    with :ok <- checked_fd_close(s.fd), do: s.hook.(:after_rollover_close)
   rescue
     _ -> {:error, :close_unknown}
   catch
@@ -1042,17 +1040,16 @@ defmodule MedEx.Storage.File do
   @doc false
   def recover_internal(dir, opts, acquired_hook) when is_function(acquired_hook, 1) do
     if recovery_options?(opts) do
-      operation = fn dir, opts ->
-        case pre_read_hook(acquired_hook) do
-          :ok -> recover_locked(dir, opts)
-          error -> error
-        end
-      end
+      operation = &recover_after_hook(&1, &2, acquired_hook)
 
       bounded(Keyword.put(opts, :_mode, :read), fn -> recover_quiescent(dir, opts, operation) end)
     else
       {:error, :invalid_recovery_options}
     end
+  end
+
+  defp recover_after_hook(dir, opts, hook) do
+    with :ok <- pre_read_hook(hook), do: recover_locked(dir, opts)
   end
 
   defp pre_read_hook(hook) do
@@ -1118,7 +1115,9 @@ defmodule MedEx.Storage.File do
             {^token, _late_result} ->
               :ok = await_bounded_retirement(worker, monitor, retirement_cutoff)
               bounded_timeout(opts)
-            {:DOWN, ^monitor, :process, ^worker, _reason} -> System.halt(1)
+
+            {:DOWN, ^monitor, :process, ^worker, _reason} ->
+              System.halt(1)
           after
             max(0, retirement_cutoff - System.monotonic_time(:millisecond)) -> System.halt(1)
           end
