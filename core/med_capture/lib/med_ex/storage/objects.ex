@@ -358,19 +358,23 @@ defmodule MedEx.Storage.Objects do
 
     case checked_stamp_output(port, deadline, length(batch) * 513) do
       {:ok, output} ->
-        stamps = :binary.split(output, <<0>>, [:global])
-
-        case Enum.split(stamps, length(batch)) do
-          {records, [""]} when length(records) == length(batch) ->
-            if Enum.all?(records, &(byte_size(&1) in 1..512)),
-              do: {:cont, {:ok, [records | acc]}},
-              else: {:halt, {:error, :change_stamp_unavailable}}
-
-          _ ->
-            {:halt, {:error, :change_stamp_unavailable}}
-        end
+        parse_stamp_batch(output, length(batch), acc)
 
       :error ->
+        {:halt, {:error, :change_stamp_unavailable}}
+    end
+  end
+
+  defp parse_stamp_batch(output, count, acc) do
+    stamps = :binary.split(output, <<0>>, [:global])
+
+    case Enum.split(stamps, count) do
+      {records, [""]} when length(records) == count ->
+        if Enum.all?(records, &(byte_size(&1) in 1..512)),
+          do: {:cont, {:ok, [records | acc]}},
+          else: {:halt, {:error, :change_stamp_unavailable}}
+
+      _ ->
         {:halt, {:error, :change_stamp_unavailable}}
     end
   end

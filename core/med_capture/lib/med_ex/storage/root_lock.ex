@@ -6,12 +6,13 @@ defmodule MedEx.Storage.RootLock do
   """
 
   import Bitwise
+  alias MedEx.Storage.Objects
 
   @doc "Create the lock inode once, durably, and return its checked identity."
   def ensure_file(path, uid) when is_binary(path) and is_integer(uid) do
     with :ok <- ensure_inode(path),
          {:ok, identity} <- file_identity(path, uid),
-         :ok <- MedEx.Storage.Objects.sync_directory(Path.dirname(path)) do
+         :ok <- Objects.sync_directory(Path.dirname(path)) do
       {:ok, identity}
     end
   end

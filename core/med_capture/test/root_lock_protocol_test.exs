@@ -1,6 +1,6 @@
 defmodule MedEx.Storage.RootLockProtocolTest do
   use ExUnit.Case, async: true
-  alias MedEx.Storage.RootLock
+  alias MedEx.Storage.{EffectiveUID, Objects, RootLock}
 
   test "all split boundaries accept exactly one complete lock response" do
     for split <- 0..5 do
@@ -21,12 +21,12 @@ defmodule MedEx.Storage.RootLockProtocolTest do
   end
 
   test "a prepared cancellation and active release reap the exact helper before reuse" do
-    root = Path.join(System.tmp_dir!(), "root-lock-" <> MedEx.Storage.Objects.nonce())
+    root = Path.join(System.tmp_dir!(), "root-lock-" <> Objects.nonce())
     File.mkdir!(root)
     File.chmod!(root, 0o700)
     on_exit(fn -> File.rm_rf!(root) end)
     path = Path.join(root, "lock")
-    {:ok, uid} = MedEx.Storage.EffectiveUID.resolve()
+    {:ok, uid} = EffectiveUID.resolve()
     assert {:ok, identity} = RootLock.ensure_file(path, uid)
 
     for operation <- [:cancel, :release] do
@@ -44,11 +44,11 @@ defmodule MedEx.Storage.RootLockProtocolTest do
   end
 
   test "lock inode installation never adopts a symlink or replaces an existing inode" do
-    root = Path.join(System.tmp_dir!(), "root-lock-" <> MedEx.Storage.Objects.nonce())
+    root = Path.join(System.tmp_dir!(), "root-lock-" <> Objects.nonce())
     File.mkdir!(root)
     File.chmod!(root, 0o700)
     on_exit(fn -> File.rm_rf!(root) end)
-    {:ok, uid} = MedEx.Storage.EffectiveUID.resolve()
+    {:ok, uid} = EffectiveUID.resolve()
     target = Path.join(root, "target")
     path = Path.join(root, "lock")
     File.write!(target, "unchanged")
