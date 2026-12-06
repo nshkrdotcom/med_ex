@@ -23,7 +23,7 @@ defmodule StandaloneOwner.RootOwnerTest do
   test "active guardian and actual lock helper loss stop the service domain" do
     for failure <- [
           "Process.exit(state.guardian, :kill)",
-          ~s(System.cmd("kill", ["-TERM", Integer.to_string(pid)]))
+          ~s|System.cmd("kill", ["-TERM", Integer.to_string(pid)])|
         ] do
       root = fresh_root()
 
@@ -42,6 +42,7 @@ defmodule StandaloneOwner.RootOwnerTest do
                  """)
 
         [_, pid] = Regex.run(~r/ACTIVE_HELPER=(\d+)/, output)
+
         assert {_, 0} =
                  System.cmd("flock", ["-w", "5", Path.join(root, ".capture-root.lock"), "true"])
 
@@ -196,8 +197,12 @@ defmodule StandaloneOwner.RootOwnerTest do
 
   defp helper_retired?(pid, attempts) do
     cond do
-      not File.exists?("/proc/" <> pid) -> true
-      attempts == 0 -> false
+      not File.exists?("/proc/" <> pid) ->
+        true
+
+      attempts == 0 ->
+        false
+
       true ->
         Process.sleep(20)
         helper_retired?(pid, attempts - 1)
