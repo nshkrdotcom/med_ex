@@ -31,9 +31,13 @@ defmodule MedEx.ImmutableInstallTest do
     assert :ok = Store.install_immutable(dir, name, "bytes", opts)
     assert {:error, :immutable_conflict} = Store.install_immutable(dir, name, "other", opts)
     assert File.read!(path) == "bytes"
-    File.ln_s!(path, Path.join(dir, "link.index.mej1"))
+    link = Path.join(dir, "link.index.mej1")
+    on_exit(fn -> File.rm_rf!(dir) end)
+    File.ln_s!(path, link)
 
     assert {:error, :immutable_conflict} =
              Store.install_immutable(dir, "link.index.mej1", "bytes", opts)
+
+    File.rm!(link)
   end
 end
