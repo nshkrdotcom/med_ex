@@ -5,10 +5,10 @@
 # MedEx
 
 <p align="center">
-  <a href="https://github.com/nshkrdotcom/med_ex"><img src="https://img.shields.io/badge/GitHub-med__ex-345366" alt="GitHub source" /></a>
-  <a href="https://github.com/nshkrdotcom/med_ex/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-458f8b" alt="MIT license" /></a>
   <a href="https://hex.pm/packages/med_ex"><img src="https://img.shields.io/hexpm/v/med_ex" alt="med_ex Hex version" /></a>
   <a href="https://hexdocs.pm/med_ex/"><img src="https://img.shields.io/badge/HexDocs-documentation-blue" alt="med_ex HexDocs documentation" /></a>
+  <a href="https://github.com/nshkrdotcom/med_ex"><img src="https://img.shields.io/badge/GitHub-med__ex-345366" alt="GitHub source" /></a>
+  <a href="https://github.com/nshkrdotcom/med_ex/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-458f8b" alt="MIT license" /></a>
 </p>
 
 **Measurements, Events & Devices**
