@@ -60,6 +60,10 @@ defmodule StandaloneOwnerTest do
     refute File.exists?(dir)
     refute :sys.get_state(f.guard).uncertain
     assert {:ok, state} = StandaloneOwner.open(dir, f.guard)
+
+    assert {:ok, state} =
+             StandaloneOwner.stage(state, StandaloneOwner.frame(state.stream, 0, <<0::256>>))
+
     assert {:ok, _} = StandaloneOwner.close(state)
   end
 
