@@ -580,26 +580,27 @@ defmodule MedEx.Storage.File do
   defp maybe_roll(s, false), do: {:ok, s}
 
   defp maybe_roll(s, true) do
-    with {:ok, sealed} <- boundary_chunk_info(s) do
-      preamble = Journal.preamble(s.chunk + 1, s.identity, sealed)
-      path = Path.join(s.dir, Journal.chunk_name(s.chunk + 1))
+    case boundary_chunk_info(s) do
+      {:ok, sealed} ->
+        preamble = Journal.preamble(s.chunk + 1, s.identity, sealed)
+        path = Path.join(s.dir, Journal.chunk_name(s.chunk + 1))
 
-      with :ok <- s.hook.(:before_chunk_create),
-           {:ok, fd} <- :file.open(path, [:raw, :binary, :write, :exclusive]) do
-        next = %{
-          s
-          | fd: fd,
-            chunk: s.chunk + 1,
-            offset: 0,
-            chunk_identity: nil,
-            view: %{s.view | chunks: Map.put(s.view.chunks, {s.view.fence, s.chunk}, sealed)}
-        }
+        with :ok <- s.hook.(:before_chunk_create),
+             {:ok, fd} <- :file.open(path, [:raw, :binary, :write, :exclusive]) do
+          next = %{
+            s
+            | fd: fd,
+              chunk: s.chunk + 1,
+              offset: 0,
+              chunk_identity: nil,
+              view: %{s.view | chunks: Map.put(s.view.chunks, {s.view.fence, s.chunk}, sealed)}
+          }
 
-        install_roll(s, next, preamble)
-      else
-        {:error, reason} -> %Transfer{handle: s, result: {:error, {:unknown, reason}}}
-      end
-    else
+          install_roll(s, next, preamble)
+        else
+          {:error, reason} -> %Transfer{handle: s, result: {:error, {:unknown, reason}}}
+        end
+
       {:error, :chunk_changed} ->
         %Transfer{handle: s, result: {:error, {:not_committed, :chunk_changed}}}
     end

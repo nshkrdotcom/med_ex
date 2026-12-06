@@ -4,7 +4,7 @@ defmodule MedEx.Storage.RootLockProtocolTest do
 
   test "all split boundaries accept exactly one complete lock response" do
     for split <- 0..5 do
-      <<prefix::binary-size(split), suffix::binary>> = "locked\n"
+      <<prefix::binary-size(^split), suffix::binary>> = "locked\n"
       assert {:more, ^prefix} = RootLock.handshake("", prefix)
       assert :ok = RootLock.handshake(prefix, suffix)
     end

@@ -40,17 +40,21 @@ defmodule StandaloneOwner.RootOwner do
         uncertain: false
       }
 
-      if trusted?(state) do
-        case RootLock.activate(guardian, monitor, tag) do
-          :ok -> {:ok, state}
-          {:error, reason} -> {:stop, reason}
-        end
-      else
-        RootLock.cancel(guardian, tag)
-        {:stop, :untrusted_root}
-      end
+      activate_root(state)
     else
       {:error, reason} -> {:stop, reason}
+    end
+  end
+
+  defp activate_root(state) do
+    if trusted?(state) do
+      case RootLock.activate(state.guardian, state.guardian_monitor, state.tag) do
+        :ok -> {:ok, state}
+        {:error, reason} -> {:stop, reason}
+      end
+    else
+      RootLock.cancel(state.guardian, state.tag)
+      {:stop, :untrusted_root}
     end
   end
 
