@@ -766,6 +766,27 @@ defmodule MedEx.StorageV4Test do
     assert {:error, :journal_digest} = F.recover(f, known_receipt: first)
   end
 
+  test "rolling active chunk hash matches exact file SHA-256 across multiple checkpoints and rollover",
+       f do
+    limits = %{chunk_bytes: 8192, pending_bytes: 1920, pending_frames: 1}
+    {:ok, writer} = F.start(f, limits: limits)
+
+    for seq <- 0..5 do
+      assert {:ok, _} = StreamWriter.push(writer, "f1", F.frame(seq), 1_000 + seq)
+      assert {:ok, _} = StreamWriter.checkpoint(writer, "f1", F.effect())
+    end
+
+    terminal = F.finish_and_verify(writer, f)
+    assert terminal.receipt.journal_generation == 8
+
+    for chunk <- Path.wildcard(Path.join(f.dir, "*.mec4")) do
+      assert File.stat!(chunk).size <= 8192
+    end
+
+    assert {:ok, index} = F.verified(terminal.recovered)
+    assert :ok = Store.inspect_sealed_layout(f.dir, index, terminal.receipt, f.root_owner)
+  end
+
   test "post-sync chunk replacement is detected before issuing a receipt", f do
     key = make_ref()
     path = Path.join(f.dir, "00000001.mec4")
