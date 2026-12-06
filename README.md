@@ -2,8 +2,6 @@
   <img src="https://raw.githubusercontent.com/nshkrdotcom/med_ex/main/assets/med_ex.svg" alt="MedEx logo" width="200" />
 </p>
 
-> **Reliability candidate status:** partial source implementation only. Release is blocked; compilation and qualification are not established. See the paired Fabric engineering handoff and reliability ledger. Historical assessments below are not evidence for this candidate.
-
 # MedEx
 
 <p align="center">
@@ -30,16 +28,14 @@ clinical acquisition, review and observation delivery. The same primitives
 apply to industrial monitoring, scientific instrumentation, robotics, energy
 systems and other connected-device applications.
 
-> **Release stability.** The 0.7.0 candidate combines revision-4 append storage with the
-> revision-3 SDK receipt, wire, and ownership contracts into a stable architecture. Major
-> breaking changes to these core interfaces are expected to be significantly
-> less frequent going forward.
+> **Release note.** MedEx 0.7.0 pairs revision-4 append storage with the
+> revision-3 SDK receipt, wire, and ownership contracts. These core interfaces
+> are settling, though targeted refinements may still occur as operational
+> experience grows.
 
 ## Packages
 
-The table describes the current source targets; Hex badges reflect registry versions.
-
-| Package | Target version | Build | Runtime purpose |
+| Package | Version | Build | Runtime purpose |
 |---|---|---|---|
 | [med_ex](https://hex.pm/packages/med_ex) | 0.7.0 | Weld package projection | Technical contracts and durable streams |
 | [med_ex_opus](https://hex.pm/packages/med_ex_opus) | 0.4.0 | Direct Mix | Owner-bound Opus encoder |
