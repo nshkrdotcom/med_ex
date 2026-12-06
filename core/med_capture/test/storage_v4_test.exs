@@ -3,7 +3,7 @@ defmodule MedEx.StorageV4Test do
   alias MedEx.CaptureFixture, as: F
   alias MedEx.{Receipt, Serialization, StreamWriter}
   alias MedEx.Storage.File, as: Store
-  alias MedEx.Storage.{Journal, Records}
+  alias MedEx.Storage.{Journal, Preflight, Records}
 
   setup do
     fixture = F.root()
@@ -177,9 +177,15 @@ defmodule MedEx.StorageV4Test do
 
   test "adjacent identity and terminal anchors must have an exact chain", f do
     identity = %{fence: "f1", stream_id: f.spec.stream_id, journal_id: "journal"}
-    record = MedEx.Storage.Preflight.identity(f.spec, "f1", "journal", nil)
-    terminal = %{schema: "medex.journal.v4", type: "terminal", status: :interrupted,
-                 reason: "source_interrupted"}
+    record = Preflight.identity(f.spec, "f1", "journal", nil)
+
+    terminal = %{
+      schema: "medex.journal.v4",
+      type: "terminal",
+      status: :interrupted,
+      reason: "source_interrupted"
+    }
+
     preamble = Journal.preamble(1, identity)
     {first, first_digest} = Journal.envelope(1, Journal.zero(), record)
     path = Path.join(f.root, "anchor.mec4")

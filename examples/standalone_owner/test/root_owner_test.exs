@@ -137,7 +137,8 @@ defmodule StandaloneOwner.RootOwnerTest do
 
     # Require the actual lock to become available; no deletion or replacement
     # of the old inode. A stalled helper makes this test fail.
-    assert {_, 0} = System.cmd("flock", ["-w", "5", Path.join(root, ".capture-root.lock"), "true"])
+    assert {_, 0} =
+             System.cmd("flock", ["-w", "5", Path.join(root, ".capture-root.lock"), "true"])
 
     assert {output, 0} =
              run_child(root, """
