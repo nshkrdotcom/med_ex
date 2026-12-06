@@ -58,7 +58,7 @@ defmodule StandaloneOwnerTest do
     dir = Path.join(f.root, "local-1")
     assert {:error, :invalid_interval} = StandaloneOwner.open(dir, f.guard, interval_ms: 0)
     refute File.exists?(dir)
-    refute :sys.get_state(f.guard).uncertain
+    assert :sys.get_state(f.guard).consumers == %{}
     assert {:ok, state} = StandaloneOwner.open(dir, f.guard)
 
     assert {:ok, state} =
@@ -115,9 +115,9 @@ defmodule StandaloneOwnerTest do
     assert prefix.receipt.durable_sequence == 0 and prefix.index == nil
 
     {:ok, next} =
-      StandaloneOwner.open(Path.join(f.root, "local-2"), f.guard,
-        fence: "local-2",
-        predecessor: prefix
+      StandaloneOwner.open_successor(
+        Path.join(f.root, "local-2"), f.guard, dir, "local-1", prefix.receipt,
+        fence: "local-2"
       )
 
     frame = StandaloneOwner.frame(spec, 0, :binary.copy(<<1>>, 32))

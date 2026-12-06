@@ -37,11 +37,37 @@ defmodule MedEx.TestRootOwner do
   end
 
   def handle_call({operation, path}, _, state)
-      when operation in [:med_ex_root_ownership, :med_ex_read_root_ownership] do
+      when operation == :med_ex_root_ownership do
     if Port.info(state.port) != nil and
          (path == state.root or String.starts_with?(path, state.root <> "/")),
        do: {:reply, {:ok, Map.take(state, [:root, :token])}, state},
        else: {:reply, {:error, :unowned_path}, state}
+  end
+
+  def handle_call({:med_ex_begin_consumer, path, {epoch, _} = scope, mode, _parent}, {pid, _}, state)
+      when mode in [:read, :write] do
+    if epoch == state.token and (path == state.root or String.starts_with?(path, state.root <> "/")) do
+      scopes = Map.put(Map.get(state, :scopes, %{}), scope, {pid, Process.monitor(pid)})
+      {:reply, :ok, Map.put(state, :scopes, scopes)}
+    else
+      {:reply, {:error, :unowned_path}, state}
+    end
+  end
+
+  def handle_call({:med_ex_finish_consumer, scope, _}, {pid, _}, state) do
+    case Map.get(Map.get(state, :scopes, %{}), scope) do
+      {^pid, ref} ->
+        Process.demonitor(ref, [:flush])
+        {:reply, :ok, Map.put(state, :scopes, Map.delete(state.scopes, scope))}
+      _ -> {:reply, {:error, :unowned_scope}, state}
+    end
+  end
+
+  def handle_info({:DOWN, ref, :process, pid, reason}, state) do
+    # The fixture must not silently pass a leaked scope.
+    if Enum.any?(Map.get(state, :scopes, %{}), fn {_, v} -> v == {pid, ref} end),
+      do: {:stop, {:unretired_scope, reason}, state},
+      else: {:noreply, state}
   end
 
   def handle_info({port, {:exit_status, _}}, %{port: port} = state), do: {:stop, :normal, state}

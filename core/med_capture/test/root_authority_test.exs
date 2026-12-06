@@ -4,10 +4,25 @@ defmodule MedEx.RootAuthorityTest.Host do
   def handle_call({:reply, reply}, _, state), do: {:reply, :ok, %{state | reply: reply}}
 
   def handle_call({operation, path}, {caller, _}, state)
-      when operation in [:med_ex_root_ownership, :med_ex_read_root_ownership] do
+      when operation == :med_ex_root_ownership do
     send(state.test, {:authority_request, operation, caller, path})
     if state.reply == :block, do: {:noreply, state}, else: {:reply, state.reply, state}
   end
+
+  def handle_call({:med_ex_begin_consumer, _path, scope, :read, _parent}, {caller, _}, state) do
+    send(state.test, {:admitted, scope, caller})
+    {:noreply, Map.merge(state, %{scope: scope, caller: caller, status: :active})}
+  end
+
+  def handle_call({:med_ex_finish_consumer, scope, :completed}, {caller, _},
+        %{scope: scope, caller: caller, status: :active} = state) do
+    send(state.test, {:retired, scope, caller})
+    {:noreply, %{state | status: {:retired, :completed}}}
+  end
+
+  def handle_call({:med_ex_consumer_status, scope}, {caller, _}, %{scope: scope, caller: caller} = state),
+    do: {:reply, state.status, state}
+
 end
 
 defmodule MedEx.RootAuthorityTest do
@@ -32,17 +47,25 @@ defmodule MedEx.RootAuthorityTest do
     %{root: root, proof: proof, owner: owner}
   end
 
-  test "actual caller, exact proof and distinct tracked/read requests", f do
+  test "actual caller and exact proof-only requests", f do
     caller = self()
     path = Path.join(f.root, "not-yet-created")
     assert {:ok, proof} = RootAuthority.request(f.owner, path)
     assert proof == f.proof
     assert_receive {:authority_request, :med_ex_root_ownership, ^caller, ^path}
-    assert {:ok, ^proof} = RootAuthority.request_read(f.owner, path)
-    assert_receive {:authority_request, :med_ex_read_root_ownership, ^caller, ^path}
+    assert {:ok, ^proof} = RootAuthority.request(f.owner, path)
+    assert_receive {:authority_request, :med_ex_root_ownership, ^caller, ^path}
     assert :ok = RootAuthority.check(f.owner, path, proof)
-    assert_receive {:authority_request, :med_ex_read_root_ownership, ^caller, ^path}
+    assert_receive {:authority_request, :med_ex_root_ownership, ^caller, ^path}
     refute File.exists?(path)
+  end
+
+  test "lost begin and finish replies use exact owner and outcome readback", f do
+    caller = self()
+    assert {:ok, scope} = RootAuthority.begin_consumer(f.owner, f.root, f.proof, :read)
+    assert_receive {:admitted, ^scope, ^caller}
+    assert :ok = RootAuthority.finish_consumer(f.owner, scope, :completed)
+    assert_receive {:retired, ^scope, ^caller}
   end
 
   test "malformed expected proof is rejected before contacting owner", f do

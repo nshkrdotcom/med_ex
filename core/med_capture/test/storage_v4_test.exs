@@ -97,6 +97,39 @@ defmodule MedEx.StorageV4Test do
     end
   end
 
+  test "sealed layout proves the terminal boundary but not interior payload bytes", f do
+    {:ok, spec} = descriptor()
+
+    for name <- ["terminal-v4", "rollover-v4"] do
+      dir = fixture(f, name)
+      opts = [stream: spec, fence: "fence-1", root_owner: f.root_owner]
+      assert {:ok, prefix} = Store.recover(dir, opts)
+      assert {:ok, index} = F.verified(prefix)
+      assert :ok = Store.inspect_sealed_layout(dir, index, prefix.receipt, f.root_owner)
+
+      segment = hd(prefix.index.segments)
+      path = Path.join(dir, Journal.chunk_name(segment.chunk))
+      bytes = File.read!(path)
+      offset = segment.payload_offset
+      <<head::binary-size(offset), byte, tail::binary>> = bytes
+      File.write!(path, [head, <<Bitwise.bxor(byte, 1)>>, tail])
+
+      assert :ok = Store.inspect_sealed_layout(dir, index, prefix.receipt, f.root_owner)
+      assert {:error, _} = Store.read_verified_segment(index, segment.first_sample, F.expected(prefix))
+      assert {:error, _} = Store.recover(dir, opts)
+      File.write!(path, bytes)
+
+      last = Path.wildcard(Path.join(dir, "*.mec4")) |> Enum.sort() |> List.last()
+      original = File.read!(last)
+      File.write!(last, <<0>>, [:append])
+      assert {:error, _} = Store.inspect_sealed_layout(dir, index, prefix.receipt, f.root_owner)
+      File.write!(last, original)
+      assert :ok = Store.inspect_sealed_layout(dir, index, prefix.receipt, f.root_owner)
+      File.rm!(last)
+      assert {:error, _} = Store.inspect_sealed_layout(dir, index, prefix.receipt, f.root_owner)
+    end
+  end
+
   test "cold successor resolves exact sibling fence without historical copies", f do
     {:ok, spec} = descriptor()
     parent = fixture(f, "successor-v4")

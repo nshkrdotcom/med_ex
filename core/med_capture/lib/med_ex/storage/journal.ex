@@ -152,29 +152,115 @@ defmodule MedEx.Storage.Journal do
     end
   end
 
-  defp decode_preamble(
-         fd,
-         <<"MEH4", ordinal::32, previous_ordinal::32, previous_size::64, generation::64,
-           length::32, sha::binary-size(32), digest::binary-size(32)>> = header,
-         check,
-         expected,
-         limit
-       ) do
-    previous = expected.previous || origin()
-
-    with true <- :crypto.hash(:sha256, ["medex.chunk.preamble.v4", 0, header]) == check,
-         true <- length in 1..@max_meta and ordinal == expected.ordinal,
-         true <-
-           {previous_ordinal, previous_size, generation, hex(sha), hex(digest)} ==
-             {previous.ordinal, previous.size, previous.generation, previous.sha256,
-              previous.digest} do
+  defp decode_preamble(fd, header, check, expected, limit) do
+    with {:ok, ordinal, previous, length} <- preamble_header(header, check),
+         true <- ordinal == expected.ordinal and previous == Map.take(expected.previous || origin(), [:ordinal, :size, :generation, :sha256, :digest]) do
       read_preamble_body(fd, header, check, expected.identity, length, limit)
     else
       _ -> {:error, :corrupt_chunk_preamble}
     end
   end
 
-  defp decode_preamble(_, _, _, _, _), do: {:error, :corrupt_chunk_preamble}
+  # Shared header parser. Only fold/4 compares the declared hash against an
+  # actually computed earlier chunk hash. Layout proof checks declaration and
+  # observed extents/trailers, not the bytes of the preceding chunk.
+  defp preamble_header(
+         <<"MEH4", ordinal::32, previous_ordinal::32, previous_size::64, generation::64,
+           length::32, sha::binary-size(32), digest::binary-size(32)>> = header,
+         check
+       ) do
+    if :crypto.hash(:sha256, ["medex.chunk.preamble.v4", 0, header]) == check and
+         length in 1..@max_meta do
+      {:ok, ordinal,
+       %{ordinal: previous_ordinal, size: previous_size, generation: generation,
+         sha256: hex(sha), digest: hex(digest)}, length}
+    else
+      {:error, :corrupt_chunk_preamble}
+    end
+  end
+
+  defp preamble_header(_, _), do: {:error, :corrupt_chunk_preamble}
+
+  # Narrow sealed-readiness reader: preamble, optional first identity and final
+  # terminal anchor, and last trailer. It never replays or returns a receipt.
+  def layout_chunk(path, ordinal, identity, first_record, terminal) do
+    with {:ok, %{type: :regular, size: size} = stat} <- File.lstat(path, time: :posix),
+         true <- size in 1..@max_chunk,
+         {:ok, fd} <- :file.open(path, [:raw, :binary, :read]) do
+      try do
+        stamp = Objects.file_stamp(stat)
+
+        with {:ok, record} <- :file.read_file_info(fd, time: :posix),
+             true <- Objects.file_stamp(File.Stat.from_record(record)) == stamp,
+             {:ok, <<header::binary-size(96), check::binary-size(32)>>} <- :file.read(fd, 128),
+             {:ok, ^ordinal, previous, length} <- preamble_header(header, check),
+             {:ok, _, bytes} <- read_preamble_body(fd, header, check, identity, length, size),
+             preamble_size = byte_size(bytes),
+             true <- size >= preamble_size + 117,
+             {:ok, identity_end} <- layout_identity(fd, first_record, preamble_size, size),
+             {:ok, terminal_start} <- layout_terminal(fd, terminal, previous, preamble_size, identity_end, size),
+             {:ok, <<trailer::binary-size(32)>>} <- :file.pread(fd, size - 32, 32),
+             {:ok, after_record} <- :file.read_file_info(fd, time: :posix),
+             true <- Objects.file_stamp(File.Stat.from_record(after_record)) == stamp,
+             {:ok, after_stat} <- File.lstat(path, time: :posix),
+             true <- Objects.file_stamp(after_stat) == stamp do
+          {:ok, %{ordinal: ordinal, size: size, previous: previous, trailer: hex(trailer),
+            first_record_end: identity_end, record_end: terminal_start}}
+        else
+          _ -> {:error, :sealed_layout_changed}
+        end
+      after
+        require_read_close(fd)
+      end
+    else
+      _ -> {:error, :sealed_layout_changed}
+    end
+  end
+
+  defp layout_identity(_fd, nil, start, _size), do: {:ok, start}
+
+  defp layout_identity(fd, metadata, start, size) do
+    length = 116 + byte_size(Serialization.bytes(metadata))
+
+    with true <- start + length <= size,
+         {:ok, previous, _} <- layout_anchor(fd, start, 1, metadata),
+         true <- previous == @zero do
+      {:ok, start + length}
+    else
+      _ -> {:error, :sealed_layout_changed}
+    end
+  end
+
+  defp layout_terminal(_fd, nil, _previous, _preamble, _identity_end, size), do: {:ok, size}
+
+  defp layout_terminal(fd, {generation, digest, metadata}, previous, preamble, identity_end, size) do
+    start = size - 116 - byte_size(Serialization.bytes(metadata))
+
+    with true <- start >= identity_end and generation > previous.generation,
+         {:ok, prior_digest, ^digest} <- layout_anchor(fd, start, generation, metadata),
+         true <- if(start == preamble,
+           do: generation == previous.generation + 1 and prior_digest == previous.digest,
+           else: generation > previous.generation + 1) do
+      {:ok, start}
+    else
+      _ -> {:error, :sealed_layout_changed}
+    end
+  end
+
+  defp layout_anchor(fd, offset, generation, record) do
+    metadata = Serialization.bytes(record)
+    length = byte_size(metadata)
+
+    with {:ok, <<"MEC4", ^length::32, 0::32, ^generation::64, raw_previous::binary-size(32),
+                 _::binary>> = actual} <- :file.pread(fd, offset, 116 + length),
+         previous = hex(raw_previous),
+         {envelope, digest} = envelope(generation, previous, record),
+         true <- actual == IO.iodata_to_binary(envelope) do
+      {:ok, previous, digest}
+    else
+      _ -> {:error, :sealed_layout_changed}
+    end
+  end
 
   defp read_preamble_body(fd, header, check, expected, length, limit) do
     case read(fd, length + 32, limit - 128) do

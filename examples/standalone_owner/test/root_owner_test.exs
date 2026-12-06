@@ -8,7 +8,8 @@ defmodule StandaloneOwner.RootOwnerTest do
              Process.unlink(guard)
              parent = self()
              spawn(fn ->
-               {:ok, _} = GenServer.call(guard, {:med_ex_root_ownership, root})
+               {:ok, proof} = MedEx.Storage.RootAuthority.request(guard, root)
+               {:ok, _} = MedEx.Storage.RootAuthority.begin_consumer(guard, root, proof, :write)
                send(parent, :worker_admitted)
                Process.sleep(:infinity)
              end)
@@ -32,15 +33,16 @@ defmodule StandaloneOwner.RootOwnerTest do
              """)
   end
 
-  test "explicit close refuses a live authority consumer and releases only after normal exit" do
+  test "explicit close refuses a live consumer and releases only after checked completion" do
     assert {_, 0} =
              child("""
              {:ok, guard} = StandaloneOwner.RootOwner.start_link(root)
              parent = self()
              {worker, monitor} = spawn_monitor(fn ->
-               {:ok, _} = GenServer.call(guard, {:med_ex_root_ownership, root})
+               {:ok, proof} = MedEx.Storage.RootAuthority.request(guard, root)
+               {:ok, scope} = MedEx.Storage.RootAuthority.begin_consumer(guard, root, proof, :write)
                send(parent, :worker_admitted)
-               receive do :settled -> :ok end
+               receive do :settled -> MedEx.Storage.RootAuthority.finish_consumer(guard, scope, :completed) end
              end)
              receive do :worker_admitted -> :ok after 1_000 -> System.halt(41) end
              {:error, :root_busy} = StandaloneOwner.RootOwner.stop(guard)
@@ -65,7 +67,7 @@ defmodule StandaloneOwner.RootOwnerTest do
              {:ok, guard} = StandaloneOwner.RootOwner.start_link(root)
              parent = self()
              {reader, monitor} = spawn_monitor(fn ->
-               {:ok, _} = MedEx.Storage.RootAuthority.request_read(guard, root)
+               {:ok, _} = MedEx.Storage.RootAuthority.request(guard, root)
                send(parent, :reader_admitted)
                receive do :done -> :ok end
              end)
@@ -83,7 +85,8 @@ defmodule StandaloneOwner.RootOwnerTest do
              parent = self()
              spawn(fn ->
                {:ok, write} = MedEx.Storage.RootAuthority.request(guard, root)
-               {:ok, ^write} = MedEx.Storage.RootAuthority.request_read(guard, root)
+               {:ok, _} = MedEx.Storage.RootAuthority.begin_consumer(guard, root, write, :write)
+               {:ok, ^write} = MedEx.Storage.RootAuthority.request(guard, root)
                send(parent, :both_admitted)
                Process.sleep(:infinity)
              end)
@@ -93,28 +96,19 @@ defmodule StandaloneOwner.RootOwnerTest do
              """)
   end
 
-  test "an abnormal authority-consumer exit cannot justify graceful release" do
-    assert {_, 0} =
+  test "even a normal exit without explicit retirement halts the domain" do
+    assert {_, 1} =
              child("""
              {:ok, guard} = StandaloneOwner.RootOwner.start_link(root)
              parent = self()
-             {worker, monitor} = spawn_monitor(fn ->
-               {:ok, _} = GenServer.call(guard, {:med_ex_root_ownership, root})
+             spawn(fn ->
+               {:ok, proof} = MedEx.Storage.RootAuthority.request(guard, root)
+               {:ok, _} = MedEx.Storage.RootAuthority.begin_consumer(guard, root, proof, :read)
                send(parent, :worker_admitted)
-               Process.sleep(:infinity)
              end)
              receive do :worker_admitted -> :ok after 1_000 -> System.halt(41) end
-             Process.exit(worker, :kill)
-             receive do {:DOWN, ^monitor, :process, ^worker, :killed} -> :ok end
-             inspect_close = fn inspect_close, remaining ->
-               case StandaloneOwner.RootOwner.stop(guard) do
-                 {:error, :root_quiescence_unknown} -> :ok
-                 {:error, :root_busy} when remaining > 0 -> Process.sleep(5); inspect_close.(inspect_close, remaining - 1)
-                 _ -> System.halt(43)
-               end
-             end
-             :ok = inspect_close.(inspect_close, 200)
-             System.halt(0)
+             Process.sleep(1_000)
+             System.halt(42)
              """)
   end
 

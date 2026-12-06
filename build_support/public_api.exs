@@ -60,7 +60,7 @@ defmodule MedEx.Build.PublicAPI do
     MedEx.RecordingPlan => [preflight: 1],
     MedEx.Storage.EffectiveUID => [resolve: 0],
     MedEx.Storage.RootLock => [prepare: 1, activate: 3, cancel: 2, release: 3],
-    MedEx.Storage.RootAuthority => [request: 2, check: 3, trusted_directory_stat?: 3],
+    MedEx.Storage.RootAuthority => [request: 2, check: 3, begin_consumer: 4, finish_consumer: 3, trusted_directory_stat?: 3],
     MedEx.StreamWriter => [
       start_link: 1,
       push: 4,
@@ -81,6 +81,7 @@ defmodule MedEx.Build.PublicAPI do
       prepare_successor: 2,
       reconcile_terminal: 2,
       read_verified_index: 4,
+      inspect_sealed_layout: 4,
       read_verified_segment: 3,
       install_immutable: 4,
       sync_directory: 1,
@@ -120,7 +121,6 @@ defmodule MedEx.Build.PublicAPI do
       read_port: 2
     ],
     MedEx.Storage.RootLock => [handshake: 2],
-    MedEx.Storage.RootAuthority => [request_read: 2],
     MedEx.StreamWriter => [
       start_link_internal: 3,
       child_spec: 1,

@@ -9,9 +9,6 @@ defmodule StandaloneOwner.RootOwner do
   @doc "Release only from the serialized creator, after every SDK authority consumer has exited normally."
   def stop(owner), do: GenServer.call(owner, :release_root, 5_000)
 
-  @doc "An unknown outcome prevents graceful release for this root lifetime."
-  def uncertain(owner), do: GenServer.call(owner, :uncertain)
-
   @impl true
   def init({creator, root}) when is_binary(root) do
     root = Path.expand(root)
@@ -37,7 +34,7 @@ defmodule StandaloneOwner.RootOwner do
         port: port,
         tag: tag,
         consumers: %{},
-        uncertain: false
+        scope_receipts: %{}
       }
 
       activate_root(state)
@@ -59,34 +56,59 @@ defmodule StandaloneOwner.RootOwner do
   end
 
   @impl true
-  def handle_call({operation, path}, {caller, _}, state)
-      when operation in [:med_ex_root_ownership, :med_ex_read_root_ownership] and is_binary(path) do
+  def handle_call({:med_ex_root_ownership, path}, _, state) when is_binary(path) do
     unless trusted?(state), do: System.halt(1)
     path = Path.expand(path)
 
-    if not state.uncertain and
-         (path == state.root or String.starts_with?(path, state.root <> "/")) do
-      # SDK bounded filesystem workers outlive caller timeouts. Track the actual
-      # process asking for authority, rather than the process awaiting its reply.
-      consumers =
-        if operation == :med_ex_read_root_ownership or caller == state.creator or
-             Map.has_key?(state.consumers, caller),
-           do: state.consumers,
-           else: Map.put(state.consumers, caller, Process.monitor(caller))
-
-      {:reply, {:ok, Map.take(state, [:root, :token])}, %{state | consumers: consumers}}
+    if path == state.root or String.starts_with?(path, state.root <> "/") do
+      {:reply, {:ok, Map.take(state, [:root, :token])}, state}
     else
       {:reply, {:error, :root_not_owned}, state}
     end
   end
 
-  def handle_call(:uncertain, _, state), do: {:reply, :ok, %{state | uncertain: true}}
+  def handle_call({:med_ex_begin_consumer, path, {epoch, token} = scope, mode, _parent}, {pid, _}, state)
+      when mode in [:read, :write] and is_reference(token) do
+    unless trusted?(state), do: System.halt(1)
+
+    if epoch == state.token and is_binary(path) and
+         Path.expand(path) == path and (path == state.root or String.starts_with?(path, state.root <> "/")) and
+         not Map.has_key?(state.consumers, scope) do
+      {:reply, :ok, put_in(state.consumers[scope], %{owner: pid, ref: Process.monitor(pid)})}
+    else
+      {:reply, {:error, :root_scope_unavailable}, state}
+    end
+  end
+
+  def handle_call({:med_ex_finish_consumer, scope, outcome}, {pid, _}, state)
+      when outcome in [:not_started, :completed, :retired_unknown] do
+    case state.consumers[scope] do
+      %{owner: ^pid, ref: ref} ->
+        Process.demonitor(ref, [:flush])
+        state = forget_scope_receipt(state, pid)
+        receipt = %{scope: scope, outcome: outcome, ref: Process.monitor(pid)}
+        {:reply, :ok, %{state | consumers: Map.delete(state.consumers, scope),
+          scope_receipts: Map.put(state.scope_receipts, pid, receipt)}}
+      _ -> {:reply, {:error, :root_scope_owner_required}, state}
+    end
+  end
+
+  def handle_call({:med_ex_consumer_status, {epoch, token} = scope}, {pid, _}, state)
+      when is_reference(token) do
+    unless trusted?(state), do: System.halt(1)
+    status = cond do
+      epoch != state.token -> {:error, :root_epoch_changed}
+      match?(%{owner: ^pid}, state.consumers[scope]) -> :active
+      Map.has_key?(state.consumers, scope) -> {:error, :root_scope_owner_required}
+      match?(%{scope: ^scope}, state.scope_receipts[pid]) ->
+        {:retired, state.scope_receipts[pid].outcome}
+      true -> :absent
+    end
+    {:reply, status, state}
+  end
 
   def handle_call(:release_root, {creator, _}, %{creator: creator} = state) do
     cond do
-      state.uncertain ->
-        {:reply, {:error, :root_quiescence_unknown}, state}
-
       map_size(state.consumers) > 0 ->
         {:reply, {:error, :root_busy}, state}
 
@@ -108,24 +130,28 @@ defmodule StandaloneOwner.RootOwner do
     {:stop, :root_lock_lost, state}
   end
 
-  def handle_info({:DOWN, ref, :process, consumer, reason}, state) do
-    case state.consumers[consumer] do
-      ^ref ->
-        # Process death is not cancellation of an OS write. Abnormal exits
-        # poison this lifetime; only normal completion permits orderly release.
-        {:noreply,
-         %{
-           state
-           | consumers: Map.delete(state.consumers, consumer),
-             uncertain: state.uncertain or reason != :normal
-         }}
+  def handle_info({:DOWN, ref, :process, consumer, _reason}, state) do
+    if Enum.any?(state.consumers, fn {_, c} -> c.owner == consumer and c.ref == ref end),
+      do: System.halt(1)
 
-      _ ->
-        {:noreply, state}
-    end
+    state =
+      if match?(%{ref: ^ref}, state.scope_receipts[consumer]),
+        do: forget_scope_receipt(state, consumer), else: state
+    {:noreply, state}
   end
 
   def handle_info(_, state), do: {:noreply, state}
+
+  # A live BEAM caller can be waiting for at most its latest synchronous
+  # retirement result. This is a readback receipt, not a physical obligation.
+  defp forget_scope_receipt(state, pid) do
+    case Map.pop(state.scope_receipts, pid) do
+      {nil, _} -> state
+      {%{ref: ref}, remaining} ->
+        Process.demonitor(ref, [:flush])
+        %{state | scope_receipts: remaining}
+    end
+  end
 
   defp trusted?(state) do
     Process.alive?(state.guardian) and Port.info(state.port) != nil and
