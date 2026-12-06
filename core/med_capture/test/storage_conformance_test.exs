@@ -333,12 +333,11 @@ defmodule MedEx.StorageConformanceTest do
     assert {:error, :corrupt_chunk_preamble} = F.recover(f)
   end
 
-  test "another OS root owner is denied and lost root ownership denies effects", f do
+  test "another OS root owner is denied and an absent owner cannot admit a writer", f do
     assert {:error, :root_in_use} = MedEx.TestRootOwner.start(f.root)
-    {:ok, writer} = F.start(f)
-    {:ok, _} = StreamWriter.push(writer, "f1", F.frame(0), 1000)
     GenServer.stop(f.root_owner)
-    assert {:error, _} = StreamWriter.checkpoint(writer, "f1", F.effect(1000))
+    assert {:error, _} = F.start(f)
+    refute File.exists?(f.dir)
   end
 
   test "permissions changed before checkpoint admission are rechecked before journal append", f do
@@ -372,22 +371,40 @@ defmodule MedEx.StorageConformanceTest do
     assert {:ok, %{receipt: ^committed}} = F.recover(f)
   end
 
-  test "owner revocation before checkpoint admission cannot create a durable journal record", f do
+  test "active root loss before checkpoint halts its VM without appending", f do
+    GenServer.stop(f.root_owner)
+    capture_fixture = Path.join(__DIR__, "support/fixture_helper.exs")
+    paths = Enum.flat_map(:code.get_path(), &["-pa", List.to_string(&1)])
+
+    script = """
+    Code.require_file(#{inspect(capture_fixture)})
+    alias MedEx.CaptureFixture, as: F
+    alias MedEx.StreamWriter
+    root = #{inspect(f.root)}
+    dir = #{inspect(f.dir)}
+    {:ok, owner} = MedEx.TestRootOwner.start(root)
     Process.put({StreamWriter, :fault_hook}, fn
-      :before_checkpoint_admission -> GenServer.stop(f.root_owner)
+      :before_checkpoint_admission ->
+        IO.puts("root_loss_before_checkpoint")
+        GenServer.stop(owner)
       _ -> :ok
     end)
-
-    {:ok, writer} = F.start(f)
-    journal = Path.join(f.dir, "00000001.mec4")
-    before = File.read!(journal)
+    {:ok, writer} = F.start(%{root_owner: owner, dir: dir, spec: F.spec()})
     {:ok, _} = StreamWriter.push(writer, "f1", F.frame(0), 1000)
+    {:error, {:not_committed, :ownership_lost_or_sealed}} =
+      StreamWriter.checkpoint(writer, "f1", F.effect(1000))
+    _ = StreamWriter.retire(writer, "f1", 2000)
+    System.halt(90)
+    """
 
-    assert {:error, {:not_committed, :ownership_lost_or_sealed}} =
-             StreamWriter.checkpoint(writer, "f1", F.effect(1000))
+    {output, status} =
+      System.cmd(System.find_executable("elixir"), paths ++ ["-e", script],
+        stderr_to_stdout: true
+      )
 
-    assert File.read!(journal) == before
-    F.retire(writer)
+    assert output =~ "root_loss_before_checkpoint"
+    assert status == 1, output
+
     {:ok, replacement} = MedEx.TestRootOwner.start(f.root)
     on_exit(fn -> if Process.alive?(replacement), do: GenServer.stop(replacement) end)
     assert {:ok, recovered} = F.recover(%{f | root_owner: replacement})
@@ -439,15 +456,18 @@ defmodule MedEx.StorageConformanceTest do
     {:ok, predecessor} = F.recover(f)
     test = self()
 
-    recovery = Task.async(fn ->
-      Process.put({Store, :recovery_hook}, fn :quiescence_acquired ->
-        send(test, {:worker_locked, self()})
-        receive do
-          :release -> :ok
-        end
+    recovery =
+      Task.async(fn ->
+        Process.put({Store, :recovery_hook}, fn :quiescence_acquired ->
+          send(test, {:worker_locked, self()})
+
+          receive do
+            :release -> :ok
+          end
+        end)
+
+        F.recover(f, timeout: 20)
       end)
-      F.recover(f, timeout: 20)
-    end)
 
     assert_receive {:worker_locked, worker}
     monitor = Process.monitor(worker)

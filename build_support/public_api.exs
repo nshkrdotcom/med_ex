@@ -60,7 +60,13 @@ defmodule MedEx.Build.PublicAPI do
     MedEx.RecordingPlan => [preflight: 1],
     MedEx.Storage.EffectiveUID => [resolve: 0],
     MedEx.Storage.RootLock => [prepare: 1, activate: 3, cancel: 2, release: 3],
-    MedEx.Storage.RootAuthority => [request: 2, check: 3, begin_consumer: 4, finish_consumer: 3, trusted_directory_stat?: 3],
+    MedEx.Storage.RootAuthority => [
+      request: 2,
+      check: 3,
+      begin_consumer: 4,
+      finish_consumer: 3,
+      trusted_directory_stat?: 3
+    ],
     MedEx.StreamWriter => [
       start_link: 1,
       push: 4,

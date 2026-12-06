@@ -295,11 +295,15 @@ defmodule MedEx.Storage.File do
   defp prepare_before_deadline(dir, opts, timeout, deadline) do
     with :ok <- before_preparation_deadline(deadline) do
       bounded([timeout: timeout, _mode: :effect], fn ->
-        with_physical_scope(dir, opts[:root_owner], :write, fn ->
-          prepare_successor_quiescent(dir, opts, deadline)
-        end)
+        prepare_under_scope(dir, opts, deadline)
       end)
     end
+  end
+
+  defp prepare_under_scope(dir, opts, deadline) do
+    with_physical_scope(dir, opts[:root_owner], :write, fn ->
+      prepare_successor_quiescent(dir, opts, deadline)
+    end)
   end
 
   defp before_preparation_deadline(deadline) do
@@ -868,26 +872,30 @@ defmodule MedEx.Storage.File do
     # never turn an earlier ambiguous close into a successful retirement.
     case :atomics.compare_exchange(s.retired, 1, 0, 1) do
       :ok ->
-        case checked_fd_close(s.fd) do
-          :ok when s.unproved_close_fds == [] ->
-            release(s.dir)
-
-            # During opening cleanup the scope is still owned by open_acquired/2.
-            if Map.has_key?(s, :scope),
-              do: RootAuthority.finish_consumer(s.ownership.owner, s.scope, outcome)
-
-            :atomics.put(s.retired, 1, 2)
-            :ok
-
-          _ ->
-            :atomics.put(s.retired, 1, 3)
-            {:error, :close_unknown}
-        end
+        retire_descriptor(s, outcome)
 
       2 ->
         :ok
 
       _ ->
+        {:error, :close_unknown}
+    end
+  end
+
+  defp retire_descriptor(s, outcome) do
+    case checked_fd_close(s.fd) do
+      :ok when s.unproved_close_fds == [] ->
+        release(s.dir)
+
+        # During opening cleanup the scope is still owned by open_acquired/2.
+        if Map.has_key?(s, :scope),
+          do: RootAuthority.finish_consumer(s.ownership.owner, s.scope, outcome)
+
+        :atomics.put(s.retired, 1, 2)
+        :ok
+
+      _ ->
+        :atomics.put(s.retired, 1, 3)
         {:error, :close_unknown}
     end
   end
@@ -1087,9 +1095,7 @@ defmodule MedEx.Storage.File do
       operation = &recover_after_hook(&1, &2, acquired_hook)
 
       bounded(Keyword.put(opts, :_mode, :read), fn ->
-        with_physical_scope(dir, opts[:root_owner], :read, fn ->
-          recover_quiescent(dir, opts, operation)
-        end)
+        recover_under_scope(dir, opts, operation, :read)
       end)
     else
       {:error, :invalid_recovery_options}
@@ -1110,10 +1116,9 @@ defmodule MedEx.Storage.File do
   defp recovery_call(dir, opts, operation) when is_binary(dir) and is_list(opts) do
     if recovery_options?(opts) do
       mode = if operation == (&recover_locked/2), do: :read, else: :effect
+
       bounded(Keyword.put(opts, :_mode, mode), fn ->
-        with_physical_scope(dir, opts[:root_owner], scope_mode(mode, opts), fn ->
-          recover_quiescent(dir, opts, operation)
-        end)
+        recover_under_scope(dir, opts, operation, scope_mode(mode, opts))
       end)
     else
       {:error, :invalid_recovery_options}
@@ -1121,6 +1126,12 @@ defmodule MedEx.Storage.File do
   end
 
   defp recovery_call(_, _, _), do: {:error, :invalid_recovery_options}
+
+  defp recover_under_scope(dir, opts, operation, mode) do
+    with_physical_scope(dir, opts[:root_owner], mode, fn ->
+      recover_quiescent(dir, opts, operation)
+    end)
+  end
 
   defp recovery_options?(opts) do
     Keyword.keyword?(opts) and recovery_keys?(opts) and
@@ -1133,7 +1144,16 @@ defmodule MedEx.Storage.File do
   defp recovery_keys?(opts) do
     keys = Keyword.keys(opts)
 
-    allowed = [:stream, :fence, :root_owner, :known_receipt, :timeout, :verified_prefix, :maintenance_claim]
+    allowed = [
+      :stream,
+      :fence,
+      :root_owner,
+      :known_receipt,
+      :timeout,
+      :verified_prefix,
+      :maintenance_claim
+    ]
+
     Enum.all?(keys, &(&1 in allowed)) and length(keys) == length(Enum.uniq(keys))
   end
 
@@ -1162,10 +1182,12 @@ defmodule MedEx.Storage.File do
     with {:ok, proof} <- RootAuthority.request(owner, dir),
          {:ok, scope} <- RootAuthority.begin_consumer(owner, dir, proof, mode) do
       result = op.()
+
       outcome =
         if mode == :read or match?({:read, _}, mode) or match?({:ok, _}, result),
           do: :completed,
           else: :retired_unknown
+
       :ok = RootAuthority.finish_consumer(owner, scope, outcome)
       result
     end
@@ -1181,10 +1203,13 @@ defmodule MedEx.Storage.File do
     reply_to = :erlang.alias()
     token = make_ref()
     parent = self()
-    {worker, monitor} = spawn_monitor(fn ->
-      Process.put(:med_ex_scope_parent, parent)
-      send(reply_to, {token, op.()})
-    end)
+
+    {worker, monitor} =
+      spawn_monitor(fn ->
+        Process.put(:med_ex_scope_parent, parent)
+        send(reply_to, {token, op.()})
+      end)
+
     cutoff = System.monotonic_time(:millisecond) + Keyword.get(opts, :timeout, 30_000)
     retirement_cutoff = cutoff + 30_000
 
@@ -1760,22 +1785,24 @@ defmodule MedEx.Storage.File do
   def inspect_sealed_layout(dir, %VerifiedIndex{} = verified, raw_receipt, owner) do
     with {:ok, receipt} <- Receipt.parse(raw_receipt),
          :ok <- StreamIndex.validate(verified.index),
-         true <- verified.artifact_dir == dir and verified.index.predecessor == nil and
-           verified.index.terminal in [:finished, :interrupted],
-         :ok <- Receipt.validate_identity(receipt, %{
-           stream_id: verified.index.stream.stream_id,
-           source_epoch: verified.index.stream.source_epoch,
-           descriptor_ref: verified.index.stream.descriptor_ref,
-           fence: verified.index.fence,
-           journal_id: verified.index.journal_id
-         }),
-         true <- {receipt.journal_generation, receipt.journal_digest, receipt.durable_sequence,
-           receipt.durable_sample} == {verified.index.journal_generation, verified.index.journal_digest,
-           verified.index.next_sequence, verified.index.next_sample},
+         true <-
+           verified.artifact_dir == dir and verified.index.predecessor == nil and
+             verified.index.terminal in [:finished, :interrupted],
+         :ok <-
+           Receipt.validate_identity(receipt, %{
+             stream_id: verified.index.stream.stream_id,
+             source_epoch: verified.index.stream.source_epoch,
+             descriptor_ref: verified.index.stream.descriptor_ref,
+             fence: verified.index.fence,
+             journal_id: verified.index.journal_id
+           }),
+         true <-
+           {receipt.journal_generation, receipt.journal_digest, receipt.durable_sequence,
+            receipt.durable_sample} ==
+             {verified.index.journal_generation, verified.index.journal_digest,
+              verified.index.next_sequence, verified.index.next_sample},
          true <- verified.index_digest == Serialization.digest(verified.index) do
-      with_physical_scope(dir, owner, :read, fn ->
-        with_quiescence(dir, fn -> sealed_layout(dir, verified, receipt, owner) end)
-      end)
+      sealed_layout_under_scope(dir, verified, receipt, owner)
     else
       _ -> {:error, :unverified_sealed_layout}
     end
@@ -1783,21 +1810,45 @@ defmodule MedEx.Storage.File do
 
   def inspect_sealed_layout(_, _, _, _), do: {:error, :unverified_sealed_layout}
 
+  defp sealed_layout_under_scope(dir, verified, receipt, owner) do
+    with_physical_scope(dir, owner, :read, fn ->
+      with_quiescence(dir, fn -> sealed_layout(dir, verified, receipt, owner) end)
+    end)
+  end
+
   defp sealed_layout(dir, verified, receipt, owner) do
     index = verified.index
     provenance = verified.provenance
-    expected = %{fence: index.fence, stream_id: index.stream.stream_id, journal_id: index.journal_id}
+
+    expected = %{
+      fence: index.fence,
+      stream_id: index.stream.stream_id,
+      journal_id: index.journal_id
+    }
+
     first = Preflight.identity(index.stream, index.fence, index.journal_id, nil)
-    terminal = %{schema: "medex.journal.v4", type: "terminal", status: index.terminal,
-      reason: index.terminal_reason}
+
+    terminal = %{
+      schema: "medex.journal.v4",
+      type: "terminal",
+      status: index.terminal,
+      reason: index.terminal_reason
+    }
 
     with {:ok, ownership} <- root_ownership(dir, owner),
-         true <- provenance.scope == :immutable_index and provenance.root == ownership.root and
-           provenance.root_owner == owner and provenance.root_token == ownership.token,
+         true <-
+           provenance.scope == :immutable_index and provenance.root == ownership.root and
+             provenance.root_owner == owner and provenance.root_token == ownership.token,
          {:ok, names} <- chunk_names(dir),
          :ok <- sealed_index_namespace(dir, verified),
-         {:ok, chunks} <- layout_chunks(dir, names, expected, first,
-           {receipt.journal_generation, receipt.journal_digest, terminal}),
+         {:ok, chunks} <-
+           layout_chunks(
+             dir,
+             names,
+             expected,
+             first,
+             {receipt.journal_generation, receipt.journal_digest, terminal}
+           ),
          :ok <- layout_extents(index, chunks) do
       :ok
     else
@@ -1809,18 +1860,7 @@ defmodule MedEx.Storage.File do
     name = verified.index_digest <> ".index.mej1"
 
     with {:ok, names} <- File.ls(dir),
-         true <- Enum.all?(names, fn entry ->
-           case File.lstat(Path.join(dir, entry)) do
-             {:ok, %{type: :regular, size: size}} ->
-               cond do
-                 String.ends_with?(entry, ".mec4") -> size in 1..16_777_216
-                 entry == name -> size in 1..@maximum_index_bytes
-                 Regex.match?(~r/\A\.[A-Za-z0-9_-]+\.part\z/, entry) -> size <= @maximum_index_bytes
-                 true -> false
-               end
-             _ -> false
-           end
-         end),
+         true <- Enum.all?(names, &sealed_entry?(dir, &1, name)),
          {:ok, stamp} <- index_stamp(Path.join(dir, name), @maximum_index_bytes),
          true <- stamp == verified.provenance.index_stamp do
       :ok
@@ -1829,17 +1869,40 @@ defmodule MedEx.Storage.File do
     end
   end
 
+  defp sealed_entry?(dir, entry, name) do
+    case File.lstat(Path.join(dir, entry)) do
+      {:ok, %{type: :regular, size: size}} ->
+        cond do
+          String.ends_with?(entry, ".mec4") -> size in 1..16_777_216
+          entry == name -> size in 1..@maximum_index_bytes
+          Regex.match?(~r/\A\.[A-Za-z0-9_-]+\.part\z/, entry) -> size <= @maximum_index_bytes
+          true -> false
+        end
+
+      _ ->
+        false
+    end
+  end
+
   defp layout_chunks(dir, names, identity, first, terminal) do
     count = length(names)
     {generation, _, _} = terminal
 
-    result = Enum.reduce_while(Enum.with_index(names, 1), {:ok, %{}, nil, 0},
-      fn {name, ordinal}, {:ok, chunks, prior, prior_generation} ->
+    result =
+      Enum.reduce_while(Enum.with_index(names, 1), {:ok, %{}, nil, 0}, fn {name, ordinal},
+                                                                          {:ok, chunks, prior,
+                                                                           prior_generation} ->
         first_record = if ordinal == 1, do: first, else: nil
         final_record = if ordinal == count, do: terminal, else: nil
 
-        with {:ok, chunk} <- Journal.layout_chunk(Path.join(dir, name), ordinal, identity,
-               first_record, final_record),
+        with {:ok, chunk} <-
+               Journal.layout_chunk(
+                 Path.join(dir, name),
+                 ordinal,
+                 identity,
+                 first_record,
+                 final_record
+               ),
              true <- layout_link?(chunk.previous, prior, prior_generation, generation) do
           {:cont, {:ok, Map.put(chunks, ordinal, chunk), chunk, chunk.previous.generation}}
         else
@@ -1862,20 +1925,17 @@ defmodule MedEx.Storage.File do
   end
 
   defp layout_extents(index, chunks) do
-    result = Enum.reduce_while(index.segments, {0, 0}, fn segment, {prior_chunk, prior_end} ->
-      chunk = Map.get(chunks, segment.chunk)
-      ending = segment.payload_offset + segment.byte_size + 32
+    result =
+      Enum.reduce_while(index.segments, {0, 0}, fn segment, {prior_chunk, prior_end} ->
+        chunk = Map.get(chunks, segment.chunk)
+        ending = segment.payload_offset + segment.byte_size + 32
 
-      if chunk && SegmentRef.validate(segment) == :ok and segment.fence == index.fence and
-           segment.descriptor_ref == index.stream.descriptor_ref and
-           segment.record_offset >= chunk.first_record_end and ending <= chunk.record_end and
-           (segment.chunk > prior_chunk or
-             (segment.chunk == prior_chunk and segment.record_offset >= prior_end)) do
-        {:cont, {segment.chunk, ending}}
-      else
-        {:halt, {:error, :unverified_sealed_layout}}
-      end
-    end)
+        if valid_extent?(chunk, index, segment, ending, prior_chunk, prior_end) do
+          {:cont, {segment.chunk, ending}}
+        else
+          {:halt, {:error, :unverified_sealed_layout}}
+        end
+      end)
 
     case result do
       {:error, _} = error -> error
@@ -1883,13 +1943,20 @@ defmodule MedEx.Storage.File do
     end
   end
 
+  defp valid_extent?(chunk, index, segment, ending, prior_chunk, prior_end) do
+    not is_nil(chunk) and SegmentRef.validate(segment) == :ok and segment.fence == index.fence and
+      segment.descriptor_ref == index.stream.descriptor_ref and
+      segment.record_offset >= chunk.first_record_end and ending <= chunk.record_end and
+      (segment.chunk > prior_chunk or
+         (segment.chunk == prior_chunk and segment.record_offset >= prior_end))
+  end
+
   @doc "Read and verify the requested indexed native bytes without replaying the journal."
   def read_verified_segment(%VerifiedIndex{} = verified, first_sample, expected)
       when map_size(verified) == 6 and is_map(verified.provenance) and
              is_map(verified.segments) and is_struct(verified.index, StreamIndex) and
-             is_integer(first_sample) and first_sample >= 0 and
-             first_sample <= 0xFFFFFFFFFFFFFFFF and is_map(expected) and
-             map_size(expected) == 7 do
+             is_integer(first_sample) and first_sample in 0..0xFFFFFFFFFFFFFFFF and
+             is_map(expected) and map_size(expected) == 7 do
     with_physical_scope(verified.artifact_dir, expected[:root_owner], :read, fn ->
       try do
         verified_segment(verified, first_sample, expected)

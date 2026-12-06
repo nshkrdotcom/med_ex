@@ -24,34 +24,50 @@ defmodule MedEx.Storage.RootAuthority do
     with :ok <- check(owner, path, proof) do
       scope = {proof.token, make_ref()}
 
-      parent = Process.get(:med_ex_scope_parent)
-      case rpc(owner, {:med_ex_begin_consumer, path, scope, mode, parent}) do
-        :ok -> {:ok, scope}
-        :unanswered ->
-          case rpc(owner, {:med_ex_consumer_status, scope}) do
-            :active -> {:ok, scope}
-            :absent -> {:error, :root_scope_unavailable}
-            _ -> System.halt(1)
-          end
-        {:error, _} = error -> error
-        _ -> System.halt(1)
-      end
+      admit_consumer(owner, path, scope, mode)
+    end
+  end
+
+  defp admit_consumer(owner, path, scope, mode) do
+    parent = Process.get(:med_ex_scope_parent)
+
+    case rpc(owner, {:med_ex_begin_consumer, path, scope, mode, parent}) do
+      :ok -> {:ok, scope}
+      :unanswered -> consumer_admission_status(owner, scope)
+      {:error, _} = error -> error
+      _ -> System.halt(1)
+    end
+  end
+
+  defp consumer_admission_status(owner, scope) do
+    case rpc(owner, {:med_ex_consumer_status, scope}) do
+      :active -> {:ok, scope}
+      :absent -> {:error, :root_scope_unavailable}
+      _ -> System.halt(1)
     end
   end
 
   @doc "Release only the exact owner's scope after all handles and helpers have retired."
-  @spec finish_consumer(pid(), {reference(), reference()}, :not_started | :completed | :retired_unknown) :: :ok
+  @spec finish_consumer(
+          pid(),
+          {reference(), reference()},
+          :not_started | :completed | :retired_unknown
+        ) :: :ok
   def finish_consumer(owner, scope, outcome)
       when outcome in [:not_started, :completed, :retired_unknown] do
     case rpc(owner, {:med_ex_finish_consumer, scope, outcome}) do
-      :ok -> :ok
+      :ok ->
+        :ok
+
       :unanswered ->
         # Exact accepted outcome, not mere absence of a live scope.
         case rpc(owner, {:med_ex_consumer_status, scope}) do
           {:retired, ^outcome} -> :ok
           _ -> System.halt(1)
         end
-      _ -> System.halt(1)
+
+      _ ->
+        System.halt(1)
     end
   end
 

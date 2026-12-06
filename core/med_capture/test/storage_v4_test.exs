@@ -111,11 +111,14 @@ defmodule MedEx.StorageV4Test do
       path = Path.join(dir, Journal.chunk_name(segment.chunk))
       bytes = File.read!(path)
       offset = segment.payload_offset
-      <<head::binary-size(offset), byte, tail::binary>> = bytes
+      <<head::binary-size(^offset), byte, tail::binary>> = bytes
       File.write!(path, [head, <<Bitwise.bxor(byte, 1)>>, tail])
 
       assert :ok = Store.inspect_sealed_layout(dir, index, prefix.receipt, f.root_owner)
-      assert {:error, _} = Store.read_verified_segment(index, segment.first_sample, F.expected(prefix))
+
+      assert {:error, _} =
+               Store.read_verified_segment(index, segment.first_sample, F.expected(prefix))
+
       assert {:error, _} = Store.recover(dir, opts)
       File.write!(path, bytes)
 
@@ -192,84 +195,98 @@ defmodule MedEx.StorageV4Test do
   end
 
   test "lost rollover close proof retains the previous FD and cannot be upgraded", f do
-    hook = fn
-      :after_rollover_close -> {:error, :lost_close_proof}
-      _ -> :ok
-    end
+    assert_unretired_scope(f, fn ->
+      hook = fn
+        :after_rollover_close -> {:error, :lost_close_proof}
+        _ -> :ok
+      end
 
-    limits = %{chunk_bytes: 8192, pending_bytes: 1920, pending_frames: 1}
+      limits = %{chunk_bytes: 8192, pending_bytes: 1920, pending_frames: 1}
 
-    %MedEx.Storage.Transfer{handle: initial, result: {:ok, _}} =
-      Store.open(F.opts(f, limits: limits, _fault_hook: hook))
+      %MedEx.Storage.Transfer{handle: initial, result: {:ok, _}} =
+        Store.open(F.opts(f, limits: limits, _fault_hook: hook))
 
-    last =
-      Enum.reduce(0..1, initial, fn sequence, handle ->
-        frame = F.frame(sequence)
-        group = Records.stage_frame(Records.empty_group(), frame, Records.frame_metadata(frame))
+      last =
+        Enum.reduce(0..1, initial, fn sequence, handle ->
+          frame = F.frame(sequence)
+          group = Records.stage_frame(Records.empty_group(), frame, Records.frame_metadata(frame))
 
-        assert %MedEx.Storage.Transfer{handle: current, result: {:ok, _}} =
-                 Store.commit_batch(handle, {:group, group}, F.effect().admit_by)
+          assert %MedEx.Storage.Transfer{handle: current, result: {:ok, _}} =
+                   Store.commit_batch(handle, {:group, group}, F.effect().admit_by)
 
-        current
-      end)
+          current
+        end)
 
-    frame = F.frame(2)
-    group = Records.stage_frame(Records.empty_group(), frame, Records.frame_metadata(frame))
+      frame = F.frame(2)
+      group = Records.stage_frame(Records.empty_group(), frame, Records.frame_metadata(frame))
 
-    assert %MedEx.Storage.Transfer{
-             handle: current,
-             result: {:error, {:unknown, {:rollover_close, :lost_close_proof}}}
-           } = Store.commit_batch(last, {:group, group}, F.effect().admit_by)
+      assert %MedEx.Storage.Transfer{
+               handle: current,
+               result: {:error, {:unknown, {:rollover_close, :lost_close_proof}}}
+             } = Store.commit_batch(last, {:group, group}, F.effect().admit_by)
 
-    assert current.fd != last.fd
-    assert current.unproved_close_fds == [last.fd]
-    assert Store.usage(current).journal_generation == Store.usage(last).journal_generation
-    assert {:error, :close_unknown} = Store.close(current)
-    assert {:error, :close_unknown} = Store.close(current)
+      assert current.fd != last.fd
+      assert current.unproved_close_fds == [last.fd]
+      assert Store.usage(current).journal_generation == Store.usage(last).journal_generation
+      assert {:error, :close_unknown} = Store.close(current)
+      assert {:error, :close_unknown} = Store.close(current)
+    end)
   end
 
   test "exception after new preamble retains an unproved new descriptor", f do
-    armed = :atomics.new(1, [])
+    assert_unretired_scope(f, fn ->
+      armed = :atomics.new(1, [])
 
-    hook = fn
-      :after_chunk_preamble_sync ->
-        if :atomics.get(armed, 1) == 1, do: raise("preamble fault"), else: :ok
+      hook = fn
+        :after_chunk_preamble_sync ->
+          if :atomics.get(armed, 1) == 1, do: raise("preamble fault"), else: :ok
 
-      :after_rollover_close -> {:error, :lost_close_proof}
-      _ -> :ok
-    end
+        :after_rollover_close ->
+          {:error, :lost_close_proof}
 
-    limits = %{chunk_bytes: 8192, pending_bytes: 1920, pending_frames: 1}
+        _ ->
+          :ok
+      end
 
-    %MedEx.Storage.Transfer{handle: initial, result: {:ok, _}} =
-      Store.open(F.opts(f, limits: limits, _fault_hook: hook))
+      limits = %{chunk_bytes: 8192, pending_bytes: 1920, pending_frames: 1}
 
-    last =
-      Enum.reduce(0..1, initial, fn sequence, handle ->
-        frame = F.frame(sequence)
-        group = Records.stage_frame(Records.empty_group(), frame, Records.frame_metadata(frame))
+      %MedEx.Storage.Transfer{handle: initial, result: {:ok, _}} =
+        Store.open(F.opts(f, limits: limits, _fault_hook: hook))
 
-        assert %MedEx.Storage.Transfer{handle: current, result: {:ok, _}} =
-                 Store.commit_batch(handle, {:group, group}, F.effect().admit_by)
+      last =
+        Enum.reduce(0..1, initial, fn sequence, handle ->
+          frame = F.frame(sequence)
+          group = Records.stage_frame(Records.empty_group(), frame, Records.frame_metadata(frame))
 
-        current
-      end)
+          assert %MedEx.Storage.Transfer{handle: current, result: {:ok, _}} =
+                   Store.commit_batch(handle, {:group, group}, F.effect().admit_by)
 
-    :atomics.put(armed, 1, 1)
-    frame = F.frame(2)
-    group = Records.stage_frame(Records.empty_group(), frame, Records.frame_metadata(frame))
+          current
+        end)
 
-    assert %MedEx.Storage.Transfer{
-             handle: current,
-             result: {:error, {:unknown, {:rollover_close, :lost_close_proof}}}
-           } = Store.commit_batch(last, {:group, group}, F.effect().admit_by)
+      :atomics.put(armed, 1, 1)
+      frame = F.frame(2)
+      group = Records.stage_frame(Records.empty_group(), frame, Records.frame_metadata(frame))
 
-    assert current.fd == last.fd
-    assert [new_fd] = current.unproved_close_fds
-    refute new_fd == last.fd
-    assert Store.usage(current).journal_generation == Store.usage(last).journal_generation
-    assert {:error, :close_unknown} = Store.close(current)
-    assert {:error, :close_unknown} = Store.close(current)
+      assert %MedEx.Storage.Transfer{
+               handle: current,
+               result: {:error, {:unknown, {:rollover_close, :lost_close_proof}}}
+             } = Store.commit_batch(last, {:group, group}, F.effect().admit_by)
+
+      assert current.fd == last.fd
+      assert [new_fd] = current.unproved_close_fds
+      refute new_fd == last.fd
+      assert Store.usage(current).journal_generation == Store.usage(last).journal_generation
+      assert {:error, :close_unknown} = Store.close(current)
+      assert {:error, :close_unknown} = Store.close(current)
+    end)
+  end
+
+  defp assert_unretired_scope(f, run) do
+    owner = f.root_owner
+    monitor = Process.monitor(owner)
+    run |> Task.async() |> Task.await()
+    assert_receive {:DOWN, ^monitor, :process, ^owner, {:unretired_scope, :normal}}, 2_000
   end
 
   test "synced empty roll, failed recovery retry and fresh fence retain one prefix", f do

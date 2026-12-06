@@ -44,9 +44,14 @@ defmodule MedEx.TestRootOwner do
        else: {:reply, {:error, :unowned_path}, state}
   end
 
-  def handle_call({:med_ex_begin_consumer, path, {epoch, _} = scope, mode, _parent}, {pid, _}, state)
+  def handle_call(
+        {:med_ex_begin_consumer, path, {epoch, _} = scope, mode, _parent},
+        {pid, _},
+        state
+      )
       when mode in [:read, :write] do
-    if epoch == state.token and (path == state.root or String.starts_with?(path, state.root <> "/")) do
+    if epoch == state.token and
+         (path == state.root or String.starts_with?(path, state.root <> "/")) do
       scopes = Map.put(Map.get(state, :scopes, %{}), scope, {pid, Process.monitor(pid)})
       {:reply, :ok, Map.put(state, :scopes, scopes)}
     else
@@ -59,7 +64,9 @@ defmodule MedEx.TestRootOwner do
       {^pid, ref} ->
         Process.demonitor(ref, [:flush])
         {:reply, :ok, Map.put(state, :scopes, Map.delete(state.scopes, scope))}
-      _ -> {:reply, {:error, :unowned_scope}, state}
+
+      _ ->
+        {:reply, {:error, :unowned_scope}, state}
     end
   end
 
@@ -114,8 +121,20 @@ defmodule MedEx.CaptureFixture do
   end
 
   def cleanup(fixture) do
-    if Process.alive?(fixture.root_owner), do: GenServer.stop(fixture.root_owner)
+    if Process.alive?(fixture.root_owner) do
+      await_scopes(fixture.root_owner, 500)
+      GenServer.stop(fixture.root_owner)
+    end
+
     File.rm_rf!(fixture.root)
+  end
+
+  defp await_scopes(owner, remaining) do
+    unless map_size(Map.get(:sys.get_state(owner), :scopes, %{})) == 0 do
+      if remaining == 0, do: raise("test writer did not retire its scope")
+      Process.sleep(2)
+      await_scopes(owner, remaining - 1)
+    end
   end
 
   def spec do
