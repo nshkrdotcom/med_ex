@@ -1,10 +1,13 @@
 defmodule MedEx.ImmutableInstallTest do
   use ExUnit.Case, async: true
   alias MedEx.Storage.File, as: Store
+  alias MedEx.Storage.Objects
 
-  @tag :tmp_dir
-  test "publication cut, exact retry and conflicting final", %{tmp_dir: dir} do
+  test "publication cut, exact retry and conflicting final" do
+    dir = Path.join(System.tmp_dir!(), "immutable-install-" <> Objects.nonce())
+    File.mkdir!(dir)
     File.chmod!(dir, 0o700)
+    on_exit(fn -> File.rm_rf!(dir) end)
     name = "object.index.mej1"
     path = Path.join(dir, name)
     opts = [namespace: :index, max_bytes: 64]
@@ -32,7 +35,6 @@ defmodule MedEx.ImmutableInstallTest do
     assert {:error, :immutable_conflict} = Store.install_immutable(dir, name, "other", opts)
     assert File.read!(path) == "bytes"
     link = Path.join(dir, "link.index.mej1")
-    on_exit(fn -> File.rm_rf!(dir) end)
     File.ln_s!(path, link)
 
     assert {:error, :immutable_conflict} =
