@@ -54,6 +54,15 @@ defmodule StandaloneOwnerTest do
     assert verified.sealed and verified.receipt.durable_sequence == 3
   end
 
+  test "pure schedule refusal leaves the owned root usable", f do
+    dir = Path.join(f.root, "local-1")
+    assert {:error, :invalid_interval} = StandaloneOwner.open(dir, f.guard, interval_ms: 0)
+    refute File.exists?(dir)
+    refute :sys.get_state(f.guard).uncertain
+    assert {:ok, state} = StandaloneOwner.open(dir, f.guard)
+    assert {:ok, _} = StandaloneOwner.close(state)
+  end
+
   test "oldest deadline causes explicit timer checkpoint without a fresh source record", f do
     {:ok, state} = StandaloneOwner.open(Path.join(f.root, "local-1"), f.guard, interval_ms: 20)
 

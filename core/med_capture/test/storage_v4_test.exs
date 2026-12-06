@@ -195,6 +195,50 @@ defmodule MedEx.StorageV4Test do
     assert {:error, :close_unknown} = Store.close(current)
   end
 
+  test "exception after new preamble retains an unproved new descriptor", f do
+    armed = :atomics.new(1, [])
+
+    hook = fn
+      :after_chunk_preamble_sync ->
+        if :atomics.get(armed, 1) == 1, do: raise("preamble fault"), else: :ok
+
+      :after_rollover_close -> {:error, :lost_close_proof}
+      _ -> :ok
+    end
+
+    limits = %{chunk_bytes: 8192, pending_bytes: 1920, pending_frames: 1}
+
+    %MedEx.Storage.Transfer{handle: initial, result: {:ok, _}} =
+      Store.open(F.opts(f, limits: limits, _fault_hook: hook))
+
+    last =
+      Enum.reduce(0..1, initial, fn sequence, handle ->
+        frame = F.frame(sequence)
+        group = Records.stage_frame(Records.empty_group(), frame, Records.frame_metadata(frame))
+
+        assert %MedEx.Storage.Transfer{handle: current, result: {:ok, _}} =
+                 Store.commit_batch(handle, {:group, group}, F.effect().admit_by)
+
+        current
+      end)
+
+    :atomics.put(armed, 1, 1)
+    frame = F.frame(2)
+    group = Records.stage_frame(Records.empty_group(), frame, Records.frame_metadata(frame))
+
+    assert %MedEx.Storage.Transfer{
+             handle: current,
+             result: {:error, {:unknown, {:rollover_close, :lost_close_proof}}}
+           } = Store.commit_batch(last, {:group, group}, F.effect().admit_by)
+
+    assert current.fd == last.fd
+    assert [new_fd] = current.unproved_close_fds
+    refute new_fd == last.fd
+    assert Store.usage(current).journal_generation == Store.usage(last).journal_generation
+    assert {:error, :close_unknown} = Store.close(current)
+    assert {:error, :close_unknown} = Store.close(current)
+  end
+
   test "synced empty roll, failed recovery retry and fresh fence retain one prefix", f do
     armed = :atomics.new(1, [])
 

@@ -607,7 +607,9 @@ defmodule MedEx.Storage.File do
   end
 
   defp install_roll(previous, next, preamble) do
-    case write_preamble(next, preamble) do
+    # Once the new descriptor exists, all exits must retain or retire it.
+    # An outer rescue only knows the previous handle.
+    case rollover_preamble(next, preamble) do
       {:ok, written} ->
         case close_rollover_fd(previous) do
           :ok ->
@@ -632,6 +634,18 @@ defmodule MedEx.Storage.File do
             }
         end
     end
+  end
+
+  defp rollover_preamble(next, preamble) do
+    write_preamble(next, preamble)
+  rescue
+    error ->
+      MedEx.Storage.report_failure(:error, error, __STACKTRACE__)
+      {:error, {:unknown, :storage_exception}}
+  catch
+    kind, reason ->
+      MedEx.Storage.report_failure(kind, reason, __STACKTRACE__)
+      {:error, {:unknown, :storage_exception}}
   end
 
   # Keep the old descriptor obligation in the returned handle even if the

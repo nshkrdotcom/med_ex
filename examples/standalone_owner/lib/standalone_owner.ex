@@ -61,8 +61,13 @@ defmodule StandaloneOwner do
     ]
 
     with {:ok, _} <- MedEx.RecordingPlan.preflight(writer_opts),
-         {:ok, schedule} <- CheckpointSchedule.new(interval),
-         {:ok, writer} <- StreamWriter.start_link(writer_opts ++ Map.to_list(effect())),
+         {:ok, schedule} <- CheckpointSchedule.new(interval) do
+      open_writer(writer_opts, schedule, dir, root_owner, stream, fence)
+    end
+  end
+
+  defp open_writer(writer_opts, schedule, dir, root_owner, stream, fence) do
+    with {:ok, writer} <- StreamWriter.start_link(writer_opts ++ Map.to_list(effect())),
          {:ok, receipt} <- StreamWriter.receipt(writer, fence, 1000) do
       {:ok,
        %{
