@@ -2,7 +2,7 @@ defmodule StandaloneOwner.RootOwner do
   @moduledoc "Example-local exclusive root owner. Unexpected ownership loss stops the whole VM."
   use GenServer
   import Bitwise
-  alias MedEx.Storage.EffectiveUID
+  alias MedEx.Storage.{EffectiveUID, RootLock}
 
   def start_link(root), do: GenServer.start_link(__MODULE__, {self(), root}, timeout: 5_000)
 
@@ -23,7 +23,7 @@ defmodule StandaloneOwner.RootOwner do
          :ok <- if(existed, do: :ok, else: File.chmod(root, 0o700)),
          {:ok, identity} <- path_identity(root, :directory, uid),
          :ok <- ensure_lock_file(root, uid),
-         {:ok, guardian, monitor, port, tag} <- start_guardian(root),
+         {:ok, guardian, monitor, port, tag} <- RootLock.prepare(lock_path(root)),
          {:ok, lock_identity} <- path_identity(lock_path(root), :regular, uid) do
       state = %{
         root: root,
@@ -41,16 +41,12 @@ defmodule StandaloneOwner.RootOwner do
       }
 
       if trusted?(state) do
-        send(guardian, {:activate, self(), tag})
-
-        receive do
-          {:guardian_active, ^guardian, ^tag} -> {:ok, state}
-          {:DOWN, ^monitor, :process, ^guardian, _} -> {:stop, :root_lock_lost}
-        after
-          2_000 -> {:stop, :root_lock_timeout}
+        case RootLock.activate(guardian, monitor, tag) do
+          :ok -> {:ok, state}
+          {:error, reason} -> {:stop, reason}
         end
       else
-        send(guardian, {:cancel, self(), tag})
+        RootLock.cancel(guardian, tag)
         {:stop, :untrusted_root}
       end
     else
@@ -94,15 +90,8 @@ defmodule StandaloneOwner.RootOwner do
         System.halt(1)
 
       true ->
-        send(state.guardian, {:release, self(), state.tag})
-        guardian = state.guardian
-        tag = state.tag
-
-        receive do
-          {:root_released, ^guardian, ^tag} -> {:stop, :normal, :ok, state}
-        after
-          2_000 -> System.halt(1)
-        end
+        :ok = RootLock.release(state.guardian, state.guardian_monitor, state.tag)
+        {:stop, :normal, :ok, state}
     end
   end
 
@@ -133,140 +122,6 @@ defmodule StandaloneOwner.RootOwner do
   end
 
   def handle_info(_, state), do: {:noreply, state}
-
-  # Deliberately no terminate/2 unlock. The independent guardian retains flock
-  # when this process dies, including :kill, until fail-stop ends every worker.
-  defp start_guardian(root) do
-    owner = self()
-    tag = make_ref()
-    {guardian, monitor} = spawn_monitor(fn -> guardian_init(owner, tag, root) end)
-
-    receive do
-      {:guardian_ready, ^guardian, ^tag, port} -> {:ok, guardian, monitor, port, tag}
-      {:guardian_error, ^guardian, ^tag, reason} -> {:error, reason}
-      {:DOWN, ^monitor, :process, ^guardian, _} -> {:error, :root_lock_lost}
-    after
-      3_000 -> {:error, :root_lock_timeout}
-    end
-  end
-
-  defp guardian_init(owner, tag, root) do
-    Process.flag(:trap_exit, true)
-    monitor = Process.monitor(owner)
-
-    case System.find_executable("flock") do
-      nil ->
-        send(owner, {:guardian_error, self(), tag, :flock_required})
-
-      executable ->
-        port =
-          Port.open({:spawn_executable, String.to_charlist(executable)}, [
-            :binary,
-            :exit_status,
-            :use_stdio,
-            args:
-              Enum.map(
-                [
-                  "--nonblock",
-                  "--no-fork",
-                  lock_path(root),
-                  "sh",
-                  "-c",
-                  "echo locked && IFS= read -r release && test \"$release\" = release"
-                ],
-                &String.to_charlist/1
-              )
-          ])
-
-        activate_guardian(port, owner, monitor, tag)
-    end
-  end
-
-  defp activate_guardian(port, owner, monitor, tag) do
-    case await_lock(port, "", System.monotonic_time(:millisecond) + 2_000) do
-      :ok ->
-        send(owner, {:guardian_ready, self(), tag, port})
-        guardian_ready(owner, monitor, tag, port)
-
-      {:error, reason} ->
-        if Port.info(port), do: Port.close(port)
-        send(owner, {:guardian_error, self(), tag, reason})
-    end
-  end
-
-  defp await_lock(port, received, deadline) do
-    receive do
-      {^port, {:data, bytes}} ->
-        value = received <> bytes
-
-        cond do
-          value == "locked\n" -> :ok
-          String.starts_with?("locked\n", value) -> await_lock(port, value, deadline)
-          true -> {:error, :root_lock_failed}
-        end
-
-      {^port, {:exit_status, _}} ->
-        {:error, :root_in_use}
-
-      {:EXIT, ^port, _} ->
-        {:error, :root_in_use}
-    after
-      max(0, deadline - System.monotonic_time(:millisecond)) -> {:error, :root_lock_timeout}
-    end
-  end
-
-  defp guardian_ready(owner, monitor, tag, port) do
-    receive do
-      {:activate, ^owner, ^tag} ->
-        send(owner, {:guardian_active, self(), tag})
-        guardian_active(owner, monitor, tag, port)
-
-      {:cancel, ^owner, ^tag} ->
-        release_port(port)
-
-      {:DOWN, ^monitor, :process, ^owner, _} ->
-        release_port(port)
-
-      {^port, {:exit_status, _}} ->
-        :ok
-
-      {:EXIT, ^port, _} ->
-        :ok
-    after
-      3_000 -> release_port(port)
-    end
-  end
-
-  defp guardian_active(owner, monitor, tag, port) do
-    receive do
-      {:release, ^owner, ^tag} ->
-        :ok = release_port(port)
-        send(owner, {:root_released, self(), tag})
-
-      {:DOWN, ^monitor, :process, ^owner, _} ->
-        System.halt(1)
-
-      {^port, {:exit_status, _}} ->
-        System.halt(1)
-
-      {:EXIT, ^port, _} ->
-        System.halt(1)
-
-      _ ->
-        guardian_active(owner, monitor, tag, port)
-    end
-  end
-
-  defp release_port(port) do
-    Port.command(port, "release\n")
-
-    receive do
-      {^port, {:exit_status, 0}} -> :ok
-      {^port, {:exit_status, _}} -> System.halt(1)
-    after
-      1_000 -> System.halt(1)
-    end
-  end
 
   defp trusted?(state) do
     Process.alive?(state.guardian) and Port.info(state.port) != nil and

@@ -121,7 +121,8 @@ defmodule MedEx.Storage.File do
         offset: 0,
         chunk: 1,
         chunk_hash: hash,
-        chunk_stamp: nil,
+        chunk_identity: nil,
+        prior_close_unknown: false,
         preamble_bytes: byte_size(preamble),
         identity: identity,
         ownership: opts[:ownership],
@@ -157,11 +158,11 @@ defmodule MedEx.Storage.File do
         result
 
       %Transfer{handle: current, result: error} ->
-        close(current)
+        :ok = checked_open_cleanup(current)
         error
 
       error ->
-        close(state)
+        :ok = checked_open_cleanup(state)
         error
     end
   end
@@ -175,7 +176,7 @@ defmodule MedEx.Storage.File do
          :ok <- state.hook.(:before_chunk_directory_sync),
          :ok <- Objects.sync_directory(state.dir),
          :ok <- state.hook.(:after_chunk_directory_sync),
-         {:ok, stamp} <- physical_chunk_stamp(state, byte_size(bytes)) do
+         {:ok, stamp} <- native_chunk_stamp(state, byte_size(bytes)) do
       view = %{
         state.view
         | aggregate_journal_bytes: state.view.aggregate_journal_bytes + byte_size(bytes)
@@ -186,7 +187,7 @@ defmodule MedEx.Storage.File do
          state
          | offset: byte_size(bytes),
            view: view,
-           chunk_stamp: stamp,
+           chunk_identity: chunk_identity(stamp),
            chunk_hash: :crypto.hash_update(:crypto.hash_init(:sha256), bytes)
        }}
     else
@@ -579,38 +580,56 @@ defmodule MedEx.Storage.File do
   defp maybe_roll(s, false), do: {:ok, s}
 
   defp maybe_roll(s, true) do
-    sealed = chunk_info(s)
-    preamble = Journal.preamble(s.chunk + 1, s.identity, sealed)
-    path = Path.join(s.dir, Journal.chunk_name(s.chunk + 1))
+    with {:ok, sealed} <- boundary_chunk_info(s) do
+      preamble = Journal.preamble(s.chunk + 1, s.identity, sealed)
+      path = Path.join(s.dir, Journal.chunk_name(s.chunk + 1))
 
-    with :ok <- s.hook.(:before_chunk_create),
-         {:ok, fd} <- :file.open(path, [:raw, :binary, :write, :exclusive]) do
-      next = %{
-        s
-        | fd: fd,
-          chunk: s.chunk + 1,
-          offset: 0,
-          chunk_stamp: nil,
-          view: %{s.view | chunks: Map.put(s.view.chunks, {s.view.fence, s.chunk}, sealed)}
-      }
+      with :ok <- s.hook.(:before_chunk_create),
+           {:ok, fd} <- :file.open(path, [:raw, :binary, :write, :exclusive]) do
+        next = %{
+          s
+          | fd: fd,
+            chunk: s.chunk + 1,
+            offset: 0,
+            chunk_identity: nil,
+            view: %{s.view | chunks: Map.put(s.view.chunks, {s.view.fence, s.chunk}, sealed)}
+        }
 
-      install_roll(s, next, preamble)
+        install_roll(s, next, preamble)
+      else
+        {:error, reason} -> %Transfer{handle: s, result: {:error, {:unknown, reason}}}
+      end
     else
-      {:error, reason} -> %Transfer{handle: s, result: {:error, {:unknown, reason}}}
+      {:error, :chunk_changed} ->
+        %Transfer{handle: s, result: {:error, {:not_committed, :chunk_changed}}}
     end
   end
 
   defp install_roll(previous, next, preamble) do
     case write_preamble(next, preamble) do
       {:ok, written} ->
-        case :file.close(previous.fd) do
-          :ok -> {:ok, written}
-          {:error, reason} -> %Transfer{handle: written, result: {:error, {:unknown, reason}}}
+        case checked_fd_close(previous.fd) do
+          :ok ->
+            {:ok, written}
+
+          {:error, reason} ->
+            %Transfer{
+              handle: %{written | prior_close_unknown: true},
+              result: {:error, {:unknown, {:rollover_close, reason}}}
+            }
         end
 
       {:error, reason} ->
-        :file.close(next.fd)
-        %Transfer{handle: previous, result: {:error, reason}}
+        case checked_fd_close(next.fd) do
+          :ok ->
+            %Transfer{handle: previous, result: {:error, reason}}
+
+          {:error, close_reason} ->
+            %Transfer{
+              handle: %{previous | prior_close_unknown: true},
+              result: {:error, {:unknown, {:rollover_close, close_reason}}}
+            }
+        end
     end
   end
 
@@ -624,7 +643,7 @@ defmodule MedEx.Storage.File do
          :ok <- s.hook.(:before_journal_sync),
          :ok <- :file.sync(s.fd),
          :ok <- s.hook.(:after_journal_sync),
-         {:ok, stamp} <- physical_chunk_stamp(s, end_offset) do
+         {:ok, _stamp} <- native_chunk_stamp(s, end_offset) do
       view = %{
         view
         | generation: generation,
@@ -644,7 +663,6 @@ defmodule MedEx.Storage.File do
          s
          | view: view,
            offset: end_offset,
-           chunk_stamp: stamp,
            chunk_hash: :crypto.hash_update(s.chunk_hash, envelope)
        }, Records.receipt(view)}
     else
@@ -669,39 +687,106 @@ defmodule MedEx.Storage.File do
     %{view | boundaries: Map.put(view.boundaries, view.generation, boundary)}
   end
 
-  defp chunk_info(s) do
-    {stamp, change_stamp} = s.chunk_stamp
-
-    %{
-      ordinal: s.chunk,
-      size: s.offset,
-      generation: s.view.generation,
-      digest: s.view.digest,
-      sha256: Base.encode16(:crypto.hash_final(s.chunk_hash), case: :lower),
-      stamp: stamp,
-      change_stamp: change_stamp,
-      preamble_bytes: s.preamble_bytes
-    }
-  end
-
-  defp physical_chunk_stamp(s, expected_size) do
+  # Per-checkpoint checks are native only. Same-size payload mutation is
+  # detected at the next checked boundary, not by filesystem timestamps.
+  defp native_chunk_stamp(s, expected_size) do
     path = Path.join(s.dir, Journal.chunk_name(s.chunk))
 
     with {:ok, %{type: :regular, size: ^expected_size} = stat} <-
            File.lstat(path, time: :posix),
          {:ok, record} <- :file.read_file_info(s.fd, time: :posix),
-         true <- Objects.file_stamp(File.Stat.from_record(record)) == Objects.file_stamp(stat),
-         {:ok, change} <- Objects.change_stamp(path) do
-      {:ok, {Objects.file_stamp(stat), change}}
+         stamp = Objects.file_stamp(stat),
+         true <- Objects.file_stamp(File.Stat.from_record(record)) == stamp,
+         true <- is_nil(s.chunk_identity) or chunk_identity(stamp) == s.chunk_identity do
+      {:ok, stamp}
     else
       _ -> {:error, :chunk_changed}
     end
   end
 
+  defp chunk_identity(stamp),
+    do: Map.take(stamp, [:type, :major_device, :minor_device, :inode, :uid, :mode])
+
   defp unchanged_current_chunk(s) do
-    case physical_chunk_stamp(s, s.offset) do
-      {:ok, stamp} when stamp == s.chunk_stamp -> :ok
+    case native_chunk_stamp(s, s.offset) do
+      {:ok, _} -> :ok
       _ -> {:error, :chunk_changed}
+    end
+  end
+
+  defp boundary_chunk_info(s) do
+    path = Path.join(s.dir, Journal.chunk_name(s.chunk))
+    expected = :crypto.hash_final(s.chunk_hash)
+
+    with true <- s.offset in 1..16_777_216,
+         {:ok, ownership} <- root_ownership(s.dir, s.ownership.owner),
+         true <- ownership == s.ownership,
+         :ok <- current_offset(s),
+         {:ok, stamp} <- native_chunk_stamp(s, s.offset),
+         :ok <- verify_boundary_bytes(path, stamp, expected),
+         {:ok, ^stamp} <- native_chunk_stamp(s, s.offset),
+         {:ok, change_stamp} <- Objects.change_stamp(path),
+         {:ok, ^stamp} <- native_chunk_stamp(s, s.offset) do
+      {:ok,
+       %{
+         ordinal: s.chunk,
+         size: s.offset,
+         generation: s.view.generation,
+         digest: s.view.digest,
+         sha256: Base.encode16(expected, case: :lower),
+         stamp: stamp,
+         change_stamp: change_stamp,
+         preamble_bytes: s.preamble_bytes
+       }}
+    else
+      _ -> {:error, :chunk_changed}
+    end
+  end
+
+  defp verify_boundary_bytes(path, stamp, expected) do
+    with {:ok, fd} <- :file.open(path, [:raw, :binary, :read]) do
+      result =
+        try do
+          with {:ok, record} <- :file.read_file_info(fd, time: :posix),
+               true <- Objects.file_stamp(File.Stat.from_record(record)) == stamp,
+               {:ok, ^expected} <- hash_exact(fd, stamp.size, :crypto.hash_init(:sha256)),
+               {:ok, after_record} <- :file.read_file_info(fd, time: :posix),
+               true <- Objects.file_stamp(File.Stat.from_record(after_record)) == stamp do
+            :ok
+          else
+            _ -> {:error, :chunk_changed}
+          end
+        rescue
+          _ -> {:error, :chunk_changed}
+        catch
+          _, _ -> {:error, :chunk_changed}
+        end
+
+      case checked_fd_close(fd) do
+        :ok -> result
+        # A read FD is also an actual physical obligation; do not return
+        # a successful retirement while its close remains unproved.
+        {:error, _} -> System.halt(1)
+      end
+    end
+  end
+
+  defp hash_exact(fd, 0, hash) do
+    case :file.read(fd, 1) do
+      :eof -> {:ok, :crypto.hash_final(hash)}
+      _ -> {:error, :chunk_changed}
+    end
+  end
+
+  defp hash_exact(fd, remaining, hash) do
+    size = min(remaining, 65_536)
+
+    case :file.read(fd, size) do
+      {:ok, bytes} when byte_size(bytes) == size ->
+        hash_exact(fd, remaining - size, :crypto.hash_update(hash, bytes))
+
+      _ ->
+        {:error, :chunk_changed}
     end
   end
 
@@ -732,14 +817,57 @@ defmodule MedEx.Storage.File do
 
   @impl true
   def close(s) do
-    if :atomics.compare_exchange(s.retired, 1, 0, 1) == :ok do
-      try do
-        :file.close(s.fd)
-      after
-        release(s.dir)
-      end
-    else
-      :ok
+    # 0=open, 1=closing, 2=closed, 3=close_unknown. Repeated calls must
+    # never turn an earlier ambiguous close into a successful retirement.
+    case :atomics.compare_exchange(s.retired, 1, 0, 1) do
+      :ok ->
+        case checked_fd_close(s.fd) do
+          :ok when not s.prior_close_unknown ->
+            :atomics.put(s.retired, 1, 2)
+            release(s.dir)
+            :ok
+
+          _ ->
+            :atomics.put(s.retired, 1, 3)
+            {:error, :close_unknown}
+        end
+
+      2 ->
+        :ok
+
+      _ ->
+        {:error, :close_unknown}
+    end
+  end
+
+  defp checked_fd_close(fd) do
+    :file.close(fd)
+  rescue
+    _ -> {:error, :close_unknown}
+  catch
+    _, _ -> {:error, :close_unknown}
+  end
+
+  defp checked_open_cleanup(s) do
+    case close(s) do
+      :ok -> :ok
+      {:error, _} -> System.halt(1)
+    end
+  end
+
+  @doc false
+  def retire(s) do
+    proof = boundary_chunk_info(s)
+
+    case close(s) do
+      :ok ->
+        case proof do
+          {:ok, _} -> :ok
+          error -> error
+        end
+
+      error ->
+        error
     end
   end
 
@@ -884,15 +1012,15 @@ defmodule MedEx.Storage.File do
 
   @doc false
   def retire_with_prefix(s) do
-    with :ok <- ensure_current(s),
-         info = chunk_info(s),
-         true <- info.stamp.size == s.offset,
-         view = %{s.view | chunks: Map.put(s.view.chunks, {s.view.fence, s.chunk}, info)},
-         :ok <- close(s),
-         {:ok, prefix} <- recovered_value(s.dir, view, s.ownership, false, :confirmed) do
-      {:ok, prefix}
-    else
-      false -> {:error, {:unknown, :chunk_changed}}
+    proof =
+      with :ok <- ensure_current(s),
+           {:ok, info} <- boundary_chunk_info(s) do
+        view = %{s.view | chunks: Map.put(s.view.chunks, {s.view.fence, s.chunk}, info)}
+        recovered_value(s.dir, view, s.ownership, false, :confirmed)
+      end
+
+    case close(s) do
+      :ok -> proof
       error -> error
     end
   end
@@ -1113,10 +1241,16 @@ defmodule MedEx.Storage.File do
   defp sync_recovered(path) do
     with {:ok, %{type: :regular}} <- File.lstat(path),
          {:ok, fd} <- :file.open(path, [:raw, :read]) do
-      try do
-        :file.sync(fd)
-      after
-        :file.close(fd)
+      result =
+        try do
+          :file.sync(fd)
+        catch
+          _, _ -> {:error, :sync_unknown}
+        end
+
+      case checked_fd_close(fd) do
+        :ok -> result
+        error -> error
       end
     end
   end

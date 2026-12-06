@@ -216,12 +216,27 @@ defmodule MedEx.StreamWriter do
   def handle_call({_, :retire_with_prefix}, _, %{lifecycle: :live, storage: File} = s) do
     case safely(fn -> File.retire_with_prefix(s.adapter) end) do
       {:ok, prefix} -> {:stop, :normal, {:ok, prefix}, %{s | adapter: nil}}
+      {:error, :chunk_changed} = error -> {:stop, :normal, error, %{s | adapter: nil}}
       error -> {:stop, :normal, error, s}
     end
   end
 
   def handle_call({_, :retire_with_prefix}, _, s),
     do: {:reply, {:error, :not_live}, s}
+
+  def handle_call({_, :retire}, _, %{storage: File, adapter: adapter} = s)
+      when not is_nil(adapter) do
+    case safely(fn -> File.retire(adapter) end) do
+      :ok ->
+        {:stop, :normal, :ok, %{s | adapter: nil}}
+
+      {:error, :chunk_changed} ->
+        {:stop, :normal, {:error, :chunk_changed}, %{s | adapter: nil}}
+
+      _ ->
+        {:stop, :normal, {:error, {:unknown, :close_failed}}, s}
+    end
+  end
 
   def handle_call({_, :retire}, _, s) do
     case close_adapter(s) do
@@ -611,7 +626,7 @@ defmodule MedEx.StreamWriter do
          :ok <- Receipt.committed_successor(s.durable, receipt, s.cursor),
          %Usage{} = usage <- safely(fn -> adopted.storage.usage(adopted.adapter) end),
          true <- Usage.valid?(usage),
-         {:ok, next} <- close_adapter(adopted) do
+         {:ok, next} <- close_terminal_adapter(adopted) do
       {:reply, {:ok, closed},
        %{next | durable: receipt, closed: closed, usage: usage, lifecycle: :closed}}
     else
@@ -660,6 +675,15 @@ defmodule MedEx.StreamWriter do
         }
     }
 
+  defp close_terminal_adapter(%{storage: File} = s) do
+    case safely(fn -> File.retire(s.adapter) end) do
+      :ok -> {:ok, %{s | adapter: nil}}
+      _ -> {:error, s}
+    end
+  end
+
+  defp close_terminal_adapter(s), do: close_adapter(s)
+
   defp close_adapter(%{adapter: nil} = s), do: {:ok, s}
 
   defp close_adapter(s) do
@@ -680,6 +704,14 @@ defmodule MedEx.StreamWriter do
   def handle_info(_, s), do: {:noreply, s}
   @impl true
   def terminate(_, %{adapter: nil}), do: :ok
+
+  def terminate(_, %{storage: File} = s) do
+    case safely(fn -> File.close(s.adapter) end) do
+      :ok -> :ok
+      _ -> System.halt(1)
+    end
+  end
+
   def terminate(_, s), do: safely(fn -> s.storage.close(s.adapter) end)
 
   defp safely(operation) do
