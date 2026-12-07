@@ -2,6 +2,8 @@
 
 ## [0.7.1] - 2026-12-06
 
+- Preserve descriptor I/O failures during bounded regular-file reads, without
+  weakening missing-file, size or identity rejection.
 - Exercise root-lock link, removal and directory sync failure barriers.
 - Check root-lock staging removal and parent-directory synchronization; preserve
   uncertain staging evidence and never unlink the published lock inode.

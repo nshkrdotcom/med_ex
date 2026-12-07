@@ -120,6 +120,23 @@ defmodule MedEx.BoundedRegularFileTest do
              end)
   end
 
+  test "descriptor I/O refusal is not a file identity contradiction", %{dir: dir} do
+    path = Path.join(dir, "target.bin")
+    Elixir.File.write!(path, "abcde")
+
+    for point <- [:before_fstat_before, :before_read, :before_final_lstat] do
+      assert {:error, {:read_failed, :eio}} =
+               Objects.read_bounded_regular_file(path, 16, fn
+                 ^point -> {:error, :eio}
+                 _ -> :ok
+               end)
+
+      assert {:ok, "abcde", _} = File.read_bounded_regular_file(path, 16)
+    end
+
+    assert {:error, :invalid_regular_file} = File.read_bounded_regular_file(path, 4)
+  end
+
   test "storage accepts native binary path names on Linux", %{dir: root} do
     dir = Path.join(root, <<"dir", 255>>)
     path = Path.join(dir, <<"file", 255>>)

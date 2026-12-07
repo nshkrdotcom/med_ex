@@ -241,7 +241,7 @@ defmodule MedEx.Storage.Objects do
       when is_binary(path) and is_integer(max_bytes) and max_bytes > 0 and is_function(hook, 1) do
     with {:ok, stamp} <- regular_file_stamp(path, max_bytes),
          :ok <- hook.(:after_initial_lstat),
-         {:ok, fd} <- open_regular_file(path) do
+         {:ok, fd} <- :file.open(path, [:raw, :binary, :read]) do
       try do
         with :ok <- hook.(:before_fstat_before),
              {:ok, before_record} <- :file.read_file_info(fd, time: :posix),
@@ -256,23 +256,20 @@ defmodule MedEx.Storage.Objects do
              {:ok, ^stamp} <- regular_file_stamp(path, max_bytes) do
           {:ok, bytes, stamp}
         else
-          {:error, {:read_failed, _} = reason} -> {:error, reason}
+          {:error, :invalid_regular_file} = error -> error
+          {:error, {:read_failed, _}} = error -> error
+          {:error, reason} -> {:error, {:read_failed, reason}}
           _ -> {:error, :invalid_regular_file}
         end
       after
         require_read_close(fd)
       end
     else
-      {:error, {:read_failed, _}} = error -> error
-      _ -> {:error, :invalid_regular_file}
-    end
-  end
-
-  defp open_regular_file(path) do
-    case :file.open(path, [:raw, :binary, :read]) do
-      {:ok, _} = ok -> ok
       {:error, :enoent} -> {:error, :invalid_regular_file}
+      {:error, :invalid_regular_file} = error -> error
+      {:error, {:read_failed, _}} = error -> error
       {:error, reason} -> {:error, {:read_failed, reason}}
+      _ -> {:error, :invalid_regular_file}
     end
   end
 
