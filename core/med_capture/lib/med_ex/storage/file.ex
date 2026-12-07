@@ -1490,7 +1490,8 @@ defmodule MedEx.Storage.File do
       end
     else
       false -> {:error, :unsupported_storage_layout}
-      error -> error
+      {:error, :enoent} = error -> error
+      {:error, reason} -> {:error, {:read_failed, reason}}
     end
   end
 
@@ -2056,7 +2057,7 @@ defmodule MedEx.Storage.File do
   read, post-read `fstat`, and final pathname `lstat`.
   """
   @spec read_bounded_regular_file(binary(), pos_integer()) ::
-          {:ok, binary(), map()} | {:error, :invalid_regular_file}
+          {:ok, binary(), map()} | {:error, :invalid_regular_file | {:read_failed, term()}}
   def read_bounded_regular_file(path, max_bytes)
       when is_binary(path) and is_integer(max_bytes) and max_bytes > 0,
       do: Objects.read_bounded_regular_file(path, max_bytes)

@@ -148,6 +148,7 @@ defmodule MedEx.Storage.Objects do
       :ok
     else
       {:error, :immutable_conflict} = error -> error
+      {:error, {:read_failed, _}} = error -> error
       {:error, reason} -> {:error, {:unknown, reason}}
     end
   end
@@ -159,6 +160,8 @@ defmodule MedEx.Storage.Objects do
          {:ok, fd} <- :file.open(path, [:raw, :binary, :read]) do
       checked_close(fd, fn -> verify_existing_fd(fd, path, bytes, size, stamp) end)
     else
+      {:error, {:read_failed, _}} = error -> error
+      {:error, reason} when reason != :invalid_regular_file -> {:error, {:read_failed, reason}}
       _ -> {:error, :immutable_conflict}
     end
   end
@@ -238,7 +241,7 @@ defmodule MedEx.Storage.Objects do
       when is_binary(path) and is_integer(max_bytes) and max_bytes > 0 and is_function(hook, 1) do
     with {:ok, stamp} <- regular_file_stamp(path, max_bytes),
          :ok <- hook.(:after_initial_lstat),
-         {:ok, fd} <- :file.open(path, [:raw, :binary, :read]) do
+         {:ok, fd} <- open_regular_file(path) do
       try do
         with :ok <- hook.(:before_fstat_before),
              {:ok, before_record} <- :file.read_file_info(fd, time: :posix),
@@ -253,13 +256,23 @@ defmodule MedEx.Storage.Objects do
              {:ok, ^stamp} <- regular_file_stamp(path, max_bytes) do
           {:ok, bytes, stamp}
         else
+          {:error, {:read_failed, _} = reason} -> {:error, reason}
           _ -> {:error, :invalid_regular_file}
         end
       after
         require_read_close(fd)
       end
     else
+      {:error, {:read_failed, _}} = error -> error
       _ -> {:error, :invalid_regular_file}
+    end
+  end
+
+  defp open_regular_file(path) do
+    case :file.open(path, [:raw, :binary, :read]) do
+      {:ok, _} = ok -> ok
+      {:error, :enoent} -> {:error, :invalid_regular_file}
+      {:error, reason} -> {:error, {:read_failed, reason}}
     end
   end
 
@@ -301,11 +314,15 @@ defmodule MedEx.Storage.Objects do
 
   def regular_file_stamp(path, max_bytes)
       when is_binary(path) and is_integer(max_bytes) and max_bytes > 0 do
-    with {:ok, %{type: :regular, size: size} = stat} <- File.lstat(path, time: :posix),
-         true <- size in 1..max_bytes do
-      {:ok, file_stamp(stat)}
-    else
-      _ -> {:error, :invalid_regular_file}
+    case File.lstat(path, time: :posix) do
+      {:ok, %{type: :regular, size: size} = stat} when size in 1..max_bytes//1 ->
+        {:ok, file_stamp(stat)}
+
+      {:error, reason} when reason != :enoent ->
+        {:error, {:read_failed, reason}}
+
+      _ ->
+        {:error, :invalid_regular_file}
     end
   end
 

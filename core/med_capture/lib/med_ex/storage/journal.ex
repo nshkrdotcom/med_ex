@@ -93,7 +93,9 @@ defmodule MedEx.Storage.Journal do
       end
     else
       false -> {:error, :invalid_chunk_file}
-      {:error, _} = error -> error
+      {:error, :change_stamp_unavailable} = error -> error
+      {:error, :enoent} -> {:error, :missing_chunk}
+      {:error, reason} -> {:error, {:read_failed, reason}}
       _ -> {:error, :invalid_chunk_file}
     end
   end
@@ -483,7 +485,13 @@ defmodule MedEx.Storage.Journal do
   end
 
   defp read(_, _, left) when left <= 0, do: :eof
-  defp read(fd, wanted, left), do: :file.read(fd, min(wanted, left))
+
+  defp read(fd, wanted, left) do
+    case :file.read(fd, min(wanted, left)) do
+      {:error, reason} -> {:error, {:read_failed, reason}}
+      result -> result
+    end
+  end
 
   defp magic_prefix?(bytes, magic) do
     count = min(byte_size(bytes), byte_size(magic))

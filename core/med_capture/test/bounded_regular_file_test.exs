@@ -39,6 +39,15 @@ defmodule MedEx.BoundedRegularFileTest do
 
     assert {:error, :invalid_regular_file} = File.read_bounded_regular_file(exact, 0)
     assert {:error, :invalid_regular_file} = File.read_bounded_regular_file(:bad, 5)
+
+    unreadable = Path.join(dir, "unreadable.bin")
+    Elixir.File.write!(unreadable, "12345")
+    Elixir.File.chmod!(unreadable, 0o000)
+    on_exit(fn -> Elixir.File.chmod(unreadable, 0o600) end)
+
+    if match?({:ok, %{uid: uid}} when uid != 0, Elixir.File.stat("/proc/self")) do
+      assert {:error, {:read_failed, :eacces}} = File.read_bounded_regular_file(unreadable, 5)
+    end
   end
 
   test "rejects replacement before open, replacement after read, replacement followed by restoration, growth and truncation",
