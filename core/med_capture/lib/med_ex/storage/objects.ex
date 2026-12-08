@@ -295,12 +295,20 @@ defmodule MedEx.Storage.Objects do
              {:ok, ^stamp} <- regular_file_stamp(path, max_bytes) do
           {:ok, bytes}
         else
+          {:error, :invalid_regular_file} -> {:error, :invalid_chunk_payload}
+          {:error, {:read_failed, _}} = error -> error
+          {:error, reason} -> {:error, {:read_failed, reason}}
           _ -> {:error, :invalid_chunk_payload}
         end
       after
         require_read_close(fd)
       end
     else
+      {:error, reason} when reason in [:enoent, :invalid_regular_file] ->
+        {:error, :invalid_chunk_payload}
+
+      {:error, {:read_failed, _}} = error -> error
+      {:error, reason} -> {:error, {:read_failed, reason}}
       _ -> {:error, :invalid_chunk_payload}
     end
   end

@@ -11,6 +11,15 @@ defmodule MedEx.StorageConformanceTest do
     fixture
   end
 
+  test "bounded object range retains native path traversal failure", f do
+    path = Path.join(f.dir, "not-a-directory")
+    File.mkdir_p!(f.dir)
+    File.write!(path, "data")
+
+    assert {:error, {:read_failed, :enotdir}} =
+             MedEx.Storage.Objects.read_range(Path.join(path, "child"), 0, 1, 8)
+  end
+
   defp sealed(fixture) do
     {:ok, writer} = F.start(fixture)
     {:ok, _} = StreamWriter.push(writer, "f1", F.frame(0), 1000)
