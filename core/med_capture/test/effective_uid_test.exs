@@ -42,7 +42,8 @@ defmodule MedEx.Storage.EffectiveUIDTest do
           "Uid:\t0\t-1\t2\t3\n",
           "Uid:\t0\t4294967296\t2\t3\n",
           "Uid:\t0\t1\t2\t3\nUid:\t0\t1\t2\t3\n",
-          "Name:\tbeam\n"
+          "Name:\tbeam\n",
+          "Uid:\t0\t1\t2\t3\n" <> String.duplicate(" ", 65_536)
         ] do
       assert {:error, :invalid_effective_uid} = EffectiveUID.parse_status(bad)
 

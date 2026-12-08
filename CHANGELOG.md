@@ -2,6 +2,8 @@
 
 ## [0.7.1] - 2026-12-06
 
+- Bound procfs effective UID inspection before parsing and check descriptor retirement.
+
 - Preserve native I/O refusal for bounded object-range reads.
 
 - Preserve typed boundary-read failures through checked writer retirement; refuse

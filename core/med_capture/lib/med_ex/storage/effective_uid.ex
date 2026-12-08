@@ -6,6 +6,7 @@ defmodule MedEx.Storage.EffectiveUID do
   """
   @timeout 1_000
   @output_limit 32
+  @status_limit 65_536
   @id_paths ["/usr/bin/id", "/bin/id", "/usr/lib/cargo/bin/coreutils/id"]
   @uid_line ~r/\AUid:[\t ]+([0-9]+)[\t ]+([0-9]+)[\t ]+([0-9]+)[\t ]+([0-9]+)[\t ]*\z/
 
@@ -13,7 +14,28 @@ defmodule MedEx.Storage.EffectiveUID do
   # application environment, a process dictionary or a VM-global registry.
   @spec resolve() :: {:ok, 0..0xFFFFFFFF} | {:error, atom()}
   def resolve do
-    resolve(:os.type(), fn -> File.read("/proc/self/status") end)
+    resolve(:os.type(), &read_status/0)
+  end
+
+  defp read_status do
+    with {:ok, fd} <- :file.open(~c"/proc/self/status", [:read, :raw, :binary]) do
+      try do
+        read_status(fd, <<>>)
+      after
+        # Failure to retire the actual identity descriptor is not fallback authority.
+        if :file.close(fd) != :ok, do: System.halt(1)
+      end
+    end
+  end
+
+  defp read_status(_fd, bytes) when byte_size(bytes) > @status_limit, do: {:ok, bytes}
+
+  defp read_status(fd, bytes) do
+    case :file.read(fd, @status_limit + 1 - byte_size(bytes)) do
+      {:ok, next} -> read_status(fd, bytes <> next)
+      :eof -> {:ok, bytes}
+      {:error, _} = error -> error
+    end
   end
 
   @doc false
@@ -31,7 +53,7 @@ defmodule MedEx.Storage.EffectiveUID do
   def resolve(_, _, _), do: {:error, :unsupported_identity_platform}
 
   @doc false
-  def parse_status(status) when is_binary(status) and byte_size(status) <= 65_536 do
+  def parse_status(status) when is_binary(status) and byte_size(status) <= @status_limit do
     with [line] <- status |> String.split("\n") |> Enum.filter(&String.starts_with?(&1, "Uid:")),
          [_, real, effective, saved, filesystem] <-
            Regex.run(@uid_line, line),
