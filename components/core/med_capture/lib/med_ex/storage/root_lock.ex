@@ -10,18 +10,19 @@ defmodule MedEx.Storage.RootLock do
 
   @doc "Create the lock inode once, durably, and return its checked identity."
   def ensure_file(path, uid) when is_binary(path) and is_integer(uid) do
-    with :ok <- ensure_inode(path),
-         {:ok, identity} <- file_identity(path, uid),
-         :ok <- Objects.sync_directory(Path.dirname(path)) do
-      {:ok, identity}
-    end
-  end
-
-  defp ensure_inode(path) do
     case File.lstat(path) do
-      {:ok, _} -> :ok
-      {:error, :enoent} -> create_inode(path)
-      error -> error
+      {:ok, _} ->
+        # A concurrent publisher may not yet have synced the final name.
+        with {:ok, identity} <- file_identity(path, uid),
+             :ok <- Objects.sync_directory(Path.dirname(path)) do
+          {:ok, identity}
+        end
+
+      {:error, :enoent} ->
+        with :ok <- create_inode(path), do: file_identity(path, uid)
+
+      error ->
+        error
     end
   end
 
@@ -46,20 +47,35 @@ defmodule MedEx.Storage.RootLock do
   end
 
   defp link_inode(tmp, path, :ok) do
-    result =
-      case File.ln(tmp, path) do
-        :ok -> :ok
-        {:error, :eexist} -> :ok
-        error -> error
-      end
+    case File.ln(tmp, path) do
+      :ok ->
+        # Establish publication before removing our staging name. A failed
+        # barrier leaves the staging name available for stopped inspection.
+        with :ok <- Objects.sync_directory(Path.dirname(path)), do: remove_stage(tmp)
 
-    _ = File.rm(tmp)
-    result
+      {:error, :eexist} ->
+        # Another initializer won. Do not touch its final inode.
+        remove_stage(tmp)
+
+      error ->
+        # Do not discard the only staging evidence of uncertain publication.
+        error
+    end
   end
 
   defp link_inode(tmp, _path, error) do
-    _ = File.rm(tmp)
-    error
+    # No publication was attempted. Only the staging name created by this
+    # invocation is eligible for cleanup.
+    case remove_stage(tmp) do
+      :ok -> error
+      cleanup_error -> cleanup_error
+    end
+  end
+
+  defp remove_stage(tmp) do
+    with :ok <- File.rm(tmp) do
+      Objects.sync_directory(Path.dirname(tmp))
+    end
   end
 
   @doc "Return the exact private regular lock inode; never follow a link."

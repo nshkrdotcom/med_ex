@@ -293,10 +293,13 @@ defmodule MedEx.Storage.File do
   end
 
   defp prepare_before_deadline(dir, opts, timeout, deadline) do
+    prepare = fn -> prepare_under_scope(dir, opts, deadline) end
+
     with :ok <- before_preparation_deadline(deadline) do
-      bounded([timeout: timeout, _mode: :effect], fn ->
-        prepare_under_scope(dir, opts, deadline)
-      end)
+      case bounded([timeout: timeout, _mode: :effect], prepare) do
+        {:error, {:unknown, :timeout}} -> {:error, {:retired_unknown, :timeout}}
+        result -> result
+      end
     end
   end
 
@@ -330,7 +333,8 @@ defmodule MedEx.Storage.File do
 
   defp prepare_successor_locked(dir, opts, ownership, limits) do
     with :ok <- create_dir(dir),
-         {:ok, []} <- File.ls(dir),
+         {:ok, entries} <- File.ls(dir),
+         :ok <- if(entries == [], do: :ok, else: {:error, :attempt_exists}),
          {:ok, view, imported} <-
            prepare_import(
              dir,
@@ -366,8 +370,8 @@ defmodule MedEx.Storage.File do
 
       {:ok, %{prior | provenance: Map.put(prior.provenance, :prepared_successor, prepared)}}
     else
-      {:ok, _} -> {:error, :attempt_exists}
-      error -> error
+      {:ok, _} -> {:error, {:retired_unknown, :root_ownership_lost}}
+      {:error, reason} -> {:error, {:retired_unknown, reason}}
     end
   end
 
@@ -749,6 +753,7 @@ defmodule MedEx.Storage.File do
          true <- is_nil(s.chunk_identity) or chunk_identity(stamp) == s.chunk_identity do
       {:ok, stamp}
     else
+      {:error, reason} -> {:error, {:read_failed, reason}}
       _ -> {:error, :chunk_changed}
     end
   end
@@ -759,7 +764,7 @@ defmodule MedEx.Storage.File do
   defp unchanged_current_chunk(s) do
     case native_chunk_stamp(s, s.offset) do
       {:ok, _} -> :ok
-      _ -> {:error, :chunk_changed}
+      error -> error
     end
   end
 
@@ -788,6 +793,9 @@ defmodule MedEx.Storage.File do
          preamble_bytes: s.preamble_bytes
        }}
     else
+      {:error, :chunk_changed} = error -> error
+      {:error, {:read_failed, _}} = error -> error
+      {:error, reason} -> {:error, {:read_failed, reason}}
       _ -> {:error, :chunk_changed}
     end
   end
@@ -803,12 +811,15 @@ defmodule MedEx.Storage.File do
                true <- Objects.file_stamp(File.Stat.from_record(after_record)) == stamp do
             :ok
           else
+            {:error, :chunk_changed} = error -> error
+            {:error, {:read_failed, _}} = error -> error
+            {:error, reason} -> {:error, {:read_failed, reason}}
             _ -> {:error, :chunk_changed}
           end
         rescue
-          _ -> {:error, :chunk_changed}
+          _ -> {:error, {:read_failed, :boundary_read_exception}}
         catch
-          _, _ -> {:error, :chunk_changed}
+          _, _ -> {:error, {:read_failed, :boundary_read_exception}}
         end
 
       case checked_fd_close(fd) do
@@ -823,6 +834,7 @@ defmodule MedEx.Storage.File do
   defp hash_exact(fd, 0, hash) do
     case :file.read(fd, 1) do
       :eof -> {:ok, :crypto.hash_final(hash)}
+      {:error, reason} -> {:error, {:read_failed, reason}}
       _ -> {:error, :chunk_changed}
     end
   end
@@ -833,6 +845,9 @@ defmodule MedEx.Storage.File do
     case :file.read(fd, size) do
       {:ok, bytes} when byte_size(bytes) == size ->
         hash_exact(fd, remaining - size, :crypto.hash_update(hash, bytes))
+
+      {:error, reason} ->
+        {:error, {:read_failed, reason}}
 
       _ ->
         {:error, :chunk_changed}
@@ -925,7 +940,8 @@ defmodule MedEx.Storage.File do
       :ok ->
         case proof do
           {:ok, _} -> :ok
-          error -> error
+          {:error, :chunk_changed} = error -> error
+          {:error, reason} -> {:error, {:retired_unknown, reason}}
         end
 
       error ->
@@ -1084,8 +1100,15 @@ defmodule MedEx.Storage.File do
     outcome = if match?({:ok, _}, proof), do: :completed, else: :retired_unknown
 
     case close(s, outcome) do
-      :ok -> proof
-      error -> error
+      :ok ->
+        case proof do
+          {:ok, _} -> proof
+          {:error, :chunk_changed} = error -> error
+          {:error, reason} -> {:error, {:retired_unknown, reason}}
+        end
+
+      error ->
+        error
     end
   end
 
@@ -1474,7 +1497,11 @@ defmodule MedEx.Storage.File do
 
   defp chunk_names(dir) do
     with {:ok, names} <- File.ls(dir),
-         true <- length(names) <= RecordingLimits.maximum().generations + 3,
+         :ok <-
+           if(length(names) <= RecordingLimits.maximum().generations + 3,
+             do: :ok,
+             else: {:error, :artifact_inventory_capacity}
+           ),
          true <- Enum.all?(names, &current_name?/1) do
       chunks = Enum.filter(names, &Regex.match?(~r/\A[0-9]{8}\.mec4\z/, &1)) |> Enum.sort()
 
@@ -1490,7 +1517,8 @@ defmodule MedEx.Storage.File do
       end
     else
       false -> {:error, :unsupported_storage_layout}
-      error -> error
+      {:error, reason} when reason in [:enoent, :artifact_inventory_capacity] -> {:error, reason}
+      {:error, reason} -> {:error, {:read_failed, reason}}
     end
   end
 
@@ -1753,7 +1781,8 @@ defmodule MedEx.Storage.File do
          path = Path.join(dir, digest <> ".index.mej1"),
          {:ok, bytes, stamp} <- read_index_bytes(path, max_bytes),
          true <- Serialization.sha256(bytes) == digest,
-         {:ok, map} <- CanonicalJSON.decode(bytes, CanonicalJSON.limits(max_bytes, 64_000_000)),
+         {:ok, map} <-
+           CanonicalJSON.decode_evidence(bytes, CanonicalJSON.limits(max_bytes, 64_000_000)),
          {:ok, index} <- Serialization.stream_index(map),
          true <- Serialization.bytes(index) == bytes,
          :ok <- index_identity(index, expected) do
@@ -1772,6 +1801,7 @@ defmodule MedEx.Storage.File do
          }
        }}
     else
+      {:error, :mej1_capacity} -> {:error, {:read_failed, :mej1_capacity}}
       false -> {:error, :unverified_index}
       error -> error
     end
@@ -1855,6 +1885,8 @@ defmodule MedEx.Storage.File do
          {:ok, ^ownership} <- root_ownership(dir, owner) do
       :ok
     else
+      {:error, {:read_failed, _}} = error -> error
+      {:error, :artifact_inventory_capacity} = error -> error
       _ -> {:error, :unverified_sealed_layout}
     end
   end
@@ -1862,13 +1894,31 @@ defmodule MedEx.Storage.File do
   defp sealed_index_namespace(dir, verified) do
     name = verified.index_digest <> ".index.mej1"
 
-    with {:ok, names} <- File.ls(dir),
-         true <- Enum.all?(names, &sealed_entry?(dir, &1, name)),
+    with {:ok, names} <- sealed_names(dir),
+         :ok <- verify_sealed_entries(dir, names, name),
          {:ok, stamp} <- index_stamp(Path.join(dir, name), @maximum_index_bytes),
          true <- stamp == verified.provenance.index_stamp do
       :ok
     else
+      {:error, {:read_failed, _}} = error -> error
       _ -> {:error, :unverified_sealed_layout}
+    end
+  end
+
+  defp verify_sealed_entries(dir, names, name) do
+    Enum.reduce_while(names, :ok, fn entry, :ok ->
+      case sealed_entry?(dir, entry, name) do
+        true -> {:cont, :ok}
+        false -> {:halt, {:error, :unverified_sealed_layout}}
+        {:error, _} = error -> {:halt, error}
+      end
+    end)
+  end
+
+  defp sealed_names(dir) do
+    case File.ls(dir) do
+      {:ok, names} -> {:ok, names}
+      {:error, reason} -> {:error, {:read_failed, reason}}
     end
   end
 
@@ -1881,6 +1931,9 @@ defmodule MedEx.Storage.File do
           Regex.match?(~r/\A\.[A-Za-z0-9_-]+\.part\z/, entry) -> size <= @maximum_index_bytes
           true -> false
         end
+
+      {:error, reason} ->
+        {:error, {:read_failed, reason}}
 
       _ ->
         false
@@ -1909,6 +1962,7 @@ defmodule MedEx.Storage.File do
              true <- layout_link?(chunk.previous, prior, prior_generation, generation) do
           {:cont, {:ok, Map.put(chunks, ordinal, chunk), chunk, chunk.previous.generation}}
         else
+          {:error, {:read_failed, _}} = error -> {:halt, error}
           _ -> {:halt, {:error, :unverified_sealed_layout}}
         end
       end)
@@ -2056,7 +2110,7 @@ defmodule MedEx.Storage.File do
   read, post-read `fstat`, and final pathname `lstat`.
   """
   @spec read_bounded_regular_file(binary(), pos_integer()) ::
-          {:ok, binary(), map()} | {:error, :invalid_regular_file}
+          {:ok, binary(), map()} | {:error, :invalid_regular_file | {:read_failed, term()}}
   def read_bounded_regular_file(path, max_bytes)
       when is_binary(path) and is_integer(max_bytes) and max_bytes > 0,
       do: Objects.read_bounded_regular_file(path, max_bytes)
@@ -2064,21 +2118,26 @@ defmodule MedEx.Storage.File do
   def read_bounded_regular_file(_, _), do: {:error, :invalid_regular_file}
 
   defp read_index_bytes(path, max_bytes) do
-    with {:ok, before} <- Objects.change_stamp(path),
-         {:ok, bytes, native} <- Objects.read_bounded_regular_file(path, max_bytes),
+    with {:ok, %{native: native, change: before}} <- index_stamp(path, max_bytes),
+         {:ok, bytes, ^native} <- Objects.read_bounded_regular_file(path, max_bytes),
          {:ok, ^before} <- Objects.change_stamp(path) do
       {:ok, bytes, %{native: native, change: before}}
     else
+      {:error, :invalid_regular_file} -> {:error, :invalid_index_file}
+      {:error, _} = error -> error
       _ -> {:error, :invalid_index_file}
     end
   end
 
   defp index_stamp(path, max_bytes) do
-    with {:ok, native} <- Objects.regular_file_stamp(path, max_bytes),
+    with {:ok, native} <- Objects.regular_file_stamp(path, @maximum_index_bytes),
+         true <- native.size <= max_bytes,
          {:ok, change} <- Objects.change_stamp(path) do
       {:ok, %{native: native, change: change}}
     else
-      _ -> {:error, :invalid_index_file}
+      false -> {:error, {:read_failed, :index_capacity}}
+      {:error, :invalid_regular_file} -> {:error, :invalid_index_file}
+      {:error, _} = error -> error
     end
   end
 
@@ -2101,6 +2160,7 @@ defmodule MedEx.Storage.File do
       :ok
     else
       {:error, :chunk_changed} = error -> error
+      {:error, {:read_failed, _}} = error -> error
       _ -> {:error, :ownership_lost_or_sealed}
     end
   end

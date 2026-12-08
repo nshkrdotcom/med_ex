@@ -44,7 +44,9 @@ defmodule MedEx.CanonicalJSONTest do
           max_array_entries: 1,
           max_nodes: 6
         ] do
-      assert {:error, :invalid_mej1} = CanonicalJSON.decode(bytes, Map.put(limits, key, smaller))
+      reduced = Map.put(limits, key, smaller)
+      assert {:error, :invalid_mej1} = CanonicalJSON.decode(bytes, reduced)
+      assert {:error, :mej1_capacity} = CanonicalJSON.decode_evidence(bytes, reduced)
     end
   end
 
@@ -71,6 +73,7 @@ defmodule MedEx.CanonicalJSONTest do
           "[  ]"
         ] do
       assert {:error, :invalid_mej1} = CanonicalJSON.decode(bytes, limits)
+      assert {:error, :invalid_mej1} = CanonicalJSON.decode_evidence(bytes, limits)
     end
   end
 end

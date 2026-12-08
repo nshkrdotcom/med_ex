@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.7.1] - 2026-12-06
+
+- Bound procfs effective UID inspection before parsing and check descriptor retirement.
+
+- Preserve native I/O refusal for bounded object-range reads.
+
+- Preserve typed boundary-read failures through checked writer retirement; refuse
+  an open submission after its admission cutoff.
+- Distinguish checked successor-preparation retirement from unresolved effects;
+  expose bounded MEJ1 evidence inspection capacity separately from invalid bytes.
+- Preserve descriptor I/O failures during bounded regular-file reads, without
+  weakening missing-file, size or identity rejection.
+- Exercise checked retirement after chunk damage without claiming a valid
+  prefix or treating a retired scope as an open descriptor.
+- Add Linux descriptor-inventory assertions to rollover and retirement tests.
+- Exercise root-lock link, removal and directory sync failure barriers.
+- Check root-lock staging removal and parent-directory synchronization; preserve
+  uncertain staging evidence and never unlink the published lock inode.
+- Add lock publication concurrency and independent staging-file regressions.
+- Qualification of this candidate is pending; prior results do not qualify it.
+
 ## [0.7.0] - 2026-12-05
 
 - Require explicit canonical JSON resource limits (`CanonicalJSON.decode/2`) and

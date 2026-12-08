@@ -93,7 +93,9 @@ defmodule MedEx.Storage.Journal do
       end
     else
       false -> {:error, :invalid_chunk_file}
-      {:error, _} = error -> error
+      {:error, :change_stamp_unavailable} = error -> error
+      {:error, :enoent} -> {:error, :missing_chunk}
+      {:error, reason} -> {:error, {:read_failed, reason}}
       _ -> {:error, :invalid_chunk_file}
     end
   end
@@ -200,15 +202,17 @@ defmodule MedEx.Storage.Journal do
   # Narrow sealed-readiness reader: preamble, optional first identity and final
   # terminal anchor, and last trailer. It never replays or returns a receipt.
   def layout_chunk(path, ordinal, identity, first_record, terminal) do
-    with {:ok, %{type: :regular, size: size} = stat} <- File.lstat(path, time: :posix),
+    with {:ok, %{type: :regular, size: size} = stat} <-
+           layout_read(File.lstat(path, time: :posix)),
          true <- size in 1..@max_chunk,
-         {:ok, fd} <- :file.open(path, [:raw, :binary, :read]) do
+         {:ok, fd} <- layout_read(:file.open(path, [:raw, :binary, :read])) do
       try do
         stamp = Objects.file_stamp(stat)
 
-        with {:ok, record} <- :file.read_file_info(fd, time: :posix),
+        with {:ok, record} <- layout_read(:file.read_file_info(fd, time: :posix)),
              true <- Objects.file_stamp(File.Stat.from_record(record)) == stamp,
-             {:ok, <<header::binary-size(96), check::binary-size(32)>>} <- :file.read(fd, 128),
+             {:ok, <<header::binary-size(96), check::binary-size(32)>>} <-
+               layout_read(:file.read(fd, 128)),
              {:ok, ^ordinal, previous, length} <- preamble_header(header, check),
              {:ok, _, bytes} <- read_preamble_body(fd, header, check, identity, length, size),
              preamble_size = byte_size(bytes),
@@ -225,10 +229,10 @@ defmodule MedEx.Storage.Journal do
                  identity_digest,
                  size
                ),
-             {:ok, <<trailer::binary-size(32)>>} <- :file.pread(fd, size - 32, 32),
-             {:ok, after_record} <- :file.read_file_info(fd, time: :posix),
+             {:ok, <<trailer::binary-size(32)>>} <- layout_read(:file.pread(fd, size - 32, 32)),
+             {:ok, after_record} <- layout_read(:file.read_file_info(fd, time: :posix)),
              true <- Objects.file_stamp(File.Stat.from_record(after_record)) == stamp,
-             {:ok, after_stat} <- File.lstat(path, time: :posix),
+             {:ok, after_stat} <- layout_read(File.lstat(path, time: :posix)),
              true <- Objects.file_stamp(after_stat) == stamp do
           {:ok,
            %{
@@ -240,12 +244,14 @@ defmodule MedEx.Storage.Journal do
              record_end: terminal_start
            }}
         else
+          {:error, {:read_failed, _}} = error -> error
           _ -> {:error, :sealed_layout_changed}
         end
       after
         require_read_close(fd)
       end
     else
+      {:error, {:read_failed, _}} = error -> error
       _ -> {:error, :sealed_layout_changed}
     end
   end
@@ -260,6 +266,7 @@ defmodule MedEx.Storage.Journal do
          true <- previous == @zero do
       {:ok, start + length, digest}
     else
+      {:error, {:read_failed, _}} = error -> error
       _ -> {:error, :sealed_layout_changed}
     end
   end
@@ -298,6 +305,7 @@ defmodule MedEx.Storage.Journal do
            ) do
       {:ok, start}
     else
+      {:error, {:read_failed, _}} = error -> error
       _ -> {:error, :sealed_layout_changed}
     end
   end
@@ -308,15 +316,20 @@ defmodule MedEx.Storage.Journal do
 
     with {:ok,
           <<"MEC4", ^length::32, 0::32, ^generation::64, raw_previous::binary-size(32),
-            _::binary>> = actual} <- :file.pread(fd, offset, 116 + length),
+            _::binary>> = actual} <- layout_read(:file.pread(fd, offset, 116 + length)),
          previous = hex(raw_previous),
          {envelope, digest} = envelope(generation, previous, record),
          true <- actual == IO.iodata_to_binary(envelope) do
       {:ok, previous, digest}
     else
+      {:error, {:read_failed, _}} = error -> error
       _ -> {:error, :sealed_layout_changed}
     end
   end
+
+  defp layout_read({:error, :enoent}), do: {:error, :sealed_layout_changed}
+  defp layout_read({:error, reason}), do: {:error, {:read_failed, reason}}
+  defp layout_read(result), do: result
 
   defp read_preamble_body(fd, header, check, expected, length, limit) do
     case read(fd, length + 32, limit - 128) do
@@ -483,7 +496,13 @@ defmodule MedEx.Storage.Journal do
   end
 
   defp read(_, _, left) when left <= 0, do: :eof
-  defp read(fd, wanted, left), do: :file.read(fd, min(wanted, left))
+
+  defp read(fd, wanted, left) do
+    case :file.read(fd, min(wanted, left)) do
+      {:error, reason} -> {:error, {:read_failed, reason}}
+      result -> result
+    end
+  end
 
   defp magic_prefix?(bytes, magic) do
     count = min(byte_size(bytes), byte_size(magic))

@@ -52,7 +52,7 @@ defmodule MedEx.Storage.Objects do
     case File.lstat(target) do
       {:error, :enoent} -> stage_and_publish(temp, target, bytes, hook)
       {:ok, _} -> confirm_existing(target, bytes)
-      {:error, reason} -> {:error, {:unknown, reason}}
+      {:error, reason} -> {:error, {:read_failed, reason}}
     end
   end
 
@@ -137,6 +137,10 @@ defmodule MedEx.Storage.Objects do
         cleanup_temp(temp)
         error
 
+      {:error, {:read_failed, _}} = error ->
+        cleanup_temp(temp)
+        error
+
       {:error, reason} ->
         {:error, {:unknown, reason}}
     end
@@ -148,6 +152,7 @@ defmodule MedEx.Storage.Objects do
       :ok
     else
       {:error, :immutable_conflict} = error -> error
+      {:error, {:read_failed, _}} = error -> error
       {:error, reason} -> {:error, {:unknown, reason}}
     end
   end
@@ -159,16 +164,18 @@ defmodule MedEx.Storage.Objects do
          {:ok, fd} <- :file.open(path, [:raw, :binary, :read]) do
       checked_close(fd, fn -> verify_existing_fd(fd, path, bytes, size, stamp) end)
     else
+      {:error, {:read_failed, _}} = error -> error
+      {:error, reason} when reason != :invalid_regular_file -> {:error, {:read_failed, reason}}
       _ -> {:error, :immutable_conflict}
     end
   end
 
   defp verify_existing_fd(fd, path, bytes, size, stamp) do
-    with {:ok, before} <- :file.read_file_info(fd, time: :posix),
+    with {:ok, before} <- existing_read(:file.read_file_info(fd, time: :posix)),
          true <- file_stamp(File.Stat.from_record(before)) == stamp,
-         {:ok, ^bytes} <- :file.read(fd, size + 1),
+         {:ok, ^bytes} <- existing_read(:file.read(fd, size + 1)),
          :ok <- :file.sync(fd),
-         {:ok, after_record} <- :file.read_file_info(fd, time: :posix),
+         {:ok, after_record} <- existing_read(:file.read_file_info(fd, time: :posix)),
          true <- file_stamp(File.Stat.from_record(after_record)) == stamp,
          {:ok, ^stamp} <- regular_file_stamp(path, size) do
       :ok
@@ -177,6 +184,9 @@ defmodule MedEx.Storage.Objects do
       _ -> {:error, :immutable_conflict}
     end
   end
+
+  defp existing_read({:error, reason}), do: {:error, {:read_failed, reason}}
+  defp existing_read(result), do: result
 
   # Temp cleanup cannot revoke a published final. An uncertain barrier leaves
   # the recognizable staging file for recovery, not a replacement candidate.
@@ -253,12 +263,19 @@ defmodule MedEx.Storage.Objects do
              {:ok, ^stamp} <- regular_file_stamp(path, max_bytes) do
           {:ok, bytes, stamp}
         else
+          {:error, :invalid_regular_file} = error -> error
+          {:error, {:read_failed, _}} = error -> error
+          {:error, reason} -> {:error, {:read_failed, reason}}
           _ -> {:error, :invalid_regular_file}
         end
       after
         require_read_close(fd)
       end
     else
+      {:error, :enoent} -> {:error, :invalid_regular_file}
+      {:error, :invalid_regular_file} = error -> error
+      {:error, {:read_failed, _}} = error -> error
+      {:error, reason} -> {:error, {:read_failed, reason}}
       _ -> {:error, :invalid_regular_file}
     end
   end
@@ -278,13 +295,26 @@ defmodule MedEx.Storage.Objects do
              {:ok, ^stamp} <- regular_file_stamp(path, max_bytes) do
           {:ok, bytes}
         else
+          {:error, :invalid_regular_file} -> {:error, :invalid_chunk_payload}
+          {:error, {:read_failed, _}} = error -> error
+          {:error, reason} -> {:error, {:read_failed, reason}}
           _ -> {:error, :invalid_chunk_payload}
         end
       after
         require_read_close(fd)
       end
     else
-      _ -> {:error, :invalid_chunk_payload}
+      {:error, reason} when reason in [:enoent, :invalid_regular_file] ->
+        {:error, :invalid_chunk_payload}
+
+      {:error, {:read_failed, _}} = error ->
+        error
+
+      {:error, reason} ->
+        {:error, {:read_failed, reason}}
+
+      _ ->
+        {:error, :invalid_chunk_payload}
     end
   end
 
@@ -301,11 +331,15 @@ defmodule MedEx.Storage.Objects do
 
   def regular_file_stamp(path, max_bytes)
       when is_binary(path) and is_integer(max_bytes) and max_bytes > 0 do
-    with {:ok, %{type: :regular, size: size} = stat} <- File.lstat(path, time: :posix),
-         true <- size in 1..max_bytes do
-      {:ok, file_stamp(stat)}
-    else
-      _ -> {:error, :invalid_regular_file}
+    case File.lstat(path, time: :posix) do
+      {:ok, %{type: :regular, size: size} = stat} when size in 1..max_bytes//1 ->
+        {:ok, file_stamp(stat)}
+
+      {:error, reason} when reason != :enoent ->
+        {:error, {:read_failed, reason}}
+
+      _ ->
+        {:error, :invalid_regular_file}
     end
   end
 

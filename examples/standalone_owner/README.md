@@ -2,7 +2,7 @@
 
 This example records stereo PCM, persists a separate sparse event and exports
 verified WAV segments using only MedEx. Copy the complete directory to an independent external Mix project. Resolve
-`med_ex ~> 0.7.0` against the exact authenticated candidate registry (or the
+`med_ex ~> 0.7.1` against the exact authenticated candidate registry (or the
 qualified official artifact), retain the genuine generated lock, then run:
 
 ```sh

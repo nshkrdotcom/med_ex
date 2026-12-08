@@ -6,6 +6,7 @@ defmodule MedEx.Storage.EffectiveUID do
   """
   @timeout 1_000
   @output_limit 32
+  @status_limit 65_536
   @id_paths ["/usr/bin/id", "/bin/id", "/usr/lib/cargo/bin/coreutils/id"]
   @uid_line ~r/\AUid:[\t ]+([0-9]+)[\t ]+([0-9]+)[\t ]+([0-9]+)[\t ]+([0-9]+)[\t ]*\z/
 
@@ -13,7 +14,28 @@ defmodule MedEx.Storage.EffectiveUID do
   # application environment, a process dictionary or a VM-global registry.
   @spec resolve() :: {:ok, 0..0xFFFFFFFF} | {:error, atom()}
   def resolve do
-    resolve(:os.type(), fn -> File.read("/proc/self/status") end)
+    resolve(:os.type(), &read_status/0)
+  end
+
+  defp read_status do
+    with {:ok, fd} <- :file.open(~c"/proc/self/status", [:read, :raw, :binary]) do
+      try do
+        read_status(fd, <<>>)
+      after
+        # Failure to retire the actual identity descriptor is not fallback authority.
+        if :file.close(fd) != :ok, do: System.halt(1)
+      end
+    end
+  end
+
+  defp read_status(_fd, bytes) when byte_size(bytes) > @status_limit, do: {:ok, bytes}
+
+  defp read_status(fd, bytes) do
+    case :file.read(fd, @status_limit + 1 - byte_size(bytes)) do
+      {:ok, next} -> read_status(fd, bytes <> next)
+      :eof -> {:ok, bytes}
+      {:error, _} = error -> error
+    end
   end
 
   @doc false
@@ -31,7 +53,7 @@ defmodule MedEx.Storage.EffectiveUID do
   def resolve(_, _, _), do: {:error, :unsupported_identity_platform}
 
   @doc false
-  def parse_status(status) when is_binary(status) and byte_size(status) <= 65_536 do
+  def parse_status(status) when is_binary(status) and byte_size(status) <= @status_limit do
     with [line] <- status |> String.split("\n") |> Enum.filter(&String.starts_with?(&1, "Uid:")),
          [_, real, effective, saved, filesystem] <-
            Regex.run(@uid_line, line),
@@ -103,37 +125,60 @@ defmodule MedEx.Storage.EffectiveUID do
 
   @doc false
   def read_port(port, timeout) when is_port(port) and timeout in 1..@timeout do
-    collect(port, System.monotonic_time(:millisecond) + timeout, "")
-  after
-    close_port(port)
+    deadline = System.monotonic_time(:millisecond) + timeout
+    result = collect(port, deadline, "")
+    # collect returns only after actual exit status, so closing the remaining
+    # BEAM port cannot stand in for OS retirement.
+    close_retired_port(port)
+    result
   end
 
-  defp collect(port, deadline, output) do
-    receive do
-      {^port, {:data, bytes}} when byte_size(output) + byte_size(bytes) <= @output_limit ->
-        collect(port, deadline, output <> bytes)
-
-      {^port, {:data, _}} ->
-        {:error, :invalid_effective_uid}
-
-      {^port, {:exit_status, 0}} ->
-        parse_output(output)
-
-      {^port, {:exit_status, _}} ->
-        {:error, :identity_command_failed}
-
-      {:EXIT, ^port, _} ->
-        {:error, :identity_command_failed}
-    after
-      max(deadline - System.monotonic_time(:millisecond), 0) ->
-        {:error, :identity_timeout}
-    end
-  end
-
-  defp close_port(port) do
+  defp close_retired_port(port) do
     if Port.info(port), do: Port.close(port)
     :ok
   rescue
     ArgumentError -> :ok
+  end
+
+  defp collect(port, deadline, output) do
+    if System.monotonic_time(:millisecond) >= deadline do
+      retire_port(port, deadline + @timeout, {:error, :identity_timeout})
+    else
+      receive do
+        {^port, {:data, bytes}} when byte_size(output) + byte_size(bytes) <= @output_limit ->
+          collect(port, deadline, output <> bytes)
+
+        {^port, {:data, _}} ->
+          retire_port(port, deadline + @timeout, {:error, :invalid_effective_uid})
+
+        {^port, {:exit_status, 0}} ->
+          if System.monotonic_time(:millisecond) < deadline,
+            do: parse_output(output),
+            else: {:error, :identity_timeout}
+
+        {^port, {:exit_status, _}} ->
+          {:error, :identity_command_failed}
+
+        {:EXIT, ^port, _} ->
+          retire_port(port, deadline + @timeout, {:error, :identity_command_failed})
+      after
+        max(deadline - System.monotonic_time(:millisecond), 0) ->
+          retire_port(port, deadline + @timeout, {:error, :identity_timeout})
+      end
+    end
+  end
+
+  # Port.close and port EXIT alone are not positive OS helper retirement.
+  # Discard further output without retaining it and wait for the actual status.
+  defp retire_port(port, deadline, result) do
+    if System.monotonic_time(:millisecond) >= deadline, do: System.halt(1)
+
+    receive do
+      {^port, {:exit_status, _}} -> result
+      {^port, {:data, _}} -> retire_port(port, deadline, result)
+      {:EXIT, ^port, _} -> retire_port(port, deadline, result)
+    after
+      max(deadline - System.monotonic_time(:millisecond), 0) -> System.halt(1)
+    end
   end
 end

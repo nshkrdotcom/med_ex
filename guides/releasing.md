@@ -8,9 +8,9 @@ covers the SDK-owned procedures.
 
 | Package | Version | Build | Direct ecosystem requirements |
 |---|---|---|---|
-| med_ex | 0.7.0 | Weld: MedCore + MedCapture | None |
-| med_ex_opus | 0.4.0, unchanged production behavior | Direct Mix | None |
-| med_ex_rtc | 0.3.2 | Direct Mix | None |
+| med_ex | 0.7.1 | Weld: MedCore + MedCapture | None |
+| med_ex_opus | 0.4.1, unchanged production behavior | Direct Mix | None |
+| med_ex_rtc | 0.3.3 | Direct Mix | None |
 
 Only `med_ex` is Weld-composed; the two providers use their own Mix projects.
 Private components and examples are not public packages. Storage revision 4
@@ -21,10 +21,9 @@ historical reader, compatibility alias or automatic reset/migration exists.
 
 Elixir/OTP source checks, real native encoder/RTC runs, generated Weld artifacts
 and genuine locks must be exercised locally for the selected closure. The
-unchanged Opus version must use its original lock-verified Hex archive; edits to
-tests or documentation do not authorize rebuilding different bytes as 0.4.0.
-Only a proved native fix permits a 0.4.1 version/requirement change and
-qualification of that pair.
+coordinated 2026-12-06 release uses a new Opus package identity.
+The original 0.4.0 archive remains immutable; qualify the new 0.4.1 archive
+with genuine locks and native proof. No native behavior change is implied.
 
 ## Choose the operation
 

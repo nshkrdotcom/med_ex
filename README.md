@@ -5,10 +5,10 @@
 # MedEx
 
 <p align="center">
-  <a href="https://github.com/nshkrdotcom/med_ex"><img src="https://img.shields.io/badge/GitHub-med__ex-345366" alt="GitHub source" /></a>
-  <a href="https://github.com/nshkrdotcom/med_ex/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-458f8b" alt="MIT license" /></a>
   <a href="https://hex.pm/packages/med_ex"><img src="https://img.shields.io/hexpm/v/med_ex" alt="med_ex Hex version" /></a>
   <a href="https://hexdocs.pm/med_ex/"><img src="https://img.shields.io/badge/HexDocs-documentation-blue" alt="med_ex HexDocs documentation" /></a>
+  <a href="https://github.com/nshkrdotcom/med_ex"><img src="https://img.shields.io/badge/GitHub-med__ex-345366" alt="GitHub source" /></a>
+  <a href="https://github.com/nshkrdotcom/med_ex/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-458f8b" alt="MIT license" /></a>
 </p>
 
 **Measurements, Events & Devices**
@@ -28,24 +28,22 @@ clinical acquisition, review and observation delivery. The same primitives
 apply to industrial monitoring, scientific instrumentation, robotics, energy
 systems and other connected-device applications.
 
-> **Release note.** MedEx 0.7.0 pairs revision-4 append storage with the
-> revision-3 SDK receipt, wire, and ownership contracts. These core interfaces
-> are settling, though targeted refinements may still occur as operational
-> experience grows.
+> **Compatibility.** MedEx 0.7.1 uses revision-4 append storage and
+> revision-3 SDK receipt, wire, and ownership contracts.
 
 ## Packages
 
 | Package | Version | Build | Runtime purpose |
 |---|---|---|---|
-| [med_ex](https://hex.pm/packages/med_ex) | 0.7.0 | Weld package projection | Technical contracts and durable streams |
-| [med_ex_opus](https://hex.pm/packages/med_ex_opus) | 0.4.0 | Direct Mix | Owner-bound Opus encoder |
-| [med_ex_rtc](https://hex.pm/packages/med_ex_rtc) | 0.3.2 | Direct Mix | Owner-bound WebRTC/RTP peer |
+| [med_ex](https://hex.pm/packages/med_ex) | 0.7.1 | Weld package projection | Technical contracts and durable streams |
+| [med_ex_opus](https://hex.pm/packages/med_ex_opus) | 0.4.1 | Direct Mix | Owner-bound Opus encoder |
+| [med_ex_rtc](https://hex.pm/packages/med_ex_rtc) | 0.3.3 | Direct Mix | Owner-bound WebRTC/RTP peer |
 
 The optional providers have no dependency on this base package or on each other.
 The base starts no recording or media service and contains no browser assets.
 
 ```elixir
-def deps, do: [{:med_ex, "~> 0.7.0"}]
+def deps, do: [{:med_ex, "~> 0.7.1"}]
 ```
 
 Use Elixir `~> 1.20`. The source toolchain pins Elixir 1.20.5-otp-29, OTP 29.1.2 and Node 24.19.0
@@ -53,7 +51,7 @@ in `.tool-versions`. SDK API revision 3 uses storage schema v4: bounded MEH4/MEC
 append chunks, chunk-range segments and schema-4 indexes. MEX1 wire framing and
 nine-field receipt semantics remain unchanged. The integrating host owns its
 acquisition/control protocols, RPC encoding, source authentication and policy.
-RTC 0.3.2 separates peer authority
+RTC 0.3.3 separates peer authority
 from packet freshness.
 
 ## Recording

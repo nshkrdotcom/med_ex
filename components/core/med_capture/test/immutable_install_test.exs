@@ -41,5 +41,19 @@ defmodule MedEx.ImmutableInstallTest do
              Store.install_immutable(dir, "link.index.mej1", "bytes", opts)
 
     File.rm!(link)
+
+    synced = "synced.index.mej1"
+
+    after_directory_sync = fn
+      :after_object_install -> {:error, :lost_after_sync}
+      _ -> :ok
+    end
+
+    assert {:error, {:unknown, :lost_after_sync}} =
+             Store.install_immutable(dir, synced, "bytes", opts ++ [hook: after_directory_sync])
+
+    assert File.read!(Path.join(dir, synced)) == "bytes"
+    assert :ok = Store.install_immutable(dir, synced, "bytes", opts)
+    assert {:error, :immutable_conflict} = Store.install_immutable(dir, synced, "other", opts)
   end
 end

@@ -1,6 +1,6 @@
-# MedEx 0.7.0 technical contract
+# MedEx 0.7.1 technical contract
 
-This contract defines the supported MedEx 0.7.0 host APIs and their technical
+This contract defines the supported MedEx 0.7.1 host APIs and their technical
 limits. The public package combines the private `med_core` functional core and
 `med_capture` effect layer with Weld. It runs on OTP without a host application framework, network transport,
 database service or native media provider. `Contract.api_revision/0` returns 3. The complete supported-function

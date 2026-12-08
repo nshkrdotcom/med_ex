@@ -76,5 +76,81 @@ defmodule MedEx.Storage.RootLockProtocolTest do
     identities = Enum.map(results, fn {:ok, id} -> id end)
     assert length(Enum.uniq(identities)) == 1
     assert {:ok, hd(identities)} == RootLock.file_identity(path, uid)
+    assert File.ls!(root) == ["lock"]
+    assert Bitwise.band(File.stat!(path).mode, 0o777) == 0o600
   end
+
+  test "existing lock does not authorize removal of another staging inode" do
+    root = Path.join(System.tmp_dir!(), "root-lock-stage-" <> Objects.nonce())
+    File.mkdir!(root)
+    File.chmod!(root, 0o700)
+    on_exit(fn -> File.rm_rf!(root) end)
+    {:ok, uid} = EffectiveUID.resolve()
+    path = Path.join(root, "lock")
+    stage = path <> ".tmp." <> Objects.nonce()
+    File.write!(stage, "other initializer")
+    assert {:ok, identity} = RootLock.ensure_file(path, uid)
+    assert {:ok, ^identity} = RootLock.ensure_file(path, uid)
+    assert File.read!(stage) == "other initializer"
+    assert Enum.sort(File.ls!(root)) == Enum.sort(["lock", Path.basename(stage)])
+  end
+
+  test "failed publication and cleanup barriers retain the appropriate lock evidence" do
+    {:ok, uid} = EffectiveUID.resolve()
+
+    source_path = RootLock.module_info(:compile) |> Keyword.fetch!(:source) |> to_string()
+    source = File.read!(source_path)
+
+    io_error = "#{inspect(__MODULE__)}.injected_io_error()"
+
+    for {suffix, operation, replacement, published?, staged?} <- [
+          {Link, "File.ln(tmp, path)", io_error, false, true},
+          {PublishSync, "Objects.sync_directory(Path.dirname(path)), do: remove_stage(tmp)",
+           io_error <> ", do: remove_stage(tmp)", true, true},
+          {Remove, "File.rm(tmp)", io_error, true, true},
+          {RemoveSync, "Objects.sync_directory(Path.dirname(tmp))", io_error, true, false}
+        ] do
+      root = Path.join(System.tmp_dir!(), "root-lock-barrier-" <> Objects.nonce())
+      File.mkdir!(root)
+      File.chmod!(root, 0o700)
+      on_exit(fn -> File.rm_rf!(root) end)
+      path = Path.join(root, "lock")
+      foreign = path <> ".tmp.foreign"
+      File.write!(foreign, "foreign")
+
+      module = Module.concat(__MODULE__, suffix)
+
+      assert [_] = :binary.matches(source, operation)
+
+      instrumented =
+        source
+        |> String.replace(
+          "defmodule MedEx.Storage.RootLock do",
+          "defmodule #{inspect(module)} do"
+        )
+        |> String.replace(operation, replacement)
+
+      # Compile a separate module so async tests never observe altered SDK code.
+      assert [{^module, _}] = Code.compile_string(instrumented, source_path)
+      assert {:error, :eio} = module.ensure_file(path, uid)
+      assert File.exists?(path) == published?
+      assert File.read!(foreign) == "foreign"
+
+      stages = Path.wildcard(path <> ".tmp.*") -- [foreign]
+      assert length(stages) == 1 == staged?
+
+      if published? do
+        assert {:ok, id} = RootLock.file_identity(path, uid)
+
+        for stage <- stages do
+          assert {:ok, ^id} = RootLock.file_identity(stage, uid)
+        end
+
+        assert {:ok, ^id} = RootLock.ensure_file(path, uid)
+        assert Path.wildcard(path <> ".tmp.*") -- [foreign] == stages
+      end
+    end
+  end
+
+  def injected_io_error, do: {:error, :eio}
 end

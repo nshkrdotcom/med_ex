@@ -42,7 +42,8 @@ defmodule MedEx.Storage.EffectiveUIDTest do
           "Uid:\t0\t-1\t2\t3\n",
           "Uid:\t0\t4294967296\t2\t3\n",
           "Uid:\t0\t1\t2\t3\nUid:\t0\t1\t2\t3\n",
-          "Name:\tbeam\n"
+          "Name:\tbeam\n",
+          "Uid:\t0\t1\t2\t3\n" <> String.duplicate(" ", 65_536)
         ] do
       assert {:error, :invalid_effective_uid} = EffectiveUID.parse_status(bad)
 
@@ -65,17 +66,19 @@ defmodule MedEx.Storage.EffectiveUIDTest do
       assert Port.info(port) == nil
     end
 
-    # The fixture exits when Port.close closes stdin, without a platform-specific
-    # poll API or an unbounded child remaining after the caller's deadline.
+    # The deadline refuses the identity, but the actual helper must exit
+    # before its caller returns. A port close is not a child exit receipt.
     port =
       fixture_port("""
-      import sys
-      sys.stdin.buffer.read()
+      import time
+      time.sleep(0.15)
       """)
 
     start = System.monotonic_time(:millisecond)
     assert {:error, :identity_timeout} = EffectiveUID.read_port(port, 20)
-    assert System.monotonic_time(:millisecond) - start < 1000
+    elapsed = System.monotonic_time(:millisecond) - start
+    assert elapsed >= 100
+    assert elapsed < 1100
     assert Port.info(port) == nil
   end
 

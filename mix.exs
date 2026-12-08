@@ -4,7 +4,7 @@ defmodule MedEx.MixProject do
   def project do
     [
       app: :med_ex,
-      version: "0.7.0",
+      version: "0.7.1",
       elixir: "~> 1.20",
       start_permanent: Mix.env() == :prod,
       elixirc_paths: elixirc_paths(Mix.env()),
@@ -144,7 +144,7 @@ defmodule MedEx.MixProject do
             {"Release", ["CHANGELOG.md", "LICENSE"]}
           ],
           assets: %{"assets" => "assets"},
-          source_ref: "med_ex-v0.7.0",
+          source_ref: "med_ex-v0.7.1",
           source_url: "https://github.com/nshkrdotcom/med_ex",
           logo: "assets/med_ex.svg",
           main: "readme",
