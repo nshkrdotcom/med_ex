@@ -93,7 +93,7 @@ Activate those tools in the shell before further commands. Record actual Hex,
 Rebar, compiler, linker, OpenSSL, libc, util-linux and filesystem versions.
 `flock --no-fork`, `sh`, GNU `du` and `stat` are runtime storage capabilities;
 a PATH name alone is insufficient. Pure base SDK work requires no native media or relay inputs.
-Weld 0.20.3 is locked under this repository's `tools/maintainer` project.
+Weld 0.20.4 is locked under this repository's `tools/maintainer` project.
 The separate Weld minimum-toolchain gate remains owned by Weld, not this product.
 
 ## Private native inputs and offline preparation

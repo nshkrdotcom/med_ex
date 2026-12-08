@@ -59,7 +59,7 @@ defmodule MedEx.Build.EcosystemQC do
   Neither mode builds consumer projections or satisfies release quality gates.
   Both permit the explicit Fabric development source selector; full does not.
   Full/resume select local consumer proof from clean committed sources and
-  exact candidate archives. Released Weld 0.20.3 is the tool, not a CI target.
+  exact candidate archives. Released Weld 0.20.4 is the tool, not a CI target.
   Remote Git proof requires explicit --gate medex-remote or fabric-remote.
   Weld source CI/minimum require their explicit --gate and sibling checkout.
   This runner performs no push, publication, activation or retained-data reset.
