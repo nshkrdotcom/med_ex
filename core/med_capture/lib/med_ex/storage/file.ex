@@ -1876,14 +1876,7 @@ defmodule MedEx.Storage.File do
     name = verified.index_digest <> ".index.mej1"
 
     with {:ok, names} <- sealed_names(dir),
-         :ok <-
-           Enum.reduce_while(names, :ok, fn entry, :ok ->
-             case sealed_entry?(dir, entry, name) do
-               true -> {:cont, :ok}
-               false -> {:halt, {:error, :unverified_sealed_layout}}
-               {:error, _} = error -> {:halt, error}
-             end
-           end),
+         :ok <- verify_sealed_entries(dir, names, name),
          {:ok, stamp} <- index_stamp(Path.join(dir, name), @maximum_index_bytes),
          true <- stamp == verified.provenance.index_stamp do
       :ok
@@ -1891,6 +1884,16 @@ defmodule MedEx.Storage.File do
       {:error, {:read_failed, _}} = error -> error
       _ -> {:error, :unverified_sealed_layout}
     end
+  end
+
+  defp verify_sealed_entries(dir, names, name) do
+    Enum.reduce_while(names, :ok, fn entry, :ok ->
+      case sealed_entry?(dir, entry, name) do
+        true -> {:cont, :ok}
+        false -> {:halt, {:error, :unverified_sealed_layout}}
+        {:error, _} = error -> {:halt, error}
+      end
+    end)
   end
 
   defp sealed_names(dir) do
