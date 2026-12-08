@@ -3,7 +3,7 @@ defmodule MedEx.StorageConformanceTest do
   alias MedEx.CaptureFixture, as: F
   alias MedEx.{Serialization, StreamWriter}
   alias MedEx.Storage.File, as: Store
-  alias MedEx.Storage.Journal
+  alias MedEx.Storage.{Journal, Objects}
 
   setup do
     fixture = F.root()
@@ -17,7 +17,7 @@ defmodule MedEx.StorageConformanceTest do
     File.write!(path, "data")
 
     assert {:error, {:read_failed, :enotdir}} =
-             MedEx.Storage.Objects.read_range(Path.join(path, "child"), 0, 1, 8)
+             Objects.read_range(Path.join(path, "child"), 0, 1, 8)
   end
 
   defp sealed(fixture) do

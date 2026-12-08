@@ -307,9 +307,14 @@ defmodule MedEx.Storage.Objects do
       {:error, reason} when reason in [:enoent, :invalid_regular_file] ->
         {:error, :invalid_chunk_payload}
 
-      {:error, {:read_failed, _}} = error -> error
-      {:error, reason} -> {:error, {:read_failed, reason}}
-      _ -> {:error, :invalid_chunk_payload}
+      {:error, {:read_failed, _}} = error ->
+        error
+
+      {:error, reason} ->
+        {:error, {:read_failed, reason}}
+
+      _ ->
+        {:error, :invalid_chunk_payload}
     end
   end
 
