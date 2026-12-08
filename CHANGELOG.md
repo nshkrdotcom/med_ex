@@ -4,6 +4,8 @@
 
 - Preserve descriptor I/O failures during bounded regular-file reads, without
   weakening missing-file, size or identity rejection.
+- Exercise checked retirement after chunk damage without claiming a valid
+  prefix or treating a retired scope as an open descriptor.
 - Exercise root-lock link, removal and directory sync failure barriers.
 - Check root-lock staging removal and parent-directory synchronization; preserve
   uncertain staging evidence and never unlink the published lock inode.

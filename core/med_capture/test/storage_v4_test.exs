@@ -825,19 +825,25 @@ defmodule MedEx.StorageV4Test do
     end
   end
 
-  test "same-size damage before retirement cannot be promoted into a hot view", f do
-    {:ok, writer} = F.start(f)
-    {:ok, _} = StreamWriter.push(writer, "f1", F.frame(0), 1000)
-    {:ok, receipt} = StreamWriter.checkpoint(writer, "f1", F.effect())
-    path = Path.join(f.dir, "00000001.mec4")
-    bytes = File.read!(path)
-    size = byte_size(bytes) - 33
-    <<head::binary-size(^size), byte, tail::binary>> = bytes
-    File.write!(path, <<head::binary, Bitwise.bxor(byte, 1), tail::binary>>)
-    monitor = Process.monitor(writer)
-    assert {:error, :chunk_changed} = StreamWriter.retire_with_prefix(writer, "f1", 2000)
-    assert_receive {:DOWN, ^monitor, :process, ^writer, :normal}, 2000
-    assert {:error, :journal_digest} = F.recover(f, known_receipt: receipt)
+  for retire <- [:retire, :retire_with_prefix] do
+    test "same-size damage before #{retire} retires the scope but proves no valid view", f do
+      {:ok, writer} = F.start(f)
+      {:ok, _} = StreamWriter.push(writer, "f1", F.frame(0), 1000)
+      {:ok, receipt} = StreamWriter.checkpoint(writer, "f1", F.effect())
+      path = Path.join(f.dir, "00000001.mec4")
+      bytes = File.read!(path)
+      size = byte_size(bytes) - 33
+      <<head::binary-size(^size), byte, tail::binary>> = bytes
+      File.write!(path, <<head::binary, Bitwise.bxor(byte, 1), tail::binary>>)
+      monitor = Process.monitor(writer)
+
+      assert {:error, :chunk_changed} =
+               apply(StreamWriter, unquote(retire), [writer, "f1", 2000])
+
+      assert_receive {:DOWN, ^monitor, :process, ^writer, :normal}, 2000
+      assert :sys.get_state(f.root_owner).scopes == %{}
+      assert {:error, :journal_digest} = F.recover(f, known_receipt: receipt)
+    end
   end
 
   test "terminal bytes forbid a torn or empty physical suffix", f do
