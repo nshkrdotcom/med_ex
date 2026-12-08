@@ -36,6 +36,11 @@ defmodule MedEx.StreamWriter do
       case submitted(pid, opts[:fence], :open, Map.put(deadline, :kind, :effect)) do
         {:ok, _receipt} -> {:ok, pid}
         {:error, {:unknown, reason}} -> {:error, {:unknown, {:open, pid, reason}}}
+
+        {:error, {:not_committed, :expired}} = error ->
+          GenServer.cast(pid, {:invalidate, opts[:owner], opts[:fence]})
+          error
+
         error -> error
       end
     else
@@ -217,6 +222,7 @@ defmodule MedEx.StreamWriter do
     case safely(fn -> File.retire_with_prefix(s.adapter) end) do
       {:ok, prefix} -> {:stop, :normal, {:ok, prefix}, %{s | adapter: nil}}
       {:error, :chunk_changed} = error -> {:stop, :normal, error, %{s | adapter: nil}}
+      {:error, {:retired_unknown, _}} = error -> {:stop, :normal, error, %{s | adapter: nil}}
       error -> {:stop, :normal, error, s}
     end
   end
@@ -232,6 +238,9 @@ defmodule MedEx.StreamWriter do
 
       {:error, :chunk_changed} ->
         {:stop, :normal, {:error, :chunk_changed}, %{s | adapter: nil}}
+
+      {:error, {:retired_unknown, _}} = error ->
+        {:stop, :normal, error, %{s | adapter: nil}}
 
       _ ->
         {:stop, :normal, {:error, {:unknown, :close_failed}}, s}
@@ -630,6 +639,9 @@ defmodule MedEx.StreamWriter do
       {:reply, {:ok, closed},
        %{next | durable: receipt, closed: closed, usage: usage, lifecycle: :closed}}
     else
+      {:error, %{adapter: nil} = retired} ->
+        {:stop, :normal, {:error, {:unknown, :invalid_storage_terminal}}, retired}
+
       _ -> {:stop, :normal, {:error, {:unknown, :invalid_storage_terminal}}, adopted}
     end
   end
@@ -678,6 +690,8 @@ defmodule MedEx.StreamWriter do
   defp close_terminal_adapter(%{storage: File} = s) do
     case safely(fn -> File.retire(s.adapter) end) do
       :ok -> {:ok, %{s | adapter: nil}}
+      {:error, :chunk_changed} -> {:error, %{s | adapter: nil}}
+      {:error, {:retired_unknown, _}} -> {:error, %{s | adapter: nil}}
       _ -> {:error, s}
     end
   end

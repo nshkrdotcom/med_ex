@@ -2,6 +2,8 @@
 
 ## [0.7.1] - 2026-12-06
 
+- Preserve typed boundary-read failures through checked writer retirement; refuse
+  an open submission after its admission cutoff.
 - Distinguish checked successor-preparation retirement from unresolved effects;
   expose bounded MEJ1 evidence inspection capacity separately from invalid bytes.
 - Preserve descriptor I/O failures during bounded regular-file reads, without

@@ -753,6 +753,7 @@ defmodule MedEx.Storage.File do
          true <- is_nil(s.chunk_identity) or chunk_identity(stamp) == s.chunk_identity do
       {:ok, stamp}
     else
+      {:error, reason} -> {:error, {:read_failed, reason}}
       _ -> {:error, :chunk_changed}
     end
   end
@@ -763,7 +764,7 @@ defmodule MedEx.Storage.File do
   defp unchanged_current_chunk(s) do
     case native_chunk_stamp(s, s.offset) do
       {:ok, _} -> :ok
-      _ -> {:error, :chunk_changed}
+      error -> error
     end
   end
 
@@ -792,6 +793,9 @@ defmodule MedEx.Storage.File do
          preamble_bytes: s.preamble_bytes
        }}
     else
+      {:error, :chunk_changed} = error -> error
+      {:error, {:read_failed, _}} = error -> error
+      {:error, reason} -> {:error, {:read_failed, reason}}
       _ -> {:error, :chunk_changed}
     end
   end
@@ -807,12 +811,15 @@ defmodule MedEx.Storage.File do
                true <- Objects.file_stamp(File.Stat.from_record(after_record)) == stamp do
             :ok
           else
+            {:error, :chunk_changed} = error -> error
+            {:error, {:read_failed, _}} = error -> error
+            {:error, reason} -> {:error, {:read_failed, reason}}
             _ -> {:error, :chunk_changed}
           end
         rescue
-          _ -> {:error, :chunk_changed}
+          _ -> {:error, {:read_failed, :boundary_read_exception}}
         catch
-          _, _ -> {:error, :chunk_changed}
+          _, _ -> {:error, {:read_failed, :boundary_read_exception}}
         end
 
       case checked_fd_close(fd) do
@@ -827,6 +834,7 @@ defmodule MedEx.Storage.File do
   defp hash_exact(fd, 0, hash) do
     case :file.read(fd, 1) do
       :eof -> {:ok, :crypto.hash_final(hash)}
+      {:error, reason} -> {:error, {:read_failed, reason}}
       _ -> {:error, :chunk_changed}
     end
   end
@@ -837,6 +845,9 @@ defmodule MedEx.Storage.File do
     case :file.read(fd, size) do
       {:ok, bytes} when byte_size(bytes) == size ->
         hash_exact(fd, remaining - size, :crypto.hash_update(hash, bytes))
+
+      {:error, reason} ->
+        {:error, {:read_failed, reason}}
 
       _ ->
         {:error, :chunk_changed}
@@ -929,7 +940,8 @@ defmodule MedEx.Storage.File do
       :ok ->
         case proof do
           {:ok, _} -> :ok
-          error -> error
+          {:error, :chunk_changed} = error -> error
+          {:error, reason} -> {:error, {:retired_unknown, reason}}
         end
 
       error ->
@@ -1088,7 +1100,13 @@ defmodule MedEx.Storage.File do
     outcome = if match?({:ok, _}, proof), do: :completed, else: :retired_unknown
 
     case close(s, outcome) do
-      :ok -> proof
+      :ok ->
+        case proof do
+          {:ok, _} -> proof
+          {:error, :chunk_changed} = error -> error
+          {:error, reason} -> {:error, {:retired_unknown, reason}}
+        end
+
       error -> error
     end
   end
@@ -2141,6 +2159,7 @@ defmodule MedEx.Storage.File do
       :ok
     else
       {:error, :chunk_changed} = error -> error
+      {:error, {:read_failed, _}} = error -> error
       _ -> {:error, :ownership_lost_or_sealed}
     end
   end

@@ -871,6 +871,20 @@ defmodule MedEx.StorageV4Test do
     end
   end
 
+  test "missing boundary file returns typed read failure only after checked retirement", f do
+    {:ok, writer} = F.start(f)
+    {:ok, _} = StreamWriter.push(writer, "f1", F.frame(0), 1000)
+    {:ok, _} = StreamWriter.checkpoint(writer, "f1", F.effect())
+    File.rm!(Path.join(f.dir, "00000001.mec4"))
+    monitor = Process.monitor(writer)
+
+    assert {:error, {:retired_unknown, {:read_failed, :enoent}}} =
+             StreamWriter.retire(writer, "f1", 2000)
+
+    assert_receive {:DOWN, ^monitor, :process, ^writer, :normal}, 2000
+    assert :sys.get_state(f.root_owner).scopes == %{}
+  end
+
   test "terminal bytes forbid a torn or empty physical suffix", f do
     {:ok, spec} = descriptor()
     dir = fixture(f, "terminal-v4")
