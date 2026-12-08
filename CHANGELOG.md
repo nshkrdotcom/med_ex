@@ -6,6 +6,7 @@
   weakening missing-file, size or identity rejection.
 - Exercise checked retirement after chunk damage without claiming a valid
   prefix or treating a retired scope as an open descriptor.
+- Add Linux descriptor-inventory assertions to rollover and retirement tests.
 - Exercise root-lock link, removal and directory sync failure barriers.
 - Check root-lock staging removal and parent-directory synchronization; preserve
   uncertain staging evidence and never unlink the published lock inode.

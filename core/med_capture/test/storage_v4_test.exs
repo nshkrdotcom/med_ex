@@ -364,14 +364,21 @@ defmodule MedEx.StorageV4Test do
     limits = %{chunk_bytes: 8192, pending_bytes: 1920, pending_frames: 1}
     {:ok, writer} = F.start(f, limits: limits)
 
+    assert open_chunk_paths(f.dir) == [Path.join(f.dir, "00000001.mec4")]
+
     for sequence <- 0..7 do
       assert {:ok, _} = StreamWriter.push(writer, "f1", F.frame(sequence), 1000)
       assert {:ok, receipt} = StreamWriter.checkpoint(writer, "f1", F.effect())
       assert receipt.journal_generation == sequence + 2
       assert receipt.durable_sequence == sequence + 1
+      # Inspect the real BEAM descriptors while the writer is still alive.
+      # Rollover must close every predecessor, not just drop its state entry.
+      assert Process.alive?(writer)
+      assert open_chunk_paths(f.dir) == [Enum.max(Path.wildcard(Path.join(f.dir, "*.mec4")))]
     end
 
     terminal = F.finish_and_verify(writer, f)
+    assert open_chunk_paths(f.dir) == []
     assert terminal.receipt.journal_generation == 10
     assert length(File.ls!(f.dir)) < 8
     assert Enum.max(Enum.map(terminal.index.segments, & &1.chunk)) > 1
@@ -423,7 +430,12 @@ defmodule MedEx.StorageV4Test do
       assert current.fd != last.fd
       assert current.unproved_close_fds == [last.fd]
       assert Store.usage(current).journal_generation == Store.usage(last).journal_generation
+      # The hook loses the proof AFTER a real close. Even if the OS shows no
+      # old descriptor, the exact unresolved scope must not be discharged.
+      assert open_chunk_paths(f.dir) == [Path.join(f.dir, "00000002.mec4")]
       assert {:error, :close_unknown} = Store.close(current)
+      assert open_chunk_paths(f.dir) == []
+      assert map_size(:sys.get_state(f.root_owner).scopes) == 1
       assert {:error, :close_unknown} = Store.close(current)
     end)
   end
@@ -475,6 +487,16 @@ defmodule MedEx.StorageV4Test do
       assert {:error, :close_unknown} = Store.close(current)
       assert {:error, :close_unknown} = Store.close(current)
     end)
+  end
+
+  # Each test has its own private directory. Other async fixtures cannot
+  # satisfy the positive observation or affect the empty-set assertion.
+  defp open_chunk_paths(dir) do
+    for fd <- File.ls!("/proc/self/fd"),
+        {:ok, path} <- [File.read_link(Path.join("/proc/self/fd", fd))],
+        String.starts_with?(path, dir <> "/"),
+        String.ends_with?(path, ".mec4") or String.ends_with?(path, ".mec4 (deleted)"),
+        do: path
   end
 
   defp assert_unretired_scope(f, run) do
@@ -835,14 +857,17 @@ defmodule MedEx.StorageV4Test do
       size = byte_size(bytes) - 33
       <<head::binary-size(^size), byte, tail::binary>> = bytes
       File.write!(path, <<head::binary, Bitwise.bxor(byte, 1), tail::binary>>)
+      assert open_chunk_paths(f.dir) == [path]
       monitor = Process.monitor(writer)
 
       assert {:error, :chunk_changed} =
                apply(StreamWriter, unquote(retire), [writer, "f1", 2000])
 
       assert_receive {:DOWN, ^monitor, :process, ^writer, :normal}, 2000
+      assert open_chunk_paths(f.dir) == []
       assert :sys.get_state(f.root_owner).scopes == %{}
       assert {:error, :journal_digest} = F.recover(f, known_receipt: receipt)
+      assert open_chunk_paths(f.dir) == []
     end
   end
 
