@@ -294,9 +294,12 @@ defmodule MedEx.Storage.File do
 
   defp prepare_before_deadline(dir, opts, timeout, deadline) do
     with :ok <- before_preparation_deadline(deadline) do
-      bounded([timeout: timeout, _mode: :effect], fn ->
-        prepare_under_scope(dir, opts, deadline)
-      end)
+      case bounded([timeout: timeout, _mode: :effect], fn ->
+             prepare_under_scope(dir, opts, deadline)
+           end) do
+        {:error, {:unknown, :timeout}} -> {:error, {:retired_unknown, :timeout}}
+        result -> result
+      end
     end
   end
 
@@ -330,7 +333,8 @@ defmodule MedEx.Storage.File do
 
   defp prepare_successor_locked(dir, opts, ownership, limits) do
     with :ok <- create_dir(dir),
-         {:ok, []} <- File.ls(dir),
+         {:ok, entries} <- File.ls(dir),
+         :ok <- if(entries == [], do: :ok, else: {:error, :attempt_exists}),
          {:ok, view, imported} <-
            prepare_import(
              dir,
@@ -366,8 +370,8 @@ defmodule MedEx.Storage.File do
 
       {:ok, %{prior | provenance: Map.put(prior.provenance, :prepared_successor, prepared)}}
     else
-      {:ok, _} -> {:error, :attempt_exists}
-      error -> error
+      {:ok, _} -> {:error, {:retired_unknown, :root_ownership_lost}}
+      {:error, reason} -> {:error, {:retired_unknown, reason}}
     end
   end
 

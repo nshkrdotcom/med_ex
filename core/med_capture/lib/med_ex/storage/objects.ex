@@ -52,7 +52,7 @@ defmodule MedEx.Storage.Objects do
     case File.lstat(target) do
       {:error, :enoent} -> stage_and_publish(temp, target, bytes, hook)
       {:ok, _} -> confirm_existing(target, bytes)
-      {:error, reason} -> {:error, {:unknown, reason}}
+      {:error, reason} -> {:error, {:read_failed, reason}}
     end
   end
 

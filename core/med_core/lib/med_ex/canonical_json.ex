@@ -29,21 +29,31 @@ defmodule MedEx.CanonicalJSON do
 
   @doc "Accept only exact canonical bytes within caller-selected structural limits."
   @spec decode(binary(), limits()) :: {:ok, value()} | {:error, :invalid_mej1}
-  def decode(bytes, limits) when is_binary(bytes) do
+  def decode(bytes, limits) do
+    case decode_evidence(bytes, limits) do
+      {:error, :mej1_capacity} -> {:error, :invalid_mej1}
+      result -> result
+    end
+  end
+
+  @doc "Decode historical evidence without mistaking an exhausted inspection bound for invalid bytes."
+  @spec decode_evidence(binary(), limits()) :: {:ok, value()} | {:error, :invalid_mej1 | :mej1_capacity}
+  def decode_evidence(bytes, limits) when is_binary(bytes) do
     with true <- valid_limits?(limits),
-         true <- byte_size(bytes) <= limits.max_bytes,
+         :ok <- if(byte_size(bytes) <= limits.max_bytes, do: :ok, else: :capacity),
          true <- scan(bytes, [], 0, limits.max_nodes, limits),
          {:ok, value} <- JSON.decode(bytes),
          true <- encode(value) == bytes do
       {:ok, value}
     else
+      :capacity -> {:error, :mej1_capacity}
       _ -> {:error, :invalid_mej1}
     end
   rescue
     ArgumentError -> {:error, :invalid_mej1}
   end
 
-  def decode(_, _), do: {:error, :invalid_mej1}
+  def decode_evidence(_, _), do: {:error, :invalid_mej1}
 
   defp valid_limits?(
          %{
@@ -105,6 +115,17 @@ defmodule MedEx.CanonicalJSON do
   defp scan(<<"null", rest::binary>>, stack, depth, nodes, limits) when nodes > 0,
     do: scan(rest, stack, depth, nodes - 1, limits)
 
+  # A stopped scan has not examined the remaining bytes. It proves neither
+  # validity nor corruption, even if a later byte would be invalid.
+  defp scan(<<char, _::binary>>, _, depth, nodes, limits)
+       when char in [123, 91] and (nodes == 0 or depth >= limits.max_depth),
+       do: :capacity
+
+  defp scan(<<34, _::binary>>, _, _, 0, _), do: :capacity
+  defp scan(<<"true", _::binary>>, _, _, 0, _), do: :capacity
+  defp scan(<<"false", _::binary>>, _, _, 0, _), do: :capacity
+  defp scan(<<"null", _::binary>>, _, _, 0, _), do: :capacity
+  defp scan(<<44, _::binary>>, [{_, 0} | _], _, _, _), do: :capacity
   defp scan(_, _, _, _, _), do: false
 
   defp scan_string(<<92, _, rest::binary>>, stack, depth, nodes, limits),

@@ -2,6 +2,8 @@
 
 ## [0.7.1] - 2026-12-06
 
+- Distinguish checked successor-preparation retirement from unresolved effects;
+  expose bounded MEJ1 evidence inspection capacity separately from invalid bytes.
 - Preserve descriptor I/O failures during bounded regular-file reads, without
   weakening missing-file, size or identity rejection.
 - Exercise checked retirement after chunk damage without claiming a valid

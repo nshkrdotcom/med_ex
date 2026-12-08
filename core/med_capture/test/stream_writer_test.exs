@@ -351,6 +351,17 @@ defmodule MedEx.StreamWriterTest do
     {:ok, prefix} = F.recover(f, known_receipt: durable)
     next = %{f | dir: Path.join(f.root, "successor")}
 
+    occupied = %{f | dir: Path.join(f.root, "occupied-successor")}
+    File.mkdir!(occupied.dir)
+    File.chmod!(occupied.dir, 0o700)
+    marker = Path.join(occupied.dir, "retained")
+    File.write!(marker, "evidence")
+
+    assert {:error, {:retired_unknown, :attempt_exists}} =
+             Store.prepare_successor(occupied.dir, F.opts(occupied, fence: "f2", predecessor: prefix))
+
+    assert File.read!(marker) == "evidence"
+
     {:ok, prepared} =
       Store.prepare_successor(next.dir, F.opts(next, fence: "f2", predecessor: prefix))
 
