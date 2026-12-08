@@ -21,6 +21,15 @@ defmodule MedEx.RootAuthorityTest.Host do
   def handle_call(
         {:med_ex_finish_consumer, scope, :completed},
         {caller, _},
+        %{scope: scope, caller: caller, status: :active, refuse_first_finish: true} = state
+      ) do
+    send(state.test, {:finish_unapplied, scope, caller})
+    {:noreply, %{state | refuse_first_finish: false}}
+  end
+
+  def handle_call(
+        {:med_ex_finish_consumer, scope, :completed},
+        {caller, _},
         %{scope: scope, caller: caller, status: :active} = state
       ) do
     send(state.test, {:retired, scope, caller})
@@ -76,6 +85,24 @@ defmodule MedEx.RootAuthorityTest do
     assert_receive {:admitted, ^scope, ^caller}
     assert :ok = RootAuthority.finish_consumer(f.owner, scope, :completed)
     assert_receive {:retired, ^scope, ^caller}
+  end
+
+  test "lost finish before mutation retries only the exact active scope", f do
+    {:ok, owner} =
+      GenServer.start(MedEx.RootAuthorityTest.Host, %{
+        test: self(),
+        reply: {:ok, f.proof},
+        refuse_first_finish: true
+      })
+
+    on_exit(fn -> if Process.alive?(owner), do: GenServer.stop(owner) end)
+    caller = self()
+    assert {:ok, scope} = RootAuthority.begin_consumer(owner, f.root, f.proof, :read)
+    assert_receive {:admitted, ^scope, ^caller}
+    assert :ok = RootAuthority.finish_consumer(owner, scope, :completed)
+    assert_receive {:finish_unapplied, ^scope, ^caller}
+    assert_receive {:retired, ^scope, ^caller}
+    refute_receive {:retired, ^scope, ^caller}
   end
 
   test "malformed expected proof is rejected before contacting owner", f do

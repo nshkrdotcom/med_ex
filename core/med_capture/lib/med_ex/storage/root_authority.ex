@@ -11,12 +11,12 @@ defmodule MedEx.Storage.RootAuthority do
   alias MedEx.Storage.EffectiveUID
 
   @type proof :: %{root: binary(), token: reference()}
-  @spec request(pid(), binary()) :: {:ok, proof()} | {:error, atom()}
+  @spec request(pid(), binary()) :: {:ok, proof()} | {:error, atom() | {:read_failed, term()}}
   def request(owner, path), do: request_proof(owner, path)
 
   @doc "Enroll the actual physical owner against an exact current root proof."
   @spec begin_consumer(pid(), binary(), proof(), :read | :write | {:read, reference()}) ::
-          {:ok, {reference(), reference()}} | {:error, atom()}
+          {:ok, {reference(), reference()}} | {:error, atom() | {:read_failed, term()}}
   def begin_consumer(owner, path, proof, mode)
       when mode in [:read, :write] or
              (is_tuple(mode) and tuple_size(mode) == 2 and elem(mode, 0) == :read and
@@ -55,14 +55,20 @@ defmodule MedEx.Storage.RootAuthority do
         ) :: :ok
   def finish_consumer(owner, scope, outcome)
       when outcome in [:not_started, :completed, :retired_unknown] do
+    finish_scope(owner, scope, outcome, true)
+  end
+
+  defp finish_scope(owner, scope, outcome, retry?) do
     case rpc(owner, {:med_ex_finish_consumer, scope, outcome}) do
       :ok ->
         :ok
 
       :unanswered ->
-        # Exact accepted outcome, not mere absence of a live scope.
+        # Same owner and epoch must still own this exact scope to repeat the
+        # retirement acknowledgement. Absence alone proves nothing.
         case rpc(owner, {:med_ex_consumer_status, scope}) do
           {:retired, ^outcome} -> :ok
+          :active when retry? -> finish_scope(owner, scope, outcome, false)
           _ -> System.halt(1)
         end
 
@@ -78,7 +84,7 @@ defmodule MedEx.Storage.RootAuthority do
   end
 
   @doc "Recheck an exact prior proof in the current caller; never mint or normalize one."
-  @spec check(pid(), binary(), proof()) :: :ok | {:error, atom()}
+  @spec check(pid(), binary(), proof()) :: :ok | {:error, atom() | {:read_failed, term()}}
   def check(owner, path, expected) do
     if valid_proof?(expected) do
       case request(owner, path) do
@@ -96,11 +102,12 @@ defmodule MedEx.Storage.RootAuthority do
          {:ok, proof} <- GenServer.call(owner, {:med_ex_root_ownership, path}, 1_000),
          true <- valid_proof?(proof),
          true <- within_root?(path, proof.root),
-         {:ok, uid} <- EffectiveUID.resolve(),
+         {:ok, uid} <- inspection_uid(),
          :ok <- trusted_root(proof.root, uid),
          :ok <- check_ancestors(path, uid) do
       {:ok, proof}
     else
+      {:error, {:read_failed, _}} = error -> error
       _ -> {:error, :untrusted_root}
     end
   catch
@@ -140,11 +147,19 @@ defmodule MedEx.Storage.RootAuthority do
 
   def trusted_directory_stat?(_, _, _), do: false
 
+  defp inspection_uid do
+    case EffectiveUID.resolve() do
+      {:error, reason} -> {:error, {:read_failed, reason}}
+      result -> result
+    end
+  end
+
   defp trusted_root(root, uid) do
     with {:ok, stat} <- File.lstat(root),
          true <- trusted_directory_stat?(stat, uid, :private) do
       :ok
     else
+      {:error, reason} when reason != :enoent -> {:error, {:read_failed, reason}}
       _ -> {:error, :untrusted_root}
     end
   end
@@ -153,6 +168,9 @@ defmodule MedEx.Storage.RootAuthority do
     case File.lstat(path) do
       {:error, :enoent} ->
         check_ancestors(Path.dirname(path), uid)
+
+      {:error, reason} ->
+        {:error, {:read_failed, reason}}
 
       {:ok, %{type: :directory, uid: owner} = stat} when owner == uid or owner == 0 ->
         # Sticky ancestors protect the owned next directory from replacement;

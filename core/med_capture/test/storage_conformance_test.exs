@@ -284,7 +284,7 @@ defmodule MedEx.StorageConformanceTest do
     size = byte_size(bytes)
     assert {:ok, verified} = Store.read_verified_index(f.dir, prefix.index_digest, expected, size)
 
-    assert {:error, :invalid_index_file} =
+    assert {:error, {:read_failed, :index_capacity}} =
              Store.read_verified_index(f.dir, prefix.index_digest, expected, size - 1)
 
     for cap <- [0, -1, nil, 1.0, MedEx.RecordingLimits.maximum().index_bytes + 1] do
@@ -574,7 +574,7 @@ defmodule MedEx.IndexCapAdmissionTest do
       for function <- functions, do: 1 = :trace.function(session, function, true, [:local])
       1 = :trace.process(session, worker, true, [:call])
       send(worker, :read)
-      assert_receive {:read_result, {:error, :invalid_index_file}}, 2_000
+      assert_receive {:read_result, {:error, {:read_failed, :index_capacity}}}, 2_000
       delivered = :trace.delivered(session, worker)
       assert_receive {:trace_delivered, ^worker, ^delivered}
       characters = String.to_charlist(path)

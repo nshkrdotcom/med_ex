@@ -137,6 +137,10 @@ defmodule MedEx.Storage.Objects do
         cleanup_temp(temp)
         error
 
+      {:error, {:read_failed, _}} = error ->
+        cleanup_temp(temp)
+        error
+
       {:error, reason} ->
         {:error, {:unknown, reason}}
     end
@@ -167,11 +171,11 @@ defmodule MedEx.Storage.Objects do
   end
 
   defp verify_existing_fd(fd, path, bytes, size, stamp) do
-    with {:ok, before} <- :file.read_file_info(fd, time: :posix),
+    with {:ok, before} <- existing_read(:file.read_file_info(fd, time: :posix)),
          true <- file_stamp(File.Stat.from_record(before)) == stamp,
-         {:ok, ^bytes} <- :file.read(fd, size + 1),
+         {:ok, ^bytes} <- existing_read(:file.read(fd, size + 1)),
          :ok <- :file.sync(fd),
-         {:ok, after_record} <- :file.read_file_info(fd, time: :posix),
+         {:ok, after_record} <- existing_read(:file.read_file_info(fd, time: :posix)),
          true <- file_stamp(File.Stat.from_record(after_record)) == stamp,
          {:ok, ^stamp} <- regular_file_stamp(path, size) do
       :ok
@@ -180,6 +184,9 @@ defmodule MedEx.Storage.Objects do
       _ -> {:error, :immutable_conflict}
     end
   end
+
+  defp existing_read({:error, reason}), do: {:error, {:read_failed, reason}}
+  defp existing_read(result), do: result
 
   # Temp cleanup cannot revoke a published final. An uncertain barrier leaves
   # the recognizable staging file for recovery, not a replacement candidate.
