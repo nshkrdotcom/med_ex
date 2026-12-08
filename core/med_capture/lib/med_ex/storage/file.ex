@@ -1107,7 +1107,8 @@ defmodule MedEx.Storage.File do
           {:error, reason} -> {:error, {:retired_unknown, reason}}
         end
 
-      error -> error
+      error ->
+        error
     end
   end
 

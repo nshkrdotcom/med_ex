@@ -34,14 +34,18 @@ defmodule MedEx.StreamWriter do
          {:ok, plan} <- Preflight.run(opts),
          {:ok, pid} <- GenServer.start_link(__MODULE__, {opts, storage, hook, plan, self()}) do
       case submitted(pid, opts[:fence], :open, Map.put(deadline, :kind, :effect)) do
-        {:ok, _receipt} -> {:ok, pid}
-        {:error, {:unknown, reason}} -> {:error, {:unknown, {:open, pid, reason}}}
+        {:ok, _receipt} ->
+          {:ok, pid}
+
+        {:error, {:unknown, reason}} ->
+          {:error, {:unknown, {:open, pid, reason}}}
 
         {:error, {:not_committed, :expired}} = error ->
           GenServer.cast(pid, {:invalidate, opts[:owner], opts[:fence]})
           error
 
-        error -> error
+        error ->
+          error
       end
     else
       false -> {:error, {:not_committed, :invalid_or_expired_writer_options}}
@@ -642,7 +646,8 @@ defmodule MedEx.StreamWriter do
       {:error, %{adapter: nil} = retired} ->
         {:stop, :normal, {:error, {:unknown, :invalid_storage_terminal}}, retired}
 
-      _ -> {:stop, :normal, {:error, {:unknown, :invalid_storage_terminal}}, adopted}
+      _ ->
+        {:stop, :normal, {:error, {:unknown, :invalid_storage_terminal}}, adopted}
     end
   end
 
