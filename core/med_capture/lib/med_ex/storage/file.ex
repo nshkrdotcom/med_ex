@@ -293,10 +293,10 @@ defmodule MedEx.Storage.File do
   end
 
   defp prepare_before_deadline(dir, opts, timeout, deadline) do
+    prepare = fn -> prepare_under_scope(dir, opts, deadline) end
+
     with :ok <- before_preparation_deadline(deadline) do
-      case bounded([timeout: timeout, _mode: :effect], fn ->
-             prepare_under_scope(dir, opts, deadline)
-           end) do
+      case bounded([timeout: timeout, _mode: :effect], prepare) do
         {:error, {:unknown, :timeout}} -> {:error, {:retired_unknown, :timeout}}
         result -> result
       end

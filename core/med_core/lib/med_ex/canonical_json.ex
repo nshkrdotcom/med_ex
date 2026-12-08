@@ -37,7 +37,8 @@ defmodule MedEx.CanonicalJSON do
   end
 
   @doc "Decode historical evidence without mistaking an exhausted inspection bound for invalid bytes."
-  @spec decode_evidence(binary(), limits()) :: {:ok, value()} | {:error, :invalid_mej1 | :mej1_capacity}
+  @spec decode_evidence(binary(), limits()) ::
+          {:ok, value()} | {:error, :invalid_mej1 | :mej1_capacity}
   def decode_evidence(bytes, limits) when is_binary(bytes) do
     with true <- valid_limits?(limits),
          :ok <- if(byte_size(bytes) <= limits.max_bytes, do: :ok, else: :capacity),

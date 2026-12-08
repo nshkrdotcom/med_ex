@@ -358,7 +358,10 @@ defmodule MedEx.StreamWriterTest do
     File.write!(marker, "evidence")
 
     assert {:error, {:retired_unknown, :attempt_exists}} =
-             Store.prepare_successor(occupied.dir, F.opts(occupied, fence: "f2", predecessor: prefix))
+             Store.prepare_successor(
+               occupied.dir,
+               F.opts(occupied, fence: "f2", predecessor: prefix)
+             )
 
     assert File.read!(marker) == "evidence"
 

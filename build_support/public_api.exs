@@ -16,7 +16,7 @@ defmodule MedEx.Build.PublicAPI do
     MedEx.StatusEvent => [validate: 1],
     MedEx.ClockAlign => [fit: 2, at_device_time: 2, interval: 3],
     MedEx.ControlInterlock => [request: 3, step: 2, device_decide: 4],
-    MedEx.CanonicalJSON => [encode: 1, decode: 2, limits: 2],
+    MedEx.CanonicalJSON => [encode: 1, decode: 2, decode_evidence: 2, limits: 2],
     MedEx.Serialization => [
       bytes: 1,
       digest: 1,
