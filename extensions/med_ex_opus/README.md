@@ -17,9 +17,6 @@ pipeline. It uses a native Port and pinned libopus, and requires Elixir
 Phoenix or a host registry. Add `{:med_ex_opus, "~> 0.4.1"}` to the host's
 dependencies. Build from `extensions/med_ex_opus` when working from source.
 
-The 0.4.0 release archive remains immutable. The 0.4.1 candidate has a new
-package identity and requires fresh source, native and installed qualification.
-
 ## One encoder, one owner
 
 ```elixir
@@ -124,20 +121,15 @@ library and checks Linux supervisor/codec death using procfs and pidfds.
 Missing BEAM, toolchain, archive, decoder or kernel capability means the
 applicable gate was **NOT RUN**, never a passing native qualification.
 
-**License:** [MIT](LICENSE).
+## Native submission characterization
 
-## Submission characterization for the breaking ecosystem release
-
-The encoder remains the 0.4.0 single-flight production implementation until the
-pinned OTP host establishes the non-suspending submission gate. From this source
-project, run `mix test test/characterization/port_submit.exs` to compile the
-**test-only** busy-port driver and exercise real ERTS `Port.command/3` refusal.
-It verifies that a false result delivers no command and that an unblocked Port
-accepts the same payload. The emitted `OPUS_BUSY_PORT` record identifies OTP,
-ERTS and the observed delivery counts. This does not substitute for the real
-encoder stall test in `test/provider_test.exs` or prove the production provider's
-new refusal/error/operation-ID contract. Complete both branches before applying
-the conditional `:nosuspend` change in the current 0.4.1 candidate. No native change is claimed here.
+Run `mix test test/characterization/port_submit.exs` from the source project to
+compile the **test-only** busy-port driver and exercise real ERTS
+`Port.command/3` refusal. The test verifies that a false result delivers no
+command and that an unblocked Port accepts the same payload. The emitted
+`OPUS_BUSY_PORT` record identifies OTP, ERTS and the observed delivery counts.
+This complements, rather than replaces, the real encoder stall test in
+`test/provider_test.exs` and native qualification of the provider contract.
 
 The independent Python decoder honors the exact absolute
 `MED_EX_OPUS_DECODER` shared-library override. A missing, invalid or unloadable
@@ -147,3 +139,5 @@ with `python3 build_support/host_inputs.py prepare opus-decoder` from either
 repository root. `python3 test/decoder_input_test.py` covers input refusal and
 selection; `python3 test/native_protocol_test.py PATH_TO_ENCODER` performs the
 real native protocol and decode checks. A mocked input test is not codec proof.
+
+**License:** [MIT](LICENSE).

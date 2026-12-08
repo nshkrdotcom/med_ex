@@ -28,10 +28,8 @@ clinical acquisition, review and observation delivery. The same primitives
 apply to industrial monitoring, scientific instrumentation, robotics, energy
 systems and other connected-device applications.
 
-> **Release note.** MedEx 0.7.1 pairs revision-4 append storage with the
-> revision-3 SDK receipt, wire, and ownership contracts. These core interfaces
-> are settling, though targeted refinements may still occur as operational
-> experience grows.
+> **Compatibility.** MedEx 0.7.1 uses revision-4 append storage and
+> revision-3 SDK receipt, wire, and ownership contracts.
 
 ## Packages
 

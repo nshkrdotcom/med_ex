@@ -11,9 +11,8 @@
   <a href="https://hexdocs.pm/med_ex_rtc/"><img src="https://img.shields.io/badge/HexDocs-documentation-blue" alt="med_ex_rtc HexDocs documentation" /></a>
 </p>
 
-> **Release stability.** `med_ex_rtc` 0.3.3 consolidates the owner-bound peer
-> lifecycle and close-proof contract into a stable interface; major breaking
-> changes are expected to be less frequent going forward.
+> **Peer lifecycle.** `med_ex_rtc` 0.3.3 provides an owner-bound peer lifecycle
+> with checked close proof.
 
 `med_ex_rtc` sends externally encoded Opus packets over WebRTC. It provides an
 owner-bound peer for hosts that manage their own signaling and authorization.
